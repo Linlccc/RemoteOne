@@ -154,6 +154,9 @@ public sealed class RdpSession(
         builder.WithUsernameAndPassword(credentials.Username, credentials.Password);
         if (credentials.Domain.Length > 0) builder.Domain = credentials.Domain;
         builder.SetDesktopSize((ushort)_appliedLayout.Height, (ushort)_appliedLayout.Width);
+        // 同时声明 TLS 和 NLA：支持 NLA 的服务器仍会选 NLA，xrdp 只支持 TLS
+        builder.EnableTls = true;
+        builder.EnableCredssp = true;
         builder.ClientName = "RemoteOne";
         builder.ClientDir = "C:\\";
         builder.PerformanceFlags = PerformanceFlags.NewDefault();

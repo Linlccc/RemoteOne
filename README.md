@@ -25,7 +25,7 @@ dotnet test RemoteOne.slnx
 
 - `src/RemoteOne.Core`：会话、协议和存储，不依赖界面框架。
   - `Vnc/`：自己实现的 RFB 客户端。认证支持无密码、VNC 密码、Apple 账户；编码支持 ZRLE、CopyRect、Raw。
-  - `Rdp/`：基于 [IronRDP](https://github.com/Devolutions/IronRDP)，支持 NLA（NTLM）登录。
+  - `Rdp/`：基于 [IronRDP](https://github.com/Devolutions/IronRDP)，支持 NLA（NTLM）登录；对方不支持 NLA 时（如 xrdp）用 TLS。
 - `src/RemoteOne`：AwAUI 界面。
 - `tests/RemoteOne.Tests`：用假服务器测试协议，并在无窗口后端上测试界面。
 
