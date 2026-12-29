@@ -52,7 +52,7 @@ public sealed class RdpSessionTests : IDisposable
     }
 
     RdpSession Create(Func<CertificatePrompt, Task<bool>> confirm) =>
-        new("127.0.0.1", ((IPEndPoint)_listener.LocalEndpoint).Port, new("user", "secret"), 1024, 768, Store, confirm);
+        new("127.0.0.1", ((IPEndPoint)_listener.LocalEndpoint).Port, new("user", "secret"), 1024, 768, Store, confirm, playAudio: true);
 
     [Fact]
     public async Task Rejected_certificate_stops_before_authentication()

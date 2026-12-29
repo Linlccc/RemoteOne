@@ -130,6 +130,10 @@
                         <input id="name" class="input" @bind="_name" @onsubmit="Connect" />
                     </div>
                     <CheckBox id="sync-clipboard" IsChecked="@_syncClipboard.Value" IsCheckedChanged="@(on => _syncClipboard.Value = on == true)">同步剪贴板</CheckBox>
+                    @if (_protocol.Value == RemoteProtocol.Rdp)
+                    {
+                        <CheckBox id="play-audio" IsChecked="@_playAudio.Value" IsCheckedChanged="@(on => _playAudio.Value = on == true)">在本机播放声音</CheckBox>
+                    }
                     @if (_protocol.Value == RemoteProtocol.Vnc)
                     {
                         <text class="notice">VNC 的画面、按键和剪贴板不加密，请只在可信的局域网或 VPN 里使用。</text>

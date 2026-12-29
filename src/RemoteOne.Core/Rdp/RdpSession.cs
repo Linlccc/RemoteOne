@@ -14,7 +14,7 @@ namespace RemoteOne.Core.Rdp;
 /// </summary>
 public sealed class RdpSession(
     string host, int port, Credentials credentials, int width, int height,
-    CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirmCertificate, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
+    CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirmCertificate, bool playAudio, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
 {
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
 
@@ -91,6 +91,12 @@ public sealed class RdpSession(
         var connector = ClientConnector.New(BuildConfig(), client.Client.LocalEndPoint!.ToString()!);
         connector.WithDynamicChannelDirect(DisplayChannelConfig());
         if (clipboard is not null) connector.AttachStaticCliprdr(clipboard.BuildChannel());
+        if (playAudio)
+        {
+            // 只播放，不启用麦克风。通道由连接持有，会话释放时停止播放
+            using var audio = NativeAudio.New(playback: true, capture: false, "", "", 0);
+            connector.WithNativeAudio(audio);
+        }
         using var buffer = WriteBuf.New();
 
         SslStream tls;

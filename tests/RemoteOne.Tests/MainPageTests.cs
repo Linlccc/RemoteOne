@@ -96,11 +96,11 @@ public sealed class MainPageTests : IDisposable
         ClickAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
     }
 
-    void ClickAt(Point p)
+    void ClickAt(Point p, PointerButtons button = PointerButtons.Left)
     {
         Send(RawPointerEventType.Move, PointerButtons.None, PointerButtons.None);
-        Send(RawPointerEventType.Down, PointerButtons.Left, PointerButtons.Left);
-        Send(RawPointerEventType.Up, PointerButtons.Left, PointerButtons.None);
+        Send(RawPointerEventType.Down, button, button);
+        Send(RawPointerEventType.Up, button, PointerButtons.None);
         Frames();
 
         void Send(RawPointerEventType type, PointerButtons changed, PointerButtons held) =>
@@ -146,11 +146,20 @@ public sealed class MainPageTests : IDisposable
         Assert.Equal((0, 300, 100), server.Pointers.Take());
         Assert.Equal((1, 300, 100), server.Pointers.Take());
         Assert.Equal((0, 300, 100), server.Pointers.Take());
+        ClickAt(new Point(600, 44 + 200), PointerButtons.Right);
+        Assert.Equal((0, 300, 100), server.Pointers.Take());
+        Assert.Equal((4, 300, 100), server.Pointers.Take()); // RFB 的右键是第 3 位
+        Assert.Equal((0, 300, 100), server.Pointers.Take());
         _window.TypeKey(PhysicalKey.KeyA, KeyModifiers.Shift);
         Assert.Equal((0x41u, true), server.Keys.Take());
         Assert.Equal((0x41u, false), server.Keys.Take());
         _window.TypeKey(PhysicalKey.Tab); // Tab 要发给远端，不能移动本地焦点
         Assert.Equal((0xff09u, true), server.Keys.Take());
+
+        Assert.Equal((0xff09u, false), server.Keys.Take());
+        Click("ctrl-alt-del");
+        (uint, bool)[] expected = [(0xffe3, true), (0xffe9, true), (0xffff, true), (0xffff, false), (0xffe9, false), (0xffe3, false)];
+        foreach (var key in expected) Assert.Equal(key, server.Keys.Take());
 
         Click("disconnect");
         Until(() => Find("connect") is not null, "返回主页");
@@ -202,6 +211,20 @@ public sealed class MainPageTests : IDisposable
         Assert.Empty(server.CutTexts);
         Click("disconnect"); // xUnit 会等 async void 的连接过程结束，不断开就一直等下去
         Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Audio_can_be_turned_off_for_rdp_only()
+    {
+        Click("protocol-vnc");
+        Assert.Null(Find("play-audio"));
+        Click("protocol-rdp");
+        Fill("host", "pc");
+        Click("play-audio");
+        Screenshot("audio-off");
+        Click("save");
+        Assert.False(new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc").PlayAudio);
         Assert.Empty(_errors);
     }
 

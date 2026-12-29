@@ -14,7 +14,7 @@ Windows 家庭版不能作为 RDP 被控端。
 
 ## 运行
 
-需要 .NET SDK 11。
+需要 .NET SDK 11。Linux 上还需要 ALSA（`libasound.so.2`，桌面发行版通常自带），缺少时 RDP 无法使用。
 
 ```sh
 dotnet run --project src/RemoteOne
@@ -40,6 +40,10 @@ dotnet test RemoteOne.slnx
 - RDP：同步文本和图片。本地复制的文件不会提供给远端。
 - VNC：只同步文本。对方要支持“扩展剪贴板”（如 TigerVNC）才能发送中文，否则只能发送西文字符。切回 RemoteOne 窗口或切换标签时才读取本地剪贴板，并且只发给当前标签。
 
+## 声音
+
+RDP 默认在本机播放远端的声音，可以在每个连接里关掉。不使用麦克风。
+
 ## 安全
 
 - 密码只留在内存里，标签关闭后不再保留，不写入磁盘。
@@ -48,4 +52,4 @@ dotnet test RemoteOne.slnx
 
 ## 还不支持
 
-声音、文件传输、RDP 的 Kerberos 登录与网关、VNC 的 TLS（VeNCrypt）。
+麦克风、VNC 的声音、文件传输、RDP 的 Kerberos 登录与网关、VNC 的 TLS（VeNCrypt）。

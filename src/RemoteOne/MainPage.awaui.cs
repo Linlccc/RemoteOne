@@ -12,7 +12,7 @@ public partial class MainPage
     readonly State<Guid?> _editingId = new(null);
     readonly State<RemoteProtocol> _protocol = new(RemoteProtocol.Rdp);
     readonly State<string> _host = new(""), _port = new("3389"), _username = new(""), _password = new(""), _domain = new(""), _name = new("");
-    readonly State<bool> _syncClipboard = new(true);
+    readonly State<bool> _syncClipboard = new(true), _playAudio = new(true);
     readonly State<string> _error = new("");
     readonly State<List<SessionTab>> _tabs = new([]);
     readonly State<SessionTab?> _active = new(null);
@@ -55,6 +55,7 @@ public partial class MainPage
         _domain.Value = profile.Domain;
         _name.Value = profile.Name;
         _syncClipboard.Value = profile.SyncClipboard;
+        _playAudio.Value = profile.PlayAudio;
         _password.Value = "";
         _error.Value = "";
     }
@@ -83,6 +84,7 @@ public partial class MainPage
             Username = _username.Value.Trim(),
             Domain = _protocol.Value == RemoteProtocol.Rdp ? _domain.Value.Trim() : "",
             SyncClipboard = _syncClipboard.Value,
+            PlayAudio = _playAudio.Value,
         };
     }
 

@@ -14,6 +14,9 @@ public sealed record ConnectionProfile
     public string Domain { get; init; } = "";
     public bool SyncClipboard { get; init; } = true;
 
+    /// <summary>在本机播放远端的声音，只用于 RDP。</summary>
+    public bool PlayAudio { get; init; } = true;
+
     public string DisplayName => Name.Length > 0 ? Name : Host;
 
     public static int DefaultPort(RemoteProtocol protocol) => protocol == RemoteProtocol.Rdp ? 3389 : 5900;
