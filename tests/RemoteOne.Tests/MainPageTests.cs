@@ -1,0 +1,327 @@
+using System.Diagnostics;
+using System.Text;
+using AwAUI;
+using AwAUI.Graphics;
+using AwAUI.Headless;
+using AwAUI.Imaging;
+using AwAUI.Platform;
+using AwAUI.Render;
+using AwAUI.Text;
+using AwAUI.Themes.Fluent;
+using AwAUI.UI;
+using RemoteOne.Core;
+
+namespace RemoteOne.Tests;
+
+/// <summary>在无窗口后端上运行真实界面，从填表一直走到收到画面和发出输入。</summary>
+public sealed class MainPageTests : IDisposable
+{
+    readonly string _directory = Directory.CreateTempSubdirectory("remoteone").FullName;
+    readonly HeadlessPlatform _platform = new() { DefaultScale = 1 };
+    readonly SoftwareRenderBackend _renderer = new();
+    readonly ManualUIClock _clock = new();
+    readonly HeadlessWindow _window;
+    readonly SingleViewApplicationLifetime _lifetime;
+    readonly IDisposable _session;
+    readonly List<string> _errors = [];
+
+    sealed class TestApp(string directory) : Application
+    {
+        protected override Node CreateMainView() => new MainPage { DataDirectory = directory };
+    }
+
+    public MainPageTests()
+    {
+        new ProfileStore(Path.Combine(_directory, "connections.json")).Save(
+            [new() { Name = "办公室电脑", Protocol = RemoteProtocol.Rdp, Host = "192.168.1.20", Port = 3389, Username = "lin" }]);
+        _window = (HeadlessWindow)_platform.CreateWindow(new WindowOptions { Size = new Size(1000, 700) });
+        _lifetime = new(_window, _platform, _renderer, new DefaultTextEngine(new FontCollection { SystemFonts = SystemFonts.Default }))
+        {
+            HostConfiguring = host =>
+            {
+                host.Root.Clock = _clock;
+                host.Root.Diagnostic += d => { if (d.Severity == DiagnosticSeverity.Error) _errors.Add(d.ToString()!); };
+                host.UseFluentTheme();
+            },
+        };
+        _session = _lifetime.Attach(new TestApp(_directory));
+        Frames();
+    }
+
+    public void Dispose()
+    {
+        _session.Dispose();
+        _renderer.Dispose();
+        Directory.Delete(_directory, recursive: true);
+    }
+
+    void Frames(int count = 6)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            _clock.Advance(_platform.FrameInterval);
+            _platform.RunFrame();
+        }
+    }
+
+    void Until(Func<bool> condition, string what)
+    {
+        var watch = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (watch.Elapsed > TimeSpan.FromSeconds(5))
+            {
+                Screenshot("timeout");
+                Assert.Fail($"等待超时：{what}\n{string.Join('\n', _errors)}");
+            }
+            Frames(1);
+            Thread.Sleep(5);
+        }
+        Frames();
+    }
+
+    Element? Find(string id) => Search(_lifetime.Host!.Root.RootElement, id);
+
+    static Element? Search(Element e, string id)
+    {
+        if (e.Id == id) return e;
+        foreach (var child in e.Children)
+            if (Search(child, id) is { } found) return found;
+        return null;
+    }
+
+    void Click(string id)
+    {
+        var r = (Find(id) ?? throw new InvalidOperationException($"找不到 #{id}")).GetBoundingClientRect();
+        ClickAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+    }
+
+    void ClickAt(Point p)
+    {
+        Send(RawPointerEventType.Move, PointerButtons.None, PointerButtons.None);
+        Send(RawPointerEventType.Down, PointerButtons.Left, PointerButtons.Left);
+        Send(RawPointerEventType.Up, PointerButtons.Left, PointerButtons.None);
+        Frames();
+
+        void Send(RawPointerEventType type, PointerButtons changed, PointerButtons held) =>
+            _window.SendPointer(new RawPointerEvent(type, PointerType.Mouse, 1, p, changed, held, KeyModifiers.None, _clock.Now));
+    }
+
+    void Fill(string id, string text)
+    {
+        Click(id);
+        _window.TypeKey(PhysicalKey.End);
+        for (int i = 0; i < 20; i++) _window.TypeKey(PhysicalKey.Backspace);
+        _window.TypeText(text);
+        Frames();
+    }
+
+    /// <summary>设置 REMOTEONE_SCREENSHOTS 时保存截图，方便人工查看。</summary>
+    void Screenshot(string name)
+    {
+        if (Environment.GetEnvironmentVariable("REMOTEONE_SCREENSHOTS") is { Length: > 0 } dir)
+            PngCodec.Save(_window.Framebuffer!, Path.Combine(dir, name + ".png"));
+    }
+
+    [Fact]
+    public void Connects_shows_the_desktop_and_forwards_input()
+    {
+        using var server = new FakeVncServer { Security = 2, Password = "secret", Width = 500, Height = 328 };
+        Screenshot("home");
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Fill("password", "secret");
+        Screenshot("vnc-form");
+        Click("connect");
+        Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
+
+        // 左红右蓝；窗口 1000×(700-44) 正好是远程画面的两倍
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (x, _) => x < 250 ? 0xFF0000u : 0x0000FFu));
+        Until(() => _window.Framebuffer!.GetPixel(100, 400) == Color.FromRgb(255, 0, 0), "画面显示");
+        Assert.Equal(Color.FromRgb(0, 0, 255), _window.Framebuffer!.GetPixel(900, 400));
+        Screenshot("session");
+
+        ClickAt(new Point(600, 44 + 200));
+        Assert.Equal((0, 300, 100), server.Pointers.Take());
+        Assert.Equal((1, 300, 100), server.Pointers.Take());
+        Assert.Equal((0, 300, 100), server.Pointers.Take());
+        _window.TypeKey(PhysicalKey.KeyA, KeyModifiers.Shift);
+        Assert.Equal((0x41u, true), server.Keys.Take());
+        Assert.Equal((0x41u, false), server.Keys.Take());
+        _window.TypeKey(PhysicalKey.Tab); // Tab 要发给远端，不能移动本地焦点
+        Assert.Equal((0xff09u, true), server.Keys.Take());
+
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Null(Find("error"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Syncs_clipboard_text_both_ways()
+    {
+        using var server = new FakeVncServer();
+        _platform.HeadlessClipboard.Text = "before";
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Click("connect");
+        Until(() => server.CutTexts.Count > 0, "连接后发送本地剪贴板");
+        Assert.Equal("before", Encoding.Latin1.GetString(server.CutTexts.Take().Body));
+
+        _ = server.SendCutTextAsync("from remote"u8.ToArray());
+        Until(() => _platform.HeadlessClipboard.Text == "from remote", "收到远端剪贴板");
+        _window.SendActivated(true); // 刚收到的内容不能再发回去
+        _platform.HeadlessClipboard.Text = "copied elsewhere";
+        _window.SendActivated(true);
+        Until(() => server.CutTexts.Count > 0, "切回窗口后发送新内容");
+        Assert.Equal("copied elsewhere", Encoding.Latin1.GetString(server.CutTexts.Take().Body));
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(server.CutTexts);
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Clipboard_sync_can_be_turned_off()
+    {
+        using var server = new FakeVncServer();
+        _platform.HeadlessClipboard.Text = "private";
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Click("sync-clipboard");
+        Screenshot("sync-off");
+        Click("connect");
+        Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
+        _window.SendActivated(true);
+        Frames();
+        _window.TypeKey(PhysicalKey.KeyA); // 按键到达时，之前若有剪贴板消息也一定到了
+        Assert.True(server.Keys.TryTake(out _, TimeSpan.FromSeconds(5)));
+        Assert.Empty(server.CutTexts);
+        Click("disconnect"); // xUnit 会等 async void 的连接过程结束，不断开就一直等下去
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    void OpenVnc(int port, string password = "")
+    {
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", port.ToString());
+        if (password.Length > 0) Fill("password", password);
+        Click("connect");
+    }
+
+    static void Expect<T>(T expected, System.Collections.Concurrent.BlockingCollection<T> actual)
+    {
+        Assert.True(actual.TryTake(out var item, TimeSpan.FromSeconds(5)), $"没有收到 {expected}");
+        Assert.Equal(expected, item);
+    }
+
+    bool Shows(Color color) => _window.Framebuffer!.GetPixel(100, 400) == color;
+
+    [Fact]
+    public void Two_sessions_run_side_by_side()
+    {
+        using var red = new FakeVncServer { Width = 500, Height = 328 };
+        using var blue = new FakeVncServer { Width = 500, Height = 328 };
+        _platform.HeadlessClipboard.Text = "one";
+        OpenVnc(red.Port);
+        Until(() => red.UpdateRequests.Count > 0 && red.CutTexts.Count == 1, "第一个会话就绪");
+        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0xFF0000u));
+        Until(() => Shows(Color.FromRgb(255, 0, 0)), "第一个画面");
+        red.CutTexts.Take();
+
+        // 按着键切走：远端要收到抬起
+        _window.SendKey(new RawKeyEvent(RawKeyEventType.Down, PhysicalKey.KeyA, KeyModifiers.None, false, 0, _clock.Now, "a"));
+        Expect((0x61u, true), red.Keys);
+        Click("new-tab");
+        Expect((0x61u, false), red.Keys);
+        Assert.NotNull(Find("host"));
+
+        OpenVnc(blue.Port);
+        Until(() => blue.UpdateRequests.Count > 0 && blue.CutTexts.Count == 1, "第二个会话就绪");
+        _ = blue.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0x0000FFu));
+        Until(() => Shows(Color.FromRgb(0, 0, 255)), "第二个画面");
+        blue.CutTexts.Take();
+        Screenshot("tabs");
+
+        // 后台会话的更新不能画到当前标签上，切回去时要看得到
+        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0x00FF00u));
+        Frames();
+        Assert.True(Shows(Color.FromRgb(0, 0, 255)));
+        _window.TypeKey(PhysicalKey.KeyB);
+        Expect((0x62u, true), blue.Keys);
+        Assert.Empty(red.Keys);
+
+        // 新的剪贴板内容只发给当前标签，切过去时才发给另一个
+        _platform.HeadlessClipboard.Text = "two";
+        _window.SendActivated(true);
+        Until(() => blue.CutTexts.Count == 1, "当前标签收到剪贴板");
+        Assert.Empty(red.CutTexts);
+        Click("tab-0");
+        Until(() => Shows(Color.FromRgb(0, 255, 0)), "切回后显示后台期间的更新");
+        Until(() => red.CutTexts.Count == 1, "切换后收到剪贴板");
+        _window.TypeKey(PhysicalKey.KeyC);
+        Expect((0x63u, true), red.Keys);
+
+        // 关掉一个，另一个继续
+        Click("tab-close-0");
+        Until(() => Find("tab-1") is null && Shows(Color.FromRgb(0, 0, 255)), "剩下的标签");
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Null(Find("tab-0"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Failed_login_keeps_the_tab_and_can_be_edited()
+    {
+        using var server = new FakeVncServer { Security = 2, Password = "secret" };
+        OpenVnc(server.Port, "nope");
+        Until(() => Find("session-error") is not null, "错误提示");
+        Screenshot("error");
+        Click("edit-failed");
+        Assert.Null(Find("tab-0"));
+
+        using var second = new FakeVncServer { Security = 2, Password = "nope" }; // 密码要原样带回表单
+        Fill("port", second.Port.ToString());
+        Click("connect");
+        Until(() => second.UpdateRequests.Count > 0, "用带回的密码连上");
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Dropped_session_can_reconnect()
+    {
+        using var server = new FakeVncServer { MaxClients = 2 };
+        OpenVnc(server.Port);
+        Until(() => server.UpdateRequests.Count > 0, "第一次连接");
+        server.UpdateRequests.Take();
+        server.DropClient();
+        Until(() => Find("reconnect") is not null, "断线提示");
+        Click("reconnect");
+        Until(() => server.UpdateRequests.Count > 0 && Find("disconnect") is not null, "重新连上");
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Saves_a_profile_without_the_password()
+    {
+        Fill("host", "pc.local");
+        Fill("username", "someone");
+        Fill("password", "hunter2");
+        Click("save");
+        string json = File.ReadAllText(Path.Combine(_directory, "connections.json"));
+        Assert.Contains("pc.local", json);
+        Assert.DoesNotContain("hunter2", json);
+        Assert.NotNull(Find("delete"));
+        Assert.Empty(_errors);
+    }
+}

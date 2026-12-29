@@ -1,0 +1,20 @@
+namespace RemoteOne.Core;
+
+public enum RemoteProtocol { Rdp, Vnc }
+
+/// <summary>一条保存的连接。密码不在这里，也不会写入磁盘。</summary>
+public sealed record ConnectionProfile
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public string Name { get; init; } = "";
+    public RemoteProtocol Protocol { get; init; }
+    public string Host { get; init; } = "";
+    public int Port { get; init; }
+    public string Username { get; init; } = "";
+    public string Domain { get; init; } = "";
+    public bool SyncClipboard { get; init; } = true;
+
+    public string DisplayName => Name.Length > 0 ? Name : Host;
+
+    public static int DefaultPort(RemoteProtocol protocol) => protocol == RemoteProtocol.Rdp ? 3389 : 5900;
+}

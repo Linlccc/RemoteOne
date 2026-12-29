@@ -1,0 +1,464 @@
+using System.Buffers.Binary;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Channels;
+
+namespace RemoteOne.Core.Vnc;
+
+/// <summary>VNC（RFB 3.3 / 3.7 / 3.8，RFC 6143）客户端。</summary>
+public sealed class VncSession(string host, int port, Credentials credentials, bool syncClipboard = true) : RemoteSession(PixelOrder.Bgra)
+{
+    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingCursor = -239, EncodingDesktopSize = -223,
+        EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE);
+    const byte SecurityNone = 1, SecurityVnc = 2, SecurityApple = 30;
+    const int MaxMessage = 64 << 20, MaxText = 1 << 20, MaxClipboard = 8 << 20;
+    const int WheelNotch = 120;
+
+    readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
+    readonly byte[] _small = new byte[16];
+    Stream _stream = Stream.Null;
+    volatile bool _ready;
+    static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
+    readonly Lock _clipboardGate = new();
+    uint _serverClipboard; // 服务器声明的扩展剪贴板能力，0 表示不支持
+    string? _clipboardText;
+    byte _buttons;
+    int _wheelX, _wheelY;
+
+    protected override async Task RunCoreAsync(CancellationToken cancellationToken)
+    {
+        using var client = await ConnectTcpAsync(host, port, cancellationToken);
+        await using var network = client.GetStream();
+        _stream = new BufferedStream(network, 64 * 1024);
+
+        string name;
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            timeout.CancelAfter(ConnectTimeout);
+            try { name = await HandshakeAsync(network, timeout.Token); }
+            catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new RemoteSessionException("VNC 握手超时，对方可能不是 VNC 服务", e);
+            }
+        }
+
+        _ready = true;
+        Raise(new SessionConnected(name));
+        RequestUpdate(incremental: false);
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var writer = WriteLoopAsync(network, stop.Token);
+        var reader = ReadLoopAsync(stop.Token);
+        try { await await Task.WhenAny(reader, writer); }
+        finally
+        {
+            _ready = false;
+            await stop.CancelAsync();
+            await Task.WhenAll(reader, writer).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    // ---------------------------------------------------------------- 握手
+
+    async Task<string> HandshakeAsync(NetworkStream output, CancellationToken ct)
+    {
+        string banner = Encoding.ASCII.GetString(await ReadAsync(12, ct));
+        if (!banner.StartsWith("RFB ", StringComparison.Ordinal) || !int.TryParse(banner.AsSpan(4, 3), out int major)
+            || !int.TryParse(banner.AsSpan(8, 3), out int minor) || major < 3)
+            throw new RemoteSessionException("对方不是 VNC 服务");
+        // macOS 报 003.889，RealVNC 可能报 004/005，都兼容 3.8
+        int version = major > 3 || minor >= 8 ? 8 : minor == 7 ? 7 : 3;
+        await output.WriteAsync(Encoding.ASCII.GetBytes($"RFB 003.00{version}\n"), ct);
+
+        byte security = await NegotiateSecurityAsync(output, version, ct);
+        switch (security)
+        {
+            case SecurityVnc:
+                byte[] challenge = await ReadAsync(16, ct);
+                await output.WriteAsync(VncAuthentication.EncryptChallenge(challenge, credentials.Password), ct);
+                break;
+            case SecurityApple:
+                int generator = await ReadUInt16Async(ct);
+                int keyLength = await ReadUInt16Async(ct);
+                if (keyLength is < 16 or > 1024) throw new RemoteSessionException("服务器给出的 DH 参数无效");
+                byte[] prime = await ReadAsync(keyLength, ct), peer = await ReadAsync(keyLength, ct);
+                await output.WriteAsync(VncAuthentication.AppleResponse(generator, prime, peer, credentials.Username, credentials.Password), ct);
+                break;
+        }
+
+        if ((security != SecurityNone || version == 8) && await ReadUInt32Async(ct) != 0)
+        {
+            string reason = version == 8 ? await ReadTextAsync(ct) : "";
+            throw new RemoteSessionException(reason.Length > 0 ? $"认证失败：{reason}" : "认证失败，请检查用户名和密码");
+        }
+
+        await output.WriteAsync(new byte[] { 1 }, ct); // 共享会话，不踢掉其他人
+        int width = await ReadUInt16Async(ct), height = await ReadUInt16Async(ct);
+        await ReadAsync(16, ct); // 服务器的像素格式，下面会改成我们的
+        string name = await ReadTextAsync(ct);
+        Framebuffer.Resize(width, height);
+
+        await output.WriteAsync(new byte[]
+        {
+            0, 0, 0, 0,                       // SetPixelFormat
+            32, 24, 0, 1,                     // 32 位、24 位深、小端、真彩
+            0, 255, 0, 255, 0, 255,           // 各通道最大值
+            16, 8, 0,                         // R、G、B 位移，内存中即 B G R X
+            0, 0, 0,
+        }, ct);
+        int[] encodings = [EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize,
+            .. syncClipboard ? [EncodingExtendedClipboard] : Array.Empty<int>()];
+        var set = new byte[4 + encodings.Length * 4];
+        set[0] = 2;
+        BinaryPrimitives.WriteUInt16BigEndian(set.AsSpan(2), (ushort)encodings.Length);
+        for (int i = 0; i < encodings.Length; i++) BinaryPrimitives.WriteInt32BigEndian(set.AsSpan(4 + i * 4), encodings[i]);
+        await output.WriteAsync(set, ct);
+        return name;
+    }
+
+    async Task<byte> NegotiateSecurityAsync(NetworkStream output, int version, CancellationToken ct)
+    {
+        byte[] offered;
+        if (version == 3)
+        {
+            uint type = await ReadUInt32Async(ct);
+            offered = type == 0 ? [] : [(byte)Math.Min(type, 255)];
+        }
+        else
+        {
+            offered = await ReadAsync((await ReadAsync(1, ct))[0], ct);
+        }
+        if (offered.Length == 0) throw new RemoteSessionException("服务器拒绝连接：" + await ReadTextAsync(ct));
+
+        byte chosen = ChooseSecurity(offered);
+        if (version != 3) await output.WriteAsync(new[] { chosen }, ct);
+        return chosen;
+    }
+
+    byte ChooseSecurity(byte[] offered)
+    {
+        bool hasUser = credentials.Username.Length > 0, hasPassword = credentials.Password.Length > 0;
+        if (offered.Contains(SecurityApple) && hasUser && hasPassword) return SecurityApple;
+        if (offered.Contains(SecurityVnc) && hasPassword) return SecurityVnc;
+        if (offered.Contains(SecurityNone)) return SecurityNone;
+        if (offered.Contains(SecurityVnc)) throw new RemoteSessionException("服务器需要密码");
+        if (offered.Contains(SecurityApple)) throw new RemoteSessionException("服务器需要用户名和密码（Mac 的登录账户）");
+        throw new RemoteSessionException($"服务器只提供暂不支持的认证方式（类型 {string.Join("、", offered)}）");
+    }
+
+    // ---------------------------------------------------------------- 接收
+
+    async Task ReadLoopAsync(CancellationToken ct)
+    {
+        using var zrle = new ZrleDecoder();
+        while (true)
+        {
+            byte type = (await ReadSmallAsync(1, ct)).Span[0];
+            switch (type)
+            {
+                case 0:
+                    await ReadFramebufferUpdateAsync(zrle, ct);
+                    break;
+                case 1: // SetColourMapEntries：真彩模式下没有意义
+                    await ReadSmallAsync(3, ct);
+                    await SkipAsync(await ReadUInt16Async(ct) * 6, ct);
+                    break;
+                case 2: // Bell
+                    break;
+                case 3:
+                    await ReadSmallAsync(3, ct);
+                    await ReadCutTextAsync((int)await ReadUInt32Async(ct), ct);
+                    break;
+                default:
+                    throw new RemoteSessionException($"收到未知的 VNC 消息（类型 {type}）");
+            }
+        }
+    }
+
+    async Task ReadFramebufferUpdateAsync(ZrleDecoder zrle, CancellationToken ct)
+    {
+        await ReadSmallAsync(1, ct);
+        int count = await ReadUInt16Async(ct);
+        bool resized = false;
+        for (int i = 0; i < count; i++)
+        {
+            var header = (await ReadSmallAsync(12, ct)).Span;
+            int x = BinaryPrimitives.ReadUInt16BigEndian(header), y = BinaryPrimitives.ReadUInt16BigEndian(header[2..]);
+            int w = BinaryPrimitives.ReadUInt16BigEndian(header[4..]), h = BinaryPrimitives.ReadUInt16BigEndian(header[6..]);
+            int encoding = BinaryPrimitives.ReadInt32BigEndian(header[8..]);
+
+            if (encoding == EncodingDesktopSize)
+            {
+                Framebuffer.Resize(w, h);
+                resized = true;
+                continue;
+            }
+            if (encoding == EncodingCursor)
+            {
+                await ReadCursorAsync(x, y, w, h, ct);
+                continue;
+            }
+
+            var region = new PixelRegion(x, y, w, h);
+            CheckBounds(region);
+            switch (encoding)
+            {
+                case EncodingRaw:
+                    await ReadRawAsync(region, ct);
+                    break;
+                case EncodingCopyRect:
+                    int sx = await ReadUInt16Async(ct), sy = await ReadUInt16Async(ct);
+                    CheckBounds(region with { X = sx, Y = sy });
+                    CopyRect(sx, sy, region);
+                    break;
+                case EncodingZrle:
+                    byte[] data = await ReadAsync(CheckLength(await ReadUInt32Async(ct), MaxMessage), ct);
+                    lock (Framebuffer.Gate)
+                        zrle.Decode(data, MemoryMarshal.Cast<byte, uint>(Framebuffer.Pixels.AsSpan()), Framebuffer.Width, x, y, w, h);
+                    break;
+                default:
+                    throw new RemoteSessionException($"服务器使用了未协商的编码 {encoding}");
+            }
+            Framebuffer.MarkDirty(region);
+        }
+        Raise(new FrameUpdated());
+        RequestUpdate(incremental: !resized);
+    }
+
+    async Task ReadRawAsync(PixelRegion r, CancellationToken ct)
+    {
+        // 按行带读取：网络等待期间不能占着画面锁
+        int rowBytes = r.Width * 4;
+        if (rowBytes == 0) return;
+        int band = Math.Max(1, 256 * 1024 / rowBytes);
+        for (int done = 0; done < r.Height;)
+        {
+            int rows = Math.Min(band, r.Height - done);
+            byte[] data = await ReadAsync(rows * rowBytes, ct);
+            lock (Framebuffer.Gate)
+                for (int row = 0; row < rows; row++)
+                    data.AsSpan(row * rowBytes, rowBytes)
+                        .CopyTo(Framebuffer.Pixels.AsSpan((r.Y + done + row) * Framebuffer.Stride + r.X * 4));
+            done += rows;
+        }
+    }
+
+    void CopyRect(int sx, int sy, PixelRegion r)
+    {
+        lock (Framebuffer.Gate)
+        {
+            var pixels = Framebuffer.Pixels.AsSpan();
+            int stride = Framebuffer.Stride, bytes = r.Width * 4;
+            // 源与目标可能重叠：向下移动时从最后一行开始
+            for (int i = 0; i < r.Height; i++)
+            {
+                int row = sy < r.Y ? r.Height - 1 - i : i;
+                pixels.Slice((sy + row) * stride + sx * 4, bytes).CopyTo(pixels[((r.Y + row) * stride + r.X * 4)..]);
+            }
+        }
+    }
+
+    async Task ReadCursorAsync(int hotX, int hotY, int w, int h, CancellationToken ct)
+    {
+        if (w > 512 || h > 512) throw new RemoteSessionException("远端光标尺寸无效");
+        byte[] pixels = await ReadAsync(w * h * 4, ct);
+        int maskStride = (w + 7) / 8;
+        byte[] mask = await ReadAsync(maskStride * h, ct);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                var pixel = pixels.AsSpan((y * w + x) * 4, 4);
+                if ((mask[y * maskStride + x / 8] & (0x80 >> (x % 8))) != 0) pixel[3] = 255;
+                else pixel.Clear();
+            }
+        Raise(new CursorChanged(new CursorImage(w, h, hotX, hotY, pixels)));
+    }
+
+    /// <summary>负的长度表示扩展剪贴板消息。</summary>
+    async Task ReadCutTextAsync(int signedLength, CancellationToken ct)
+    {
+        long length = Math.Abs((long)signedLength);
+        if (!syncClipboard || length > MaxClipboard)
+        {
+            await SkipAsync(length, ct);
+            return;
+        }
+        byte[] body = await ReadAsync((int)length, ct);
+        if (signedLength >= 0)
+        {
+            Raise(new ClipboardReceived(DecodeLegacy(body)));
+            return;
+        }
+        if (body.Length < 4) return;
+
+        uint flags = BinaryPrimitives.ReadUInt32BigEndian(body);
+        bool text = (flags & ExtendedClipboard.Text) != 0;
+        if ((flags & ExtendedClipboard.Caps) != 0)
+        {
+            string? pending;
+            lock (_clipboardGate) (_serverClipboard, pending) = (text ? flags : 0, _clipboardText);
+            SendCutText(ExtendedClipboard.ClientCaps(), extended: true);
+            if (pending is not null) SendClipboardText(pending); // 知道对方支持扩展之前交来的文本，现在按扩展方式再发
+        }
+        else if ((flags & ExtendedClipboard.Notify) != 0)
+        {
+            if (text) SendCutText(ExtendedClipboard.Header(ExtendedClipboard.Request | ExtendedClipboard.Text), extended: true);
+        }
+        else if ((flags & ExtendedClipboard.Provide) != 0)
+        {
+            if (text && ExtendedClipboard.ReadProvidedText(body, MaxClipboard) is { } received) Raise(new ClipboardReceived(received));
+        }
+        else if ((flags & (ExtendedClipboard.Request | ExtendedClipboard.Peek)) != 0)
+        {
+            string? current;
+            lock (_clipboardGate) current = _clipboardText;
+            if ((flags & ExtendedClipboard.Peek) != 0)
+                SendCutText(ExtendedClipboard.Header(ExtendedClipboard.Notify | (current is null ? 0 : ExtendedClipboard.Text)), extended: true);
+            else if (text && current is not null)
+                SendCutText(ExtendedClipboard.ProvideText(current), extended: true);
+        }
+    }
+
+    /// <summary>规范要求 Latin-1，但不少服务器直接发 UTF-8；能按 UTF-8 严格解码的就当 UTF-8。</summary>
+    static string DecodeLegacy(byte[] data)
+    {
+        try { return StrictUtf8.GetString(data); }
+        catch (DecoderFallbackException) { return Encoding.Latin1.GetString(data); }
+    }
+
+    void CheckBounds(PixelRegion r)
+    {
+        if (r.X + r.Width > Framebuffer.Width || r.Y + r.Height > Framebuffer.Height)
+            throw new RemoteSessionException("服务器发来的画面区域越界");
+    }
+
+    // ---------------------------------------------------------------- 发送
+
+    async Task WriteLoopAsync(NetworkStream output, CancellationToken ct)
+    {
+        await foreach (byte[] message in _outgoing.Reader.ReadAllAsync(ct)) await output.WriteAsync(message, ct);
+    }
+
+    void Send(byte[] message)
+    {
+        if (_ready) _outgoing.Writer.TryWrite(message);
+    }
+
+    void RequestUpdate(bool incremental)
+    {
+        var m = new byte[10];
+        m[0] = 3;
+        m[1] = incremental ? (byte)1 : (byte)0;
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(6), (ushort)Framebuffer.Width);
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(8), (ushort)Framebuffer.Height);
+        Send(m);
+    }
+
+    public override void SendPointer(int x, int y, RemoteButtons buttons)
+    {
+        // RFB 的位序是左、中、右，与常见的左、右、中不同
+        _buttons = (byte)((buttons.HasFlag(RemoteButtons.Left) ? 1 : 0)
+            | (buttons.HasFlag(RemoteButtons.Middle) ? 2 : 0)
+            | (buttons.HasFlag(RemoteButtons.Right) ? 4 : 0));
+        SendPointerMessage(x, y, _buttons);
+    }
+
+    public override void SendWheel(int x, int y, int horizontal, int vertical)
+    {
+        // RFB 把滚轮表示成按钮 4-7 的点击，不足一格的先攒着
+        _wheelX += horizontal;
+        _wheelY += vertical;
+        for (; Math.Abs(_wheelY) >= WheelNotch; _wheelY -= Math.Sign(_wheelY) * WheelNotch) Click(_wheelY > 0 ? 8 : 16);
+        for (; Math.Abs(_wheelX) >= WheelNotch; _wheelX -= Math.Sign(_wheelX) * WheelNotch) Click(_wheelX > 0 ? 64 : 32);
+
+        void Click(int button)
+        {
+            SendPointerMessage(x, y, (byte)(_buttons | button));
+            SendPointerMessage(x, y, _buttons);
+        }
+    }
+
+    void SendPointerMessage(int x, int y, byte mask)
+    {
+        var m = new byte[6];
+        m[0] = 5;
+        m[1] = mask;
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(2), (ushort)Math.Clamp(x, 0, ushort.MaxValue));
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(4), (ushort)Math.Clamp(y, 0, ushort.MaxValue));
+        Send(m);
+    }
+
+    public override void SendKey(KeyInput key)
+    {
+        if (Keysyms.Find(key) is not { } keysym) return;
+        var m = new byte[8];
+        m[0] = 4;
+        m[1] = key.Down ? (byte)1 : (byte)0;
+        BinaryPrimitives.WriteUInt32BigEndian(m.AsSpan(4), keysym);
+        Send(m);
+    }
+
+    public override bool SyncsClipboardText => syncClipboard;
+
+    /// <summary>对方不支持扩展剪贴板时只能发 Latin-1，含其他文字（如中文）的内容会被忽略。</summary>
+    public override void SendClipboardText(string text)
+    {
+        if (!syncClipboard || text.Length > MaxClipboard / 4) return; // UTF-8 最多每个字符 3 字节，再加换行转换
+        uint server;
+        lock (_clipboardGate) (_clipboardText, server) = (text, _serverClipboard);
+        if ((server & ExtendedClipboard.Notify) != 0)
+            SendCutText(ExtendedClipboard.Header(ExtendedClipboard.Notify | ExtendedClipboard.Text), extended: true);
+        else if (server != 0)
+            SendCutText(ExtendedClipboard.ProvideText(text), extended: true);
+        else if (text.All(c => c <= 0xff))
+            SendCutText(Encoding.Latin1.GetBytes(text.ReplaceLineEndings("\n")), extended: false);
+    }
+
+    void SendCutText(byte[] body, bool extended)
+    {
+        var m = new byte[8 + body.Length];
+        m[0] = 6;
+        BinaryPrimitives.WriteInt32BigEndian(m.AsSpan(4), extended ? -body.Length : body.Length);
+        body.CopyTo(m, 8);
+        Send(m);
+    }
+
+    // ---------------------------------------------------------------- 读取辅助
+
+    async Task<byte[]> ReadAsync(int count, CancellationToken ct)
+    {
+        var data = new byte[count];
+        await _stream.ReadExactlyAsync(data, ct);
+        return data;
+    }
+
+    async ValueTask<ReadOnlyMemory<byte>> ReadSmallAsync(int count, CancellationToken ct)
+    {
+        await _stream.ReadExactlyAsync(_small.AsMemory(0, count), ct);
+        return _small.AsMemory(0, count);
+    }
+
+    async ValueTask<int> ReadUInt16Async(CancellationToken ct) =>
+        BinaryPrimitives.ReadUInt16BigEndian((await ReadSmallAsync(2, ct)).Span);
+
+    async ValueTask<uint> ReadUInt32Async(CancellationToken ct) =>
+        BinaryPrimitives.ReadUInt32BigEndian((await ReadSmallAsync(4, ct)).Span);
+
+    async Task<string> ReadTextAsync(CancellationToken ct) =>
+        Encoding.UTF8.GetString(await ReadAsync(CheckLength(await ReadUInt32Async(ct), MaxText), ct));
+
+    async Task SkipAsync(long count, CancellationToken ct)
+    {
+        var scratch = new byte[(int)Math.Min(count, 8192)];
+        while (count > 0)
+        {
+            int n = (int)Math.Min(count, scratch.Length);
+            await _stream.ReadExactlyAsync(scratch.AsMemory(0, n), ct);
+            count -= n;
+        }
+    }
+
+    static int CheckLength(uint length, int max) =>
+        length <= max ? (int)length : throw new RemoteSessionException("服务器发来的数据过大");
+}
