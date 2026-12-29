@@ -164,6 +164,13 @@ public sealed partial class MainPage
     {
         try
         {
+            if (PickSavePath is not null)
+            {
+                if (await PickSavePath(fileName, extension) is not { } path) return;
+                await File.WriteAllBytesAsync(path, content());
+                (_error.Value, _message.Value) = ("", $"已导出到 {Path.GetFileName(path)}，不含密码");
+                return;
+            }
             var file = await Root!.Host!.Platform.Files.SaveFileAsync(new FilePickerOptions { Title = "导出", SuggestedFileName = fileName, DefaultExtension = extension });
             if (file is null) return;
             await using (var stream = await file.OpenWriteAsync()) await stream.WriteAsync(content());

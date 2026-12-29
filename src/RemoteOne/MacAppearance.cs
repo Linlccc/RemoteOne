@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using AwAUI.Platform;
 using AwAUI.Themes.Fluent;
@@ -35,19 +34,8 @@ internal static class MacAppearance
     /// <summary>深色外观的名称（DarkAqua、VibrantDark、高对比度的深色）都含 Dark。</summary>
     static bool IsDark()
     {
-        nint app = Send(GetClass("NSApplication"), GetSelector("sharedApplication"));
-        nint name = Send(Send(app, GetSelector("effectiveAppearance")), GetSelector("name"));
-        return Marshal.PtrToStringUTF8(Send(name, GetSelector("UTF8String")))?.Contains("Dark", StringComparison.Ordinal) == true;
+        nint app = ObjC.Send(ObjC.Class("NSApplication"), "sharedApplication");
+        nint name = ObjC.Send(ObjC.Send(app, "effectiveAppearance"), "name");
+        return ObjC.Text(name)?.Contains("Dark", StringComparison.Ordinal) == true;
     }
-
-    const string ObjC = "/usr/lib/libobjc.A.dylib";
-
-    [DllImport(ObjC, EntryPoint = "objc_getClass")]
-    private static extern nint GetClass([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
-
-    [DllImport(ObjC, EntryPoint = "sel_registerName")]
-    private static extern nint GetSelector([MarshalAs(UnmanagedType.LPUTF8Str)] string name);
-
-    [DllImport(ObjC, EntryPoint = "objc_msgSend")]
-    private static extern nint Send(nint receiver, nint selector);
 }

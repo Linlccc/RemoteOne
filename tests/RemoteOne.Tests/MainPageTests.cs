@@ -719,6 +719,30 @@ public sealed class MainPageTests : IDisposable
     }
 
     [Fact]
+    public void Exports_to_the_chosen_file()
+    {
+        string? path = null;
+        _app.Page.PickSavePath = (name, extension) =>
+        {
+            Assert.EndsWith("." + extension, name);
+            return Task.FromResult(path);
+        };
+        Click("export"); // 取消
+        Assert.Null(Find("message"));
+        Assert.Null(Find("error"));
+
+        path = Path.Combine(_directory, "list.json");
+        Click("export");
+        Until(() => Find("message") is not null, "导出完成");
+        Assert.Contains("192.168.1.20", File.ReadAllText(path));
+
+        path = Path.Combine(_directory, "missing", "list.json");
+        Click("export");
+        Until(() => Find("error") is not null, "写不进去时提示");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
     public void Favorites_come_first_and_the_layout_is_remembered()
     {
         SaveProfile("web.example", "Work");
