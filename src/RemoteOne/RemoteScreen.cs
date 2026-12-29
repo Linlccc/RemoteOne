@@ -24,6 +24,8 @@ public sealed partial class RemoteScreen : Component
     IDispatcher? _dispatcher;
     float _wheelX, _wheelY;
     int _presentQueued;
+    bool _useSystemCursor;
+    MacCursor? _systemCursor;
 
     readonly bool _viewOnly;
     readonly Action<RemoteScreen>? _mounted;
@@ -81,6 +83,7 @@ public sealed partial class RemoteScreen : Component
     protected override void OnMount()
     {
         _dispatcher = Root?.Host?.Dispatcher;
+        _useSystemCursor = OperatingSystem.IsMacOS() && Root?.Host?.Window.TryGetPlatformHandle() is not null;
         Session.EventRaised += OnSessionEvent;
         _mounted?.Invoke(this);
         Focus();
@@ -98,6 +101,8 @@ public sealed partial class RemoteScreen : Component
         _frame?.Dispose();
         _cursor?.Dispose();
         (_frame, _cursor) = (null, null);
+        if (OperatingSystem.IsMacOS()) _systemCursor?.Dispose();
+        _systemCursor = null;
     }
 
     // ---------------------------------------------------------------- 画面
@@ -144,7 +149,7 @@ public sealed partial class RemoteScreen : Component
         _cursor?.Dispose();
         _cursor = null;
         _cursorImage = image;
-        if (image is { Width: > 0, Height: > 0 })
+        if (!_useSystemCursor && image is { Width: > 0, Height: > 0 })
         {
             _cursor = new Bitmap(new PixelSize(image.Width, image.Height), PixelFormat.Bgra8888);
             for (int y = 0; y < image.Height; y++) image.Pixels.AsSpan(y * image.Width * 4, image.Width * 4).CopyTo(_cursor.GetRow(y));
@@ -152,16 +157,27 @@ public sealed partial class RemoteScreen : Component
         }
         Invalidate();
         Repaint();
-        HideLocalCursor();
+        ApplySystemCursor();
     }
 
-    /// <summary>远端的光标由我们画，本机的要藏起来。其他系统由 cursor:none 完成。</summary>
-    void HideLocalCursor()
+    /// <summary>
+    /// macOS 上把远端的光标交给系统显示。框架在 Mac 上也不支持 cursor:none，自己画会和本机的箭头重叠。
+    /// 其他系统由 cursor:none 隐藏本机光标，在 <see cref="Paint"/> 里画远端的。
+    /// </summary>
+    void ApplySystemCursor()
     {
-        if (!OperatingSystem.IsMacOS() || _cursorImage is null || _pointer is null || Root?.Host?.Window.TryGetPlatformHandle() is null) return;
+        if (!_useSystemCursor || _cursorImage is null || _pointer is null) return;
         _dispatcher?.Post(() => // 排在框架处理完这次鼠标事件之后
         {
-            if (OperatingSystem.IsMacOS() && _cursorImage is not null && _pointer is not null) MacCursor.Hide();
+            if (!OperatingSystem.IsMacOS() || _cursorImage is not { } image || _pointer is null || _frame is null || _surface.Current is not { } element) return;
+            float scale = Fit(element.GetBoundingClientRect(), _frame, (float)(Root?.Host?.EffectiveRenderScale ?? 1)).Width / _frame.Width;
+            if (scale <= 0) return;
+            if (_systemCursor?.Matches(image, scale) != true)
+            {
+                _systemCursor?.Dispose();
+                _systemCursor = new MacCursor(image, scale);
+            }
+            _systemCursor.Apply();
         });
     }
 
@@ -223,7 +239,7 @@ public sealed partial class RemoteScreen : Component
         // 两边的按钮标志位定义相同
         if (!_viewOnly && ToRemote(e.Position) is var (x, y)) Session.SendPointer(x, y, (RemoteButtons)e.Buttons);
         if (_cursor is not null) Repaint();
-        HideLocalCursor();
+        ApplySystemCursor();
     }
 
     void ReleaseButtons(Point position)

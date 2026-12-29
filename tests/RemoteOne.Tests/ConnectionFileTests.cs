@@ -64,10 +64,10 @@ public sealed class ConnectionFileTests
         Assert.Equal("pc", ConnectionFiles.Read("old.json", """[{"Host":"pc","Port":3389}]"""u8.ToArray()).Connections.Single().Host);
 
     [Fact]
-    public void Passwords_are_only_written_encrypted()
+    public void Encryption_hides_everything_and_is_optional()
     {
         var package = new ExportPackage { Connections = [s_profile], Credentials = [s_credential], Passwords = new() { [s_credential.Id] = "hunter2" } };
-        Assert.Throws<ArgumentException>(() => ConnectionFiles.ToJson(package));
+        Assert.Equal("hunter2", ConnectionFiles.Read("a.json", ConnectionFiles.ToJson(package)).Passwords![s_credential.Id]);
         byte[] file = ConnectionFiles.ToJson(package, "file password");
         string text = Encoding.UTF8.GetString(file);
         Assert.DoesNotContain("hunter2", text);

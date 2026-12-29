@@ -765,6 +765,17 @@ public sealed class MainPageTests : IDisposable
         _app.Page.PickSavePath = _ => Task.FromResult<string?>(path);
         Click("export");
         Screenshot("export");
+        Click("export-passwords"); // 默认建议加密，可以取消
+        Click("export-encrypt");
+        Assert.NotNull(Find("export-plain"));
+        Assert.Null(Find("file-password"));
+        Screenshot("export-plain");
+        Click("export-confirm");
+        Until(() => Find("message") is not null, "不加密导出");
+        Assert.Contains("hunter2", Read("export.json"));
+        File.Delete(path);
+
+        Click("export");
         Click("export-passwords");
         Fill("file-password", "short");
         Click("export-confirm");

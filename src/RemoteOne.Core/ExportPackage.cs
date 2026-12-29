@@ -10,7 +10,7 @@ public sealed record ExportPackage
     public List<ConnectionProfile> Connections { get; init; } = [];
     public List<SavedCredential> Credentials { get; init; } = [];
 
-    /// <summary>凭证 Id 对应的密码，只会出现在加密的文件里。</summary>
+    /// <summary>凭证 Id 对应的密码；null 表示用户没有选择导出密码。</summary>
     public Dictionary<Guid, string>? Passwords { get; init; }
 }
 

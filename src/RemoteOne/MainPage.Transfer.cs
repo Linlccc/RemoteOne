@@ -12,7 +12,7 @@ public sealed partial class MainPage
     const int MinFilePassword = 8;
 
     readonly State<Transfer> _transfer = new(Transfer.None);
-    readonly State<bool> _exportConnections = new(true), _exportCredentials = new(true), _exportPasswords = new(false);
+    readonly State<bool> _exportConnections = new(true), _exportCredentials = new(true), _exportPasswords = new(false), _encryptFile = new(false);
     readonly State<string> _filePassword = new(""), _filePasswordAgain = new(""), _transferError = new("");
 
     /// <summary>选中的文件里有加密的，等用户填写密码。</summary>
@@ -44,20 +44,27 @@ public sealed partial class MainPage
     {
         _exportConnections.Value = !_managing.Value;
         _exportCredentials.Value = _credentials.Value.Count > 0;
-        _exportPasswords.Value = false;
+        _exportPasswords.Value = _encryptFile.Value = false;
         OpenTransfer(Transfer.Export);
+    }
+
+    /// <summary>带密码时默认建议加密，用户可以取消。</summary>
+    void SetExportPasswords(bool on)
+    {
+        _exportPasswords.Value = on;
+        if (on) _encryptFile.Value = true;
     }
 
     async void ExportPackageFile()
     {
         try
         {
-            bool withPasswords = ExportsPasswords;
+            bool withPasswords = ExportsPasswords, encrypt = _encryptFile.Value;
             string filePassword = _filePassword.Value;
             _transferError.Value =
                 !_exportConnections.Value && !_exportCredentials.Value ? "请至少选择一项"
-                : withPasswords && filePassword.Length < MinFilePassword ? $"文件密码至少 {MinFilePassword} 个字符"
-                : withPasswords && filePassword != _filePasswordAgain.Value ? "两次输入的文件密码不一样"
+                : encrypt && filePassword.Length < MinFilePassword ? $"文件密码至少 {MinFilePassword} 个字符"
+                : encrypt && filePassword != _filePasswordAgain.Value ? "两次输入的文件密码不一样"
                 : "";
             if (_transferError.Value.Length > 0) return;
 
@@ -68,8 +75,9 @@ public sealed partial class MainPage
                 Passwords = withPasswords ? await ReadPasswordsAsync() : null,
             };
             int missing = withPasswords ? package.Credentials.Count - package.Passwords!.Count : 0;
-            string note = !withPasswords ? "，不含密码" : missing > 0 ? $"，已加密；有 {missing} 份凭证没有读到密码" : "，含密码，已加密";
-            if (await SaveFileAsync("RemoteOne 导出.json", "json", () => ConnectionFiles.ToJson(package, withPasswords ? filePassword : null), note)) CloseTransfer();
+            string note = (withPasswords ? "，含密码" : "，不含密码") + (encrypt ? "，已加密" : withPasswords ? "，没有加密，请妥善保管" : "")
+                + (missing > 0 ? $"；有 {missing} 份凭证没有读到密码" : "");
+            if (await SaveFileAsync("RemoteOne 导出.json", "json", () => ConnectionFiles.ToJson(package, encrypt ? filePassword : null), note)) CloseTransfer();
         }
         catch (Exception e) { _transferError.Value = "导出失败：" + e.Message; }
     }

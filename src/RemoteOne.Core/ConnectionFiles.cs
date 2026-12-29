@@ -8,10 +8,9 @@ public static class ConnectionFiles
 {
     public const int MaxFileSize = 1 << 20;
 
-    /// <param name="filePassword">给出时整个文件加密。含有密码的内容必须加密。</param>
+    /// <param name="filePassword">给出时整个文件加密。</param>
     public static byte[] ToJson(ExportPackage package, string? filePassword = null)
     {
-        if (package.Passwords is not null && string.IsNullOrEmpty(filePassword)) throw new ArgumentException("含有密码的文件必须加密", nameof(filePassword));
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(package, StoreJson.Default.ExportPackage);
         return string.IsNullOrEmpty(filePassword)
             ? json
@@ -53,7 +52,7 @@ public static class ConnectionFiles
             return JsonSerializer.Deserialize(json, StoreJson.Default.ExportPackage)!;
         }
         if (!root.TryGetProperty(nameof(ExportPackage.Connections), out _)) throw new JsonException();
-        return root.Deserialize(StoreJson.Default.ExportPackage)! with { Passwords = null }; // 明文里不该有密码
+        return root.Deserialize(StoreJson.Default.ExportPackage)!;
     }
 
     public static byte[] ToRdp(ConnectionProfile p)
