@@ -7,6 +7,9 @@ public sealed record ConnectionProfile
 {
     public Guid Id { get; init; } = Guid.NewGuid();
     public string Name { get; init; } = "";
+
+    /// <summary>列表里的分组，空表示没有分组。</summary>
+    public string Group { get; init; } = "";
     public RemoteProtocol Protocol { get; init; }
     public string Host { get; init; } = "";
     public int Port { get; init; }

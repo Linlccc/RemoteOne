@@ -228,6 +228,74 @@ public sealed class MainPageTests : IDisposable
         Assert.Empty(_errors);
     }
 
+    void SaveProfile(string host, string group)
+    {
+        Click("new-profile");
+        Fill("host", host);
+        Fill("group", group);
+        Click("save");
+    }
+
+    [Fact]
+    public void Groups_collapse_and_reuse_existing_names()
+    {
+        Assert.Null(Find("group-")); // 没有任何分组时不显示标题
+        SaveProfile("web.example", "Work");
+        SaveProfile("db.example", "work"); // 大小写不同仍是同一组
+        SaveProfile("nas.home", "Home");
+        Click("new-profile");
+        Fill("host", "tv.home");
+        Click("pick-Home");
+        Click("save");
+        Assert.Equal("Home", new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "tv.home").Group);
+        Assert.True(Top("group-Home") < Top("group-Work") && Top("group-Work") < Top("group-")); // 未分组在最后
+        Screenshot("groups");
+
+        Click("group-Work");
+        Assert.Null(Find("profile-1"));
+        Assert.Null(Find("profile-2"));
+        Assert.NotNull(Find("profile-3"));
+        Fill("search", "db"); // 折叠的组里也要搜得到
+        Assert.NotNull(Find("profile-2"));
+        Fill("search", "");
+        Assert.Null(Find("profile-2"));
+        Click("group-Work");
+        Assert.NotNull(Find("profile-2"));
+        Assert.Empty(_errors);
+
+        float Top(string id) => Find(id)!.GetBoundingClientRect().Y;
+    }
+
+    [Fact]
+    public void Search_matches_every_word_and_enter_connects_the_only_result()
+    {
+        using var server = new FakeVncServer();
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Fill("name", "Lab Mac");
+        Fill("group", "Office");
+        Click("save");
+        SaveProfile("lab.example", "");
+
+        Fill("search", "LAB");
+        Assert.NotNull(Find("profile-1"));
+        Assert.NotNull(Find("profile-2"));
+        Assert.Null(Find("profile-0"));
+        _window.TypeKey(PhysicalKey.Enter); // 不止一台时不连接
+        Frames();
+        Assert.Null(Find("tab-0"));
+        Fill("search", "nothing");
+        Assert.NotNull(Find("no-match"));
+        Fill("search", "lab office");
+        Assert.Null(Find("profile-2"));
+        Screenshot("search");
+        _window.TypeKey(PhysicalKey.Enter);
+        Until(() => server.UpdateRequests.Count > 0, "回车连接");
+        Disconnect();
+        Assert.Empty(_errors);
+    }
+
     string Read(string file) => File.ReadAllText(Path.Combine(_directory, file));
 
     void Disconnect()

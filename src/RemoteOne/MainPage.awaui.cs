@@ -62,6 +62,7 @@ public partial class MainPage
         _username.Value = profile.Username;
         _domain.Value = profile.Domain;
         _name.Value = profile.Name;
+        _group.Value = profile.Group;
         _syncClipboard.Value = profile.SyncClipboard;
         _playAudio.Value = profile.PlayAudio;
         SelectCredential(profile.CredentialId);
@@ -88,6 +89,7 @@ public partial class MainPage
         {
             Id = _editingId.Value ?? Guid.NewGuid(),
             Name = _name.Value.Trim(),
+            Group = _group.Value.Trim(),
             Protocol = _protocol.Value,
             Host = host,
             Port = port,
@@ -104,7 +106,9 @@ public partial class MainPage
         if (ReadForm() is not { } profile) return;
         try { profile = await RememberAsync(profile); }
         catch (Exception e) { _error.Value = "保存密码失败：" + e.Message; return; }
-        if (Store(profile)) Edit(profile);
+        if (!Store(profile)) return;
+        if (!Matches(profile)) _search.Value = ""; // 刚保存的要看得到
+        Edit(profile);
     }
 
     bool Store(ConnectionProfile profile)
@@ -183,7 +187,12 @@ public partial class MainPage
 
         // 连接过的都留在列表里；没有选中已保存的连接时，同一台电脑和账户不重复添加
         if (_editingId.Value is null && _profiles.Value.Find(p => IsSameTarget(p, profile)) is { } known)
-            profile = profile with { Id = known.Id, Name = profile.Name.Length > 0 ? profile.Name : known.Name };
+            profile = profile with
+            {
+                Id = known.Id,
+                Name = profile.Name.Length > 0 ? profile.Name : known.Name,
+                Group = profile.Group.Length > 0 ? profile.Group : known.Group,
+            };
         Store(profile);
         string error = _error.Value;
 
