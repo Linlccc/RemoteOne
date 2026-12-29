@@ -1,0 +1,58 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace RemoteOne.Core;
+
+[JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(List<ConnectionProfile>))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
+internal sealed partial class StoreJson : JsonSerializerContext;
+
+internal static class StoreFile
+{
+    /// <summary>先写临时文件再替换，避免中途退出留下半个文件。</summary>
+    public static void Write(string path, byte[] json)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temp = path + ".tmp";
+        File.WriteAllBytes(temp, json);
+        File.Move(temp, path, overwrite: true);
+    }
+}
+
+public sealed class ProfileStore(string path)
+{
+    public List<ConnectionProfile> Load() =>
+        File.Exists(path)
+            ? JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.ListConnectionProfile) ?? []
+            : [];
+
+    public void Save(List<ConnectionProfile> profiles) =>
+        StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(profiles, StoreJson.Default.ListConnectionProfile));
+}
+
+/// <summary>用户确认过的服务器证书指纹（首次使用即信任，之后变化要重新确认）。</summary>
+public sealed class CertificateTrustStore(string path)
+{
+    readonly Lock _gate = new();
+
+    public string? Find(string endpoint)
+    {
+        lock (_gate) return Load().GetValueOrDefault(endpoint);
+    }
+
+    public void Trust(string endpoint, string fingerprint)
+    {
+        lock (_gate)
+        {
+            var all = Load();
+            all[endpoint] = fingerprint;
+            StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(all, StoreJson.Default.DictionaryStringString));
+        }
+    }
+
+    Dictionary<string, string> Load() =>
+        File.Exists(path)
+            ? JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.DictionaryStringString) ?? []
+            : [];
+}

@@ -1,0 +1,211 @@
+using AwAUI;
+using AwAUI.Graphics;
+using AwAUI.Platform;
+using AwAUI.Threading;
+using AwAUI.UI;
+using RemoteOne.Core;
+
+namespace RemoteOne;
+
+/// <summary>
+/// 显示一个会话的画面并转发输入。一个实例只服务一个会话，换会话时由父组件用 key 重建。
+/// </summary>
+public sealed partial class RemoteScreen : Component
+{
+    // AwAUI 把一格滚轮换算成 3 行、共 100 逻辑像素；协议用 1/120 格
+    const float WheelUnitsPerPixel = 1.2f;
+
+    readonly Ref<Element> _surface = new();
+    readonly PressedKeys _keys;
+    Bitmap? _frame, _cursor;
+    CursorImage? _cursorImage;
+    Point? _pointer;
+    PointerButtons _buttons;
+    IDispatcher? _dispatcher;
+    float _wheelX, _wheelY;
+    int _presentQueued;
+
+    public RemoteScreen(RemoteSession session)
+    {
+        Session = session;
+        _keys = new PressedKeys(session.SendKey);
+    }
+
+    public RemoteSession Session { get; }
+
+    protected override Node Build() => new DrawingSurface(Paint)
+    {
+        Ref = _surface,
+        TabIndex = 0,
+        AriaLabel = "远程桌面画面",
+        Style = "flex:1;min-width:0;align-self:stretch;outline:none;cursor:" + (_cursorImage is null ? "default" : "none"),
+        OnContentBoxChanged = (box, _) => Session.RequestResize((int)box.Width, (int)box.Height),
+        OnPointerDown = e =>
+        {
+            e.CurrentTarget?.SetPointerCapture(e.PointerId);
+            ForwardPointer(e);
+        },
+        OnPointerUp = ForwardPointer,
+        OnPointerMove = ForwardPointer,
+        OnPointerCancel = e => ReleaseButtons(e.Position),
+        OnPointerLeave = _ =>
+        {
+            _pointer = null;
+            if (_cursor is not null) Repaint();
+        },
+        OnWheel = ForwardWheel,
+        OnKeyDown = e => ForwardKey(e, down: true),
+        OnKeyUp = e => ForwardKey(e, down: false),
+        OnBlur = _ => _keys.ReleaseAll(),
+    };
+
+    protected override void OnMount()
+    {
+        _dispatcher = Root?.Host?.Dispatcher;
+        Session.EventRaised += OnSessionEvent;
+        _surface.Current?.Focus();
+        Present();
+    }
+
+    protected override void OnUnmount()
+    {
+        Session.EventRaised -= OnSessionEvent;
+        _dispatcher = null;
+        _frame?.Dispose();
+        _cursor?.Dispose();
+        (_frame, _cursor) = (null, null);
+    }
+
+    // ---------------------------------------------------------------- 画面
+
+    void OnSessionEvent(SessionEvent e)
+    {
+        switch (e)
+        {
+            case FrameUpdated:
+                // 界面来不及画时合并多次更新，脏区由 Framebuffer 累积
+                if (Interlocked.Exchange(ref _presentQueued, 1) == 0) _dispatcher?.Post(Present);
+                break;
+            case CursorChanged cursor:
+                _dispatcher?.Post(() => SetCursor(cursor.Image));
+                break;
+        }
+    }
+
+    void Present()
+    {
+        Volatile.Write(ref _presentQueued, 0);
+        if (_dispatcher is null) return;
+        var source = Session.Framebuffer;
+        if (_frame is null || !source.CopyDirtyTo(_frame.Address, _frame.RowBytes, _frame.Width, _frame.Height, full: false))
+        {
+            Bitmap next;
+            do
+            {
+                int width, height;
+                lock (source.Gate) (width, height) = (source.Width, source.Height);
+                if (width == 0) return;
+                next = new Bitmap(new PixelSize(width, height), source.Order == PixelOrder.Bgra ? PixelFormat.Bgra8888 : PixelFormat.Rgba8888);
+            } while (!source.CopyDirtyTo(next.Address, next.RowBytes, next.Width, next.Height, full: true));
+            _frame?.Dispose();
+            _frame = next;
+        }
+        _frame.Invalidate();
+        Repaint();
+    }
+
+    void SetCursor(CursorImage? image)
+    {
+        if (_dispatcher is null) return;
+        _cursor?.Dispose();
+        _cursor = null;
+        _cursorImage = image;
+        if (image is { Width: > 0, Height: > 0 })
+        {
+            _cursor = new Bitmap(new PixelSize(image.Width, image.Height), PixelFormat.Bgra8888);
+            for (int y = 0; y < image.Height; y++) image.Pixels.AsSpan(y * image.Width * 4, image.Width * 4).CopyTo(_cursor.GetRow(y));
+            _cursor.Invalidate();
+        }
+        Invalidate();
+        Repaint();
+    }
+
+    void Repaint() => (_surface.Current as DrawingSurfaceElement)?.InvalidatePaint();
+
+    /// <summary>画面在内容盒里等比缩放并居中。</summary>
+    static Rect Fit(Rect box, Bitmap frame)
+    {
+        float scale = Math.Min(box.Width / frame.Width, box.Height / frame.Height);
+        float w = frame.Width * scale, h = frame.Height * scale;
+        return new Rect(box.X + (box.Width - w) / 2, box.Y + (box.Height - h) / 2, w, h);
+    }
+
+    void Paint(DrawingSurfacePaintContext context)
+    {
+        var dc = context.DrawingContext;
+        dc.FillRect(context.ContentBox, Color.Black);
+        if (_frame is null || context.ContentBox.Width <= 0 || context.ContentBox.Height <= 0) return;
+
+        var target = Fit(context.ContentBox, _frame);
+        // 整数倍放大时用最近邻，文字边缘保持锐利
+        float ratio = target.Width / _frame.Width * context.Scale;
+        bool crisp = ratio >= 1 && Math.Abs(ratio - MathF.Round(ratio)) < 0.001f;
+        dc.DrawImage(_frame, target, crisp ? ImageSampling.Nearest : ImageSampling.Linear);
+
+        if (_cursor is not null && _cursorImage is { } cursor && _pointer is { } p && _surface.Current is { } element)
+        {
+            var client = element.GetBoundingClientRect();
+            float scale = target.Width / _frame.Width;
+            dc.DrawImage(_cursor, new Rect(
+                context.ContentBox.X + p.X - client.X - cursor.HotspotX * scale,
+                context.ContentBox.Y + p.Y - client.Y - cursor.HotspotY * scale,
+                cursor.Width * scale, cursor.Height * scale));
+        }
+    }
+
+    // ---------------------------------------------------------------- 输入
+
+    (int X, int Y)? ToRemote(Point position)
+    {
+        if (_frame is null || _surface.Current is not { } element) return null;
+        var target = Fit(element.GetBoundingClientRect(), _frame);
+        if (target.Width <= 0 || target.Height <= 0) return null;
+        return ((int)Math.Clamp((position.X - target.X) * _frame.Width / target.Width, 0, _frame.Width - 1),
+            (int)Math.Clamp((position.Y - target.Y) * _frame.Height / target.Height, 0, _frame.Height - 1));
+    }
+
+    void ForwardPointer(PointerEvent e)
+    {
+        _pointer = e.Position;
+        _buttons = e.Buttons;
+        // 两边的按钮标志位定义相同
+        if (ToRemote(e.Position) is var (x, y)) Session.SendPointer(x, y, (RemoteButtons)e.Buttons);
+        if (_cursor is not null) Repaint();
+    }
+
+    void ReleaseButtons(Point position)
+    {
+        if (_buttons == PointerButtons.None) return;
+        _buttons = PointerButtons.None;
+        if (ToRemote(position) is var (x, y)) Session.SendPointer(x, y, RemoteButtons.None);
+    }
+
+    void ForwardWheel(WheelEvent e)
+    {
+        e.PreventDefault();
+        if (ToRemote(e.Position) is not var (x, y)) return;
+        _wheelX += e.DeltaX * WheelUnitsPerPixel;
+        _wheelY -= e.DeltaY * WheelUnitsPerPixel; // 协议以向上为正
+        int horizontal = (int)_wheelX, vertical = (int)_wheelY;
+        _wheelX -= horizontal;
+        _wheelY -= vertical;
+        if (horizontal != 0 || vertical != 0) Session.SendWheel(x, y, horizontal, vertical);
+    }
+
+    void ForwardKey(KeyEvent e, bool down)
+    {
+        e.PreventDefault();
+        e.StopPropagation();
+        _keys.Handle(new KeyInput(e.PhysicalKey.ToString(), e.Key, down));
+    }
+}
