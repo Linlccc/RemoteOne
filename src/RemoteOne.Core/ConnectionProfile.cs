@@ -10,6 +10,9 @@ public sealed record ConnectionProfile
 
     /// <summary>列表里的分组，空表示没有分组。</summary>
     public string Group { get; init; } = "";
+
+    /// <summary>收藏的排在列表最前面。</summary>
+    public bool IsFavorite { get; init; }
     public RemoteProtocol Protocol { get; init; }
     public string Host { get; init; } = "";
     public int Port { get; init; }

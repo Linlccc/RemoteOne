@@ -7,6 +7,9 @@ namespace RemoteOne.Core;
 [JsonSerializable(typeof(List<ConnectionProfile>))]
 [JsonSerializable(typeof(List<SavedCredential>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(ViewSettings))]
+[JsonSerializable(typeof(ExportPackage))]
+[JsonSerializable(typeof(EncryptedPackage))]
 internal sealed partial class StoreJson : JsonSerializerContext;
 
 internal static class StoreFile
@@ -30,6 +33,28 @@ public sealed class ProfileStore(string path)
 
     public void Save(List<ConnectionProfile> profiles) =>
         StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(profiles, StoreJson.Default.ListConnectionProfile));
+}
+
+/// <summary>界面上次的样子。</summary>
+public sealed record ViewSettings
+{
+    public List<string> CollapsedGroups { get; init; } = [];
+}
+
+/// <summary>只影响显示，读写失败都不打扰用户。</summary>
+public sealed class ViewSettingsStore(string path)
+{
+    public ViewSettings Load()
+    {
+        try { return JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.ViewSettings) is { CollapsedGroups: not null } saved ? saved : new(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return new(); }
+    }
+
+    public void Save(ViewSettings settings)
+    {
+        try { StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(settings, StoreJson.Default.ViewSettings)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
 }
 
 /// <summary>凭证里除密码以外的部分。</summary>

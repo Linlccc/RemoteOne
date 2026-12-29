@@ -14,7 +14,7 @@ public sealed partial class MainPage
     readonly State<bool> _remember = new(false), _askPassword = new(false);
 
     // 凭证页
-    readonly State<bool> _managing = new(false), _confirmDelete = new(false);
+    readonly State<bool> _managing = new(false), _credentialOpen = new(false), _confirmDelete = new(false);
     readonly State<Guid?> _credentialEditing = new(null);
     readonly State<string> _credentialName = new(""), _credentialUsername = new(""), _credentialPassword = new(""), _credentialDomain = new("");
     readonly State<string> _credentialError = new("");
@@ -51,10 +51,27 @@ public sealed partial class MainPage
 
     // ---------------------------------------------------------------- 凭证页
 
-    void ShowCredentials(SavedCredential? credential)
+    void ShowConnections() => _managing.Value = _credentialOpen.Value = false;
+
+    void ShowCredentials() => _managing.Value = true;
+
+    void OpenCredential(SavedCredential? credential)
     {
-        _managing.Value = true;
+        _managing.Value = _credentialOpen.Value = true;
         EditCredential(credential);
+    }
+
+    /// <summary>从连接表单里点“修改凭证”过来的，关掉后回到那张表单，填到一半的内容还在。</summary>
+    void CloseCredential()
+    {
+        EditCredential(null);
+        _credentialOpen.Value = false;
+        if (_panel.Value == Panel.Edit) _managing.Value = false;
+    }
+
+    void CloseCredentialOnEscape(KeyEvent e)
+    {
+        if (e.Key == "Escape") CloseCredential();
     }
 
     void EditCredential(SavedCredential? credential)
@@ -88,7 +105,7 @@ public sealed partial class MainPage
         try { await _vault.SaveAsync(credential, password.Length > 0 ? password : null); }
         catch (Exception e) { _credentialError.Value = "保存失败：" + e.Message; return; }
         _credentials.Value = _vault.Items;
-        EditCredential(credential);
+        CloseCredential();
     }
 
     /// <summary>第一次点只要求确认。删除后，用它的连接改为每次询问密码。</summary>
@@ -101,6 +118,6 @@ public sealed partial class MainPage
         _credentials.Value = _vault.Items;
         if (UseCount(id) > 0) Store([.. _profiles.Value.Select(p => p.CredentialId == id ? p with { CredentialId = null } : p)]);
         if (_credentialId.Value == id) SelectCredential(null);
-        EditCredential(null);
+        CloseCredential();
     }
 }

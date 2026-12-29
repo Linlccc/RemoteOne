@@ -18,6 +18,7 @@ public sealed class App : Application
     protected override Node CreateMainView() => new MainPage
     {
         DataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RemoteOne"),
+        PickSavePath = OperatingSystem.IsMacOS() ? MacSavePanel.PickAsync : null,
     };
 
     protected override void ConfigureMainWindow(WindowOptions options)
