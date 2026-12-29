@@ -85,10 +85,11 @@ public sealed class RdpServerTests : IDisposable
     {
         readonly CancellationTokenSource _stop = new();
 
-        public Running(int port, string directory, string userSuffix = "")
+        public Running(int port, string directory, string userSuffix = "", ConnectionProfile? profile = null)
         {
             var trust = new CertificateTrustStore(Path.Combine(directory, "certs.json"));
-            Session = new RdpSession("127.0.0.1", port, Login with { Username = Login.Username + userSuffix }, 1024, 768, trust, _ => Task.FromResult(true), playAudio: true);
+            Session = new RdpSession((profile ?? new()) with { Host = "127.0.0.1", Port = port }, Login with { Username = Login.Username + userSuffix },
+                1024, 768, new ServerIdentity(trust, _ => Task.FromResult(true)));
             Completion = Session.RunAsync(_stop.Token);
         }
 
@@ -137,6 +138,18 @@ public sealed class RdpServerTests : IDisposable
         Assert.Equal((1024, 768), running.Read(f => (f.Width, f.Height)));
         running.Session.RequestResize(1280, 800, 1);
         await running.Until(f => (f.Width, f.Height) == (1280, 800) && IsRed(f), "改成 1280×800");
+    }
+
+    [ServerFact]
+    public async Task Keeps_a_fixed_size_with_every_option_on()
+    {
+        using var proxy = new Proxy();
+        await using var running = new Running(proxy.Port, _directory,
+            profile: new() { DesktopWidth = 1280, DesktopHeight = 720, LowBandwidth = true, UseMicrophone = true, TransferFiles = true });
+        running.Session.RequestResize(1600, 900, 1);
+        await running.Desktop();
+        await Task.Delay(1000); // 超过合并改尺寸请求的时间
+        Assert.Equal((1280, 720), running.Read(f => (f.Width, f.Height)));
     }
 
     [ServerFact]

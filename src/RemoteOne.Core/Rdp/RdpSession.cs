@@ -1,7 +1,5 @@
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
 using Devolutions.IronRdp;
 using IronPixelFormat = Devolutions.IronRdp.PixelFormat;
@@ -13,15 +11,18 @@ namespace RemoteOne.Core.Rdp;
 /// 这里在发送凭据之前先核对证书。
 /// </summary>
 public sealed class RdpSession(
-    string host, int port, Credentials credentials, int width, int height,
-    CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirmCertificate, bool playAudio, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
+    ConnectionProfile profile, Credentials credentials, int width, int height,
+    ServerIdentity identity, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
 {
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
 
+    readonly bool _fixedSize = profile is { DesktopWidth: > 0, DesktopHeight: > 0 };
     readonly DirectDvcEventQueue _displayEvents = DirectDvcEventQueue.New(64);
     (uint ChannelId, ulong EndpointId, long MaxArea)? _displayChannel;
     DisplayLayout? _wantedLayout;
-    DisplayLayout _appliedLayout = DisplayLayout.Create(width, height, scale: 1);
+    DisplayLayout _appliedLayout = profile is { DesktopWidth: > 0, DesktopHeight: > 0 }
+        ? DisplayLayout.Create(profile.DesktopWidth, profile.DesktopHeight, scale: 1)
+        : DisplayLayout.Create(width, height, scale: 1);
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
     readonly SemaphoreSlim _writeLock = new(1, 1);
     readonly Lock _stageLock = new(), _inputLock = new();
@@ -44,14 +45,13 @@ public sealed class RdpSession(
         catch (IronRdpLibException e)
         {
             // IronRDP 把对端断开也包成自己的异常
-            throw new RemoteSessionException("RDP 连接中断：" + e.Message, e);
+            throw new RemoteSessionException("RDP 连接中断：" + e.Message, e) { IsNetworkFailure = true };
         }
-        catch (System.Security.Authentication.AuthenticationException e) { throw new RemoteSessionException("TLS 握手失败：" + e.Message, e); }
     }
 
     async Task RunSessionAsync(CancellationToken ct)
     {
-        using var client = await ConnectTcpAsync(host, port, ct);
+        using var client = await ConnectTcpAsync(profile.Host, profile.Port, ct);
         using var closeOnCancel = ct.Register(client.Dispose);
         var (result, framed) = await ConnectAsync(client, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -61,7 +61,7 @@ public sealed class RdpSession(
             ResetImage(result.DesktopSize);
             _stage = ActiveStage.New(result);
             _ready = true;
-            Raise(new SessionConnected(host));
+            Raise(new SessionConnected(profile.Host));
             writer = WriteLoopAsync(framed, stop.Token);
             if (clipboard is not null) clipboardPump = ClipboardLoopAsync(clipboard, stop.Token);
             var reader = ReadLoopAsync(framed, stop.Token);
@@ -91,17 +91,14 @@ public sealed class RdpSession(
         var connector = ClientConnector.New(BuildConfig(), client.Client.LocalEndPoint!.ToString()!);
         connector.WithDynamicChannelDirect(DisplayChannelConfig());
         if (clipboard is not null) connector.AttachStaticCliprdr(clipboard.BuildChannel());
-        if (playAudio)
+        if (profile.PlayAudio || profile.UseMicrophone)
         {
-            // 只播放，不启用麦克风。通道由连接持有，会话释放时停止播放
-            using var audio = NativeAudio.New(playback: true, capture: false, "", "", 0);
+            // 通道由连接持有，会话释放时停止播放和录音
+            using var audio = NativeAudio.New(playback: profile.PlayAudio, capture: profile.UseMicrophone, "", "", 0);
             connector.WithNativeAudio(audio);
         }
         using var buffer = WriteBuf.New();
 
-        SslStream tls;
-        X509Certificate2 certificate;
-        SslPolicyErrors errors = SslPolicyErrors.None;
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             timeout.CancelAfter(ConnectTimeout);
@@ -110,11 +107,6 @@ public sealed class RdpSession(
                 var plain = new Framed<NetworkStream>(client.GetStream());
                 while (!connector.ShouldPerformSecurityUpgrade())
                     await Connection.SingleSequenceStep(connector, buffer, plain, timeout.Token);
-
-                // 回调只记录结果；真正的信任判断在下面，那时还没有发送任何凭据
-                tls = new SslStream(client.GetStream(), false, (_, _, _, e) => { errors = e; return true; });
-                await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host, AllowTlsResume = false }, timeout.Token);
-                certificate = new X509Certificate2(tls.RemoteCertificate ?? throw new RemoteSessionException("服务器没有提供证书"));
             }
             catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
             {
@@ -122,23 +114,20 @@ public sealed class RdpSession(
             }
         }
 
-        using (certificate)
-        {
-            if (errors != SslPolicyErrors.None) await VerifyFingerprintAsync(certificate);
-            connector.MarkSecurityUpgradeAsDone();
-            var framed = new Framed<SslStream>(tls);
-            if (connector.ShouldPerformCredssp()) await AuthenticateAsync(connector, framed, certificate.GetPublicKey(), buffer, ct);
+        var (tls, publicKey) = await identity.AuthenticateAsync(client.GetStream(), profile.Host, profile.Port, ConnectTimeout, ct);
+        connector.MarkSecurityUpgradeAsDone();
+        var framed = new Framed<SslStream>(tls);
+        if (connector.ShouldPerformCredssp()) await AuthenticateAsync(connector, framed, publicKey, buffer, ct);
 
-            while (!connector.DynState.IsTerminal())
-                await Connection.SingleSequenceStep(connector, buffer, framed, ct);
-            using var state = connector.ConsumeAndCastToClientConnectorState();
-            return state.EnumType switch
-            {
-                ClientConnectorStateType.Connected => (state.GetConnectedResult(), framed),
-                ClientConnectorStateType.Redirected => throw new RemoteSessionException("服务器要求重定向到另一台主机，暂不支持"),
-                _ => throw new RemoteSessionException("RDP 连接失败"),
-            };
-        }
+        while (!connector.DynState.IsTerminal())
+            await Connection.SingleSequenceStep(connector, buffer, framed, ct);
+        using var state = connector.ConsumeAndCastToClientConnectorState();
+        return state.EnumType switch
+        {
+            ClientConnectorStateType.Connected => (state.GetConnectedResult(), framed),
+            ClientConnectorStateType.Redirected => throw new RemoteSessionException("服务器要求重定向到另一台主机，暂不支持"),
+            _ => throw new RemoteSessionException("RDP 连接失败"),
+        };
     }
 
     DirectDvcConfig DisplayChannelConfig()
@@ -160,27 +149,27 @@ public sealed class RdpSession(
         builder.Autologon = true; // 没有 NLA 时也直接用填好的密码登录，不用在远端再输一遍
         builder.ClientName = "RemoteOne";
         builder.ClientDir = "C:\\";
-        builder.PerformanceFlags = PerformanceFlags.NewDefault();
+        builder.PerformanceFlags = profile.LowBandwidth ? PlainDesktop() : PerformanceFlags.NewDefault();
         builder.EnableServerPointer = true;
         builder.PointerSoftwareRendering = false;
         return builder.Build();
     }
 
-    async Task VerifyFingerprintAsync(X509Certificate2 certificate)
+    static PerformanceFlags PlainDesktop()
     {
-        string endpoint = $"{host.ToLowerInvariant()}:{port}";
-        string fingerprint = Convert.ToHexString(SHA256.HashData(certificate.RawData));
-        string? known = trustStore.Find(endpoint);
-        if (known == fingerprint) return;
-        if (!await confirmCertificate(new(endpoint, certificate.Subject, fingerprint, Changed: known is not null)))
-            throw new RemoteSessionException("未信任服务器证书，已取消连接");
-        trustStore.Trust(endpoint, fingerprint);
+        var flags = PerformanceFlags.NewEmpty();
+        foreach (var flag in (ReadOnlySpan<PerformanceFlagsType>)
+            [PerformanceFlagsType.DisableWallpaper, PerformanceFlagsType.DisableFullWindowDrag, PerformanceFlagsType.DisableMenuAnimations, PerformanceFlagsType.DisableTheming])
+            flags.AddFlag(flag);
+        return flags;
     }
 
-    /// <summary>网络级身份验证（CredSSP + NTLM）。</summary>
+    /// <summary>网络级身份验证（CredSSP）。填了域控制器时先用 Kerberos，否则用 NTLM。</summary>
     async Task AuthenticateAsync(ClientConnector connector, Framed<SslStream> framed, byte[] publicKey, WriteBuf buffer, CancellationToken ct)
     {
-        var init = CredsspSequence.Init(connector, host, publicKey, CredsspPackage.Ntlm, null);
+        var kdc = profile.KerberosKdc.Length > 0 ? KerberosClient.ParseAddress(profile.KerberosKdc) : null;
+        var init = CredsspSequence.Init(connector, profile.Host, publicKey,
+            kdc is null ? CredsspPackage.Ntlm : CredsspPackage.Negotiate, kdc is null ? null : KerberosConfig.NewWithKdcUrl(kdc.ToString()));
         var sequence = init.GetCredsspSequence();
         var request = init.GetTsRequest();
         while (true)
@@ -189,8 +178,12 @@ public sealed class RdpSession(
             using (var generator = sequence.ProcessTsRequest(request))
             {
                 var step = generator.Start();
-                // NTLM 不需要联系域控制器，所以不会挂起等待网络请求
-                if (!step.IsCompleted()) throw new RemoteSessionException("服务器要求 Kerberos 认证，暂不支持");
+                while (step.IsSuspended())
+                {
+                    if (kdc is null) throw new RemoteSessionException("服务器要求 Kerberos 登录，请填写域控制器地址");
+                    using var data = step.NetworkRequestIfSuspended!.Data;
+                    step = generator.Resume(await KerberosClient.SendAsync(kdc, ToBytes(data), ct));
+                }
                 state = step.ClientStateIfCompleted;
             }
 
@@ -441,6 +434,7 @@ public sealed class RdpSession(
 
     public override void RequestResize(int width, int height, float scale)
     {
+        if (_fixedSize) return;
         // 拖动窗口时尺寸连续变化，停下来再发
         _resizeDelay?.Cancel();
         var delay = _resizeDelay = new CancellationTokenSource();

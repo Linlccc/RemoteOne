@@ -26,7 +26,15 @@
             <div class="grow"></div>
             @if (_active.Value?.Session is { } current)
             {
-                <Button id="ctrl-alt-del" @onclick="() => SendCtrlAltDel(current)">Ctrl+Alt+Del</Button>
+                @if (_active.Value!.Profile.ViewOnly)
+                {
+                    <text class="muted">只看</text>
+                }
+                else
+                {
+                    <Button id="ctrl-alt-del" @onclick="() => SendKeys(current, SpecialKeys[0].Keys)">Ctrl+Alt+Del</Button>
+                    <Button id="more-keys" IsAccent="@_showKeys.Value" @onclick="() => _showKeys.Value = !_showKeys.Value">更多按键</Button>
+                }
                 <Button id="fullscreen" @onclick="ToggleFullScreen">全屏</Button>
                 <Button id="disconnect" @onclick="() => Close(_active.Value!)">断开</Button>
             }
@@ -37,7 +45,16 @@
         <div class="screen">
             @if (active.Session is { } session)
             {
-                @(new RemoteScreen(session) { Key = session })
+                @(new RemoteScreen(session, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => _screen = screen) { Key = session })
+                @if (_showKeys.Value && !active.Profile.ViewOnly)
+                {
+                    <div class="keys">
+                        @foreach (var special in SpecialKeys.Skip(1))
+                        {
+                            <Button @key="special.Id" id="@($"key-{special.Id}")" @onclick="() => SendKeys(session, special.Keys)">@special.Label</Button>
+                        }
+                    </div>
+                }
             }
             else
             {
@@ -45,6 +62,10 @@
                     <div class="dialog">
                         <text class="title">@($"未连接到 {active.Profile.DisplayName}")</text>
                         <text id="session-error" class="error">@active.Error</text>
+                        @if (active.Retry.Length > 0)
+                        {
+                            <text id="retry" class="muted">@active.Retry</text>
+                        }
                         <div class="row">
                             <Button id="reconnect" IsAccent="true" @onclick="() => Reconnect(active)">重新连接</Button>
                             <Button id="edit-failed" @onclick="() => EditFailed(active)">修改连接</Button>
@@ -102,6 +123,10 @@
                 else
                 {
                 <Button id="new-profile" @onclick="NewProfile">新建连接</Button>
+                <div class="row">
+                    <Button id="import" class="grow" @onclick="ImportFiles">导入</Button>
+                    <Button id="export" class="grow" @onclick="ExportAll">导出全部</Button>
+                </div>
                 @if (_profiles.Value.Count > 0)
                 {
                     <input id="search" class="input" @bind="_search" placeholder="搜索名称、地址或分组" aria-label="搜索电脑" @onsubmit="ConnectFound" />
@@ -282,7 +307,53 @@
                     }
                     @if (_protocol.Value == RemoteProtocol.Vnc)
                     {
-                        <text class="notice">VNC 的画面、按键和剪贴板不加密，请只在可信的局域网或 VPN 里使用。</text>
+                        <text class="notice">VNC 只有在服务器支持证书加密时才加密；其他情况请只在可信的局域网或 VPN 里使用。</text>
+                    }
+                    <Button id="more-options" @onclick="() => _moreOptions.Value = !_moreOptions.Value">@(_moreOptions.Value ? "收起其他选项" : "其他选项")</Button>
+                    @if (_moreOptions.Value)
+                    {
+                        @if (_protocol.Value == RemoteProtocol.Rdp)
+                        {
+                            <div class="field">
+                                <text class="label">桌面尺寸</text>
+                                <ComboBox id="desktop-size" ItemsSource="@DesktopSizeNames" SelectedIndex="@DesktopSizes.IndexOf(_desktopSize.Value)" SelectedIndexChanged="@(index => { if (index >= 0) _desktopSize.Value = DesktopSizes[index]; })" />
+                            </div>
+                            <CheckBox id="transfer-files" IsChecked="@_transferFiles.Value" IsCheckedChanged="@(on => _transferFiles.Value = on == true)">复制粘贴文件（远端能读取本机剪贴板里的文件）</CheckBox>
+                            <CheckBox id="use-microphone" IsChecked="@_useMicrophone.Value" IsCheckedChanged="@(on => _useMicrophone.Value = on == true)">把本机麦克风提供给远端</CheckBox>
+                            <CheckBox id="low-bandwidth" IsChecked="@_lowBandwidth.Value" IsCheckedChanged="@(on => _lowBandwidth.Value = on == true)">关闭远端壁纸和动画（网络较慢时）</CheckBox>
+                            <div class="field">
+                                <text class="label">Kerberos 域控制器（可选）</text>
+                                <input id="kerberos-kdc" class="input" @bind="_kerberosKdc" placeholder="dc.example.com" @onsubmit="Connect" />
+                            </div>
+                        }
+                        else
+                        {
+                            <CheckBox id="require-encryption" IsChecked="@_requireEncryption.Value" IsCheckedChanged="@(on => _requireEncryption.Value = on == true)">必须加密，否则不连接</CheckBox>
+                            <CheckBox id="resize-remote" IsChecked="@_resizeRemote.Value" IsCheckedChanged="@(on => _resizeRemote.Value = on == true)">远端桌面跟随窗口改变尺寸</CheckBox>
+                        }
+                        <CheckBox id="view-only" IsChecked="@_viewOnly.Value" IsCheckedChanged="@(on => _viewOnly.Value = on == true)">只看，不操作</CheckBox>
+                        <CheckBox id="auto-reconnect" IsChecked="@_autoReconnect.Value" IsCheckedChanged="@(on => _autoReconnect.Value = on == true)">网络中断后自动重连</CheckBox>
+                        @if (OperatingSystem.IsMacOS())
+                        {
+                            <CheckBox id="command-as-control" IsChecked="@_commandAsControl.Value" IsCheckedChanged="@(on => _commandAsControl.Value = on == true)">把 Command 键当作 Ctrl</CheckBox>
+                        }
+                        <div class="field">
+                            <text class="label">网卡地址（用于网络唤醒，可选）</text>
+                            <div class="row">
+                                <input id="mac-address" class="input" @bind="_macAddress" placeholder="AA:BB:CC:DD:EE:FF" @onsubmit="Connect" />
+                                <Button id="wake" @onclick="Wake">唤醒</Button>
+                            </div>
+                        </div>
+                        <div class="row">
+                            @if (_protocol.Value == RemoteProtocol.Rdp)
+                            {
+                                <Button id="export-rdp" @onclick="ExportRdp">导出 .rdp</Button>
+                            }
+                            @if (HasTrustedCertificate)
+                            {
+                                <Button id="forget-certificate" @onclick="ForgetCertificate">清除已信任的证书</Button>
+                            }
+                        </div>
                     }
                 </div>
                 </div>
@@ -291,6 +362,10 @@
                     @if (_error.Value.Length > 0)
                     {
                         <text id="error" class="error">@_error.Value</text>
+                    }
+                    @if (_message.Value.Length > 0)
+                    {
+                        <text id="message" class="muted">@_message.Value</text>
                     }
                     <div class="row">
                         <Button id="connect" IsAccent="true" @onclick="Connect">连接</Button>
@@ -325,6 +400,8 @@
     .tab-close { width: 26px; height: 26px; padding: 0; margin-right: 3px; border: none; border-radius: 4px; background-color: transparent; color: #646c78; font-size: 16px; }
     .tab-close:hover { background-color: #d5dae1; }
     .screen { position: relative; display: flex; flex: 1; min-height: 0; width: 100%; background-color: #000000; }
+
+    .keys { position: absolute; right: 12px; top: 12px; display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 8px; background-color: #ffffff; }
 
     .sidebar { display: flex; flex-direction: column; gap: 14px; width: 260px; flex-shrink: 0; padding: 20px 14px; background-color: #ffffff; border-right: 1px solid #dfe2e7; }
     .brand { font-size: 20px; font-weight: 700; }

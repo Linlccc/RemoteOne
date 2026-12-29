@@ -9,4 +9,7 @@
   <ItemGroup>
     <ProjectReference Include="..\RemoteOne.Core\RemoteOne.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RemoteOne.Tests" />
+  </ItemGroup>
 </Project>

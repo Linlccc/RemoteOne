@@ -65,6 +65,7 @@ public partial class MainPage
         _group.Value = profile.Group;
         _syncClipboard.Value = profile.SyncClipboard;
         _playAudio.Value = profile.PlayAudio;
+        EditOptions(profile);
         SelectCredential(profile.CredentialId);
         _error.Value = "";
     }
@@ -82,10 +83,11 @@ public partial class MainPage
         string host = _host.Value.Trim();
         if (host.Length == 0) { _error.Value = "请填写主机名或 IP 地址"; return null; }
         if (!int.TryParse(_port.Value, out int port) || port is < 1 or > 65535) { _error.Value = "端口应是 1 到 65535 的数字"; return null; }
+        if (_macAddress.Value.Trim() is { Length: > 0 } mac && !WakeOnLan.IsValid(mac)) { _error.Value = "网卡地址应是 12 位十六进制，例如 AA:BB:CC:DD:EE:FF"; return null; }
         _error.Value = "";
         var credential = SelectedCredential;
         string username = credential?.Username ?? _username.Value.Trim(), domain = credential?.Domain ?? _domain.Value.Trim();
-        return new ConnectionProfile
+        return ReadOptions(new ConnectionProfile
         {
             Id = _editingId.Value ?? Guid.NewGuid(),
             Name = _name.Value.Trim(),
@@ -98,7 +100,7 @@ public partial class MainPage
             CredentialId = credential?.Id,
             SyncClipboard = _syncClipboard.Value,
             PlayAudio = _playAudio.Value,
-        };
+        });
     }
 
     async void Save()
@@ -241,13 +243,6 @@ public partial class MainPage
         if (tab.Profile.CredentialId is null) _password.Value = tab.Password;
         Activate(null);
         Close(tab);
-    }
-
-    static void SendCtrlAltDel(RemoteSession session)
-    {
-        (string Code, string Key)[] keys = [("ControlLeft", "Control"), ("AltLeft", "Alt"), ("Delete", "Delete")];
-        foreach (var (code, key) in keys) session.SendKey(new(code, key, true));
-        foreach (var (code, key) in keys.Reverse()) session.SendKey(new(code, key, false));
     }
 
     void ToggleFullScreen()

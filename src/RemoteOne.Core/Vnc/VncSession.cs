@@ -7,17 +7,30 @@ using System.Threading.Channels;
 namespace RemoteOne.Core.Vnc;
 
 /// <summary>VNC（RFB 3.3 / 3.7 / 3.8，RFC 6143）客户端。</summary>
-public sealed class VncSession(string host, int port, Credentials credentials, bool syncClipboard = true) : RemoteSession(PixelOrder.Bgra)
+/// <param name="identity">核对加密连接的证书；为 null 时不使用加密。</param>
+/// <param name="requireEncryption">服务器不支持加密时拒绝连接。</param>
+/// <param name="resizeRemote">让远端桌面跟随窗口改变尺寸。</param>
+public sealed class VncSession(
+    string host, int port, Credentials credentials, bool syncClipboard = true,
+    ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false) : RemoteSession(PixelOrder.Bgra)
 {
-    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingCursor = -239, EncodingDesktopSize = -223,
+    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
         EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE);
-    const byte SecurityNone = 1, SecurityVnc = 2, SecurityApple = 30;
+    const byte SecurityNone = 1, SecurityVnc = 2, SecurityVeNCrypt = 19, SecurityApple = 30;
+    // VeNCrypt 的子类型。只用带证书的 X509 系列：TLS 系列（257-259）是匿名握手，.NET 不支持，也防不了冒充
+    const int VeNCryptPlain = 256, VeNCryptX509None = 260, VeNCryptX509Vnc = 261, VeNCryptX509Plain = 262;
     const int MaxMessage = 64 << 20, MaxText = 1 << 20, MaxClipboard = 8 << 20;
-    const int WheelNotch = 120;
+    const int WheelNotch = 120, MinDesktop = 200, MaxDesktop = 8192;
+    static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400);
 
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
     readonly byte[] _small = new byte[16];
-    Stream _stream = Stream.Null;
+    Stream _stream = Stream.Null, _output = Stream.Null;
+    bool _tryEncryption = identity is not null;
+    readonly Lock _resizeGate = new();
+    (uint Id, uint Flags)? _remoteScreen; // 服务器支持改尺寸时才有值
+    (int Width, int Height)? _wantedSize;
+    CancellationTokenSource? _resizeDelay;
     volatile bool _ready;
     static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
     readonly Lock _clipboardGate = new();
@@ -26,17 +39,31 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
     byte _buttons;
     int _wheelX, _wheelY;
 
+    /// <summary>服务器支持 VeNCrypt，但没有我们能用的子类型。要重新连接才能改选其他认证方式。</summary>
+    sealed class EncryptionUnavailableException : Exception;
+
     protected override async Task RunCoreAsync(CancellationToken cancellationToken)
+    {
+        try { await RunConnectionAsync(cancellationToken); }
+        catch (EncryptionUnavailableException e)
+        {
+            if (requireEncryption) throw new RemoteSessionException("服务器没有提供带证书的加密方式，已取消连接", e);
+            _tryEncryption = false;
+            await RunConnectionAsync(cancellationToken);
+        }
+    }
+
+    async Task RunConnectionAsync(CancellationToken cancellationToken)
     {
         using var client = await ConnectTcpAsync(host, port, cancellationToken);
         await using var network = client.GetStream();
-        _stream = new BufferedStream(network, 64 * 1024);
+        (_stream, _output) = (new BufferedStream(network, 64 * 1024), network);
 
         string name;
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             timeout.CancelAfter(ConnectTimeout);
-            try { name = await HandshakeAsync(network, timeout.Token); }
+            try { name = await HandshakeAsync(timeout, cancellationToken); }
             catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
             {
                 throw new RemoteSessionException("VNC 握手超时，对方可能不是 VNC 服务", e);
@@ -48,7 +75,7 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
         RequestUpdate(incremental: false);
 
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var writer = WriteLoopAsync(network, stop.Token);
+        var writer = WriteLoopAsync(_output, stop.Token);
         var reader = ReadLoopAsync(stop.Token);
         try { await await Task.WhenAny(reader, writer); }
         finally
@@ -61,29 +88,40 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
 
     // ---------------------------------------------------------------- 握手
 
-    async Task<string> HandshakeAsync(NetworkStream output, CancellationToken ct)
+    async Task<string> HandshakeAsync(CancellationTokenSource timeout, CancellationToken sessionToken)
     {
+        var ct = timeout.Token;
         string banner = Encoding.ASCII.GetString(await ReadAsync(12, ct));
         if (!banner.StartsWith("RFB ", StringComparison.Ordinal) || !int.TryParse(banner.AsSpan(4, 3), out int major)
             || !int.TryParse(banner.AsSpan(8, 3), out int minor) || major < 3)
             throw new RemoteSessionException("对方不是 VNC 服务");
         // macOS 报 003.889，RealVNC 可能报 004/005，都兼容 3.8
         int version = major > 3 || minor >= 8 ? 8 : minor == 7 ? 7 : 3;
-        await output.WriteAsync(Encoding.ASCII.GetBytes($"RFB 003.00{version}\n"), ct);
+        await _output.WriteAsync(Encoding.ASCII.GetBytes($"RFB 003.00{version}\n"), ct);
 
-        byte security = await NegotiateSecurityAsync(output, version, ct);
+        int security = await NegotiateSecurityAsync(version, ct);
+        if (security == SecurityVeNCrypt) security = await StartEncryptionAsync(timeout, sessionToken);
         switch (security)
         {
+            case VeNCryptPlain:
+                byte[] user = Encoding.UTF8.GetBytes(credentials.Username), password = Encoding.UTF8.GetBytes(credentials.Password);
+                var plain = new byte[8 + user.Length + password.Length];
+                BinaryPrimitives.WriteInt32BigEndian(plain, user.Length);
+                BinaryPrimitives.WriteInt32BigEndian(plain.AsSpan(4), password.Length);
+                user.CopyTo(plain, 8);
+                password.CopyTo(plain, 8 + user.Length);
+                await _output.WriteAsync(plain, ct);
+                break;
             case SecurityVnc:
                 byte[] challenge = await ReadAsync(16, ct);
-                await output.WriteAsync(VncAuthentication.EncryptChallenge(challenge, credentials.Password), ct);
+                await _output.WriteAsync(VncAuthentication.EncryptChallenge(challenge, credentials.Password), ct);
                 break;
             case SecurityApple:
                 int generator = await ReadUInt16Async(ct);
                 int keyLength = await ReadUInt16Async(ct);
                 if (keyLength is < 16 or > 1024) throw new RemoteSessionException("服务器给出的 DH 参数无效");
                 byte[] prime = await ReadAsync(keyLength, ct), peer = await ReadAsync(keyLength, ct);
-                await output.WriteAsync(VncAuthentication.AppleResponse(generator, prime, peer, credentials.Username, credentials.Password), ct);
+                await _output.WriteAsync(VncAuthentication.AppleResponse(generator, prime, peer, credentials.Username, credentials.Password), ct);
                 break;
         }
 
@@ -93,13 +131,13 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
             throw new RemoteSessionException(reason.Length > 0 ? $"认证失败：{reason}" : "认证失败，请检查用户名和密码");
         }
 
-        await output.WriteAsync(new byte[] { 1 }, ct); // 共享会话，不踢掉其他人
+        await _output.WriteAsync(new byte[] { 1 }, ct); // 共享会话，不踢掉其他人
         int width = await ReadUInt16Async(ct), height = await ReadUInt16Async(ct);
         await ReadAsync(16, ct); // 服务器的像素格式，下面会改成我们的
         string name = await ReadTextAsync(ct);
         Framebuffer.Resize(width, height);
 
-        await output.WriteAsync(new byte[]
+        await _output.WriteAsync(new byte[]
         {
             0, 0, 0, 0,                       // SetPixelFormat
             32, 24, 0, 1,                     // 32 位、24 位深、小端、真彩
@@ -107,17 +145,17 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
             16, 8, 0,                         // R、G、B 位移，内存中即 B G R X
             0, 0, 0,
         }, ct);
-        int[] encodings = [EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize,
+        int[] encodings = [EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize, EncodingExtendedDesktopSize,
             .. syncClipboard ? [EncodingExtendedClipboard] : Array.Empty<int>()];
         var set = new byte[4 + encodings.Length * 4];
         set[0] = 2;
         BinaryPrimitives.WriteUInt16BigEndian(set.AsSpan(2), (ushort)encodings.Length);
         for (int i = 0; i < encodings.Length; i++) BinaryPrimitives.WriteInt32BigEndian(set.AsSpan(4 + i * 4), encodings[i]);
-        await output.WriteAsync(set, ct);
+        await _output.WriteAsync(set, ct);
         return name;
     }
 
-    async Task<byte> NegotiateSecurityAsync(NetworkStream output, int version, CancellationToken ct)
+    async Task<byte> NegotiateSecurityAsync(int version, CancellationToken ct)
     {
         byte[] offered;
         if (version == 3)
@@ -132,12 +170,45 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
         if (offered.Length == 0) throw new RemoteSessionException("服务器拒绝连接：" + await ReadTextAsync(ct));
 
         byte chosen = ChooseSecurity(offered);
-        if (version != 3) await output.WriteAsync(new[] { chosen }, ct);
+        if (version != 3) await _output.WriteAsync(new[] { chosen }, ct);
         return chosen;
+    }
+
+    /// <summary>VeNCrypt 0.2：选定子类型，换成 TLS 并核对证书。返回加密之后要做的认证。</summary>
+    async Task<int> StartEncryptionAsync(CancellationTokenSource timeout, CancellationToken sessionToken)
+    {
+        var ct = timeout.Token;
+        byte[] version = await ReadAsync(2, ct);
+        if (version[0] == 0 && version[1] < 2) throw new EncryptionUnavailableException();
+        await _output.WriteAsync(new byte[] { 0, 2 }, ct);
+        if ((await ReadAsync(1, ct))[0] != 0) throw new EncryptionUnavailableException();
+        var offered = new int[(await ReadAsync(1, ct))[0]];
+        for (int i = 0; i < offered.Length; i++) offered[i] = (int)await ReadUInt32Async(ct);
+
+        bool hasUser = credentials.Username.Length > 0, hasPassword = credentials.Password.Length > 0;
+        int chosen = offered.Contains(VeNCryptX509Plain) && hasUser && hasPassword ? VeNCryptX509Plain
+            : offered.Contains(VeNCryptX509Vnc) && hasPassword ? VeNCryptX509Vnc
+            : offered.Contains(VeNCryptX509None) ? VeNCryptX509None
+            : offered.Contains(VeNCryptX509Vnc) ? throw new RemoteSessionException("服务器需要密码")
+            : offered.Contains(VeNCryptX509Plain) ? throw new RemoteSessionException("服务器需要用户名和密码")
+            : throw new EncryptionUnavailableException();
+        var choice = new byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(choice, chosen);
+        await _output.WriteAsync(choice, ct);
+        if ((await ReadAsync(1, ct))[0] != 1) throw new RemoteSessionException("服务器没有接受加密方式");
+
+        // 核对证书可能要等用户回答，不能算进握手时限
+        timeout.CancelAfter(Timeout.Infinite);
+        var (tls, _) = await identity!.AuthenticateAsync(_output, host, port, ConnectTimeout, sessionToken);
+        timeout.CancelAfter(ConnectTimeout);
+        (_stream, _output) = (new BufferedStream(tls, 64 * 1024), tls);
+        return chosen switch { VeNCryptX509Plain => VeNCryptPlain, VeNCryptX509Vnc => SecurityVnc, _ => SecurityNone };
     }
 
     byte ChooseSecurity(byte[] offered)
     {
+        if (_tryEncryption && offered.Contains(SecurityVeNCrypt)) return SecurityVeNCrypt;
+        if (requireEncryption) throw new RemoteSessionException("服务器不支持加密，已取消连接");
         bool hasUser = credentials.Username.Length > 0, hasPassword = credentials.Password.Length > 0;
         if (offered.Contains(SecurityApple) && hasUser && hasPassword) return SecurityApple;
         if (offered.Contains(SecurityVnc) && hasPassword) return SecurityVnc;
@@ -188,6 +259,11 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
             int w = BinaryPrimitives.ReadUInt16BigEndian(header[4..]), h = BinaryPrimitives.ReadUInt16BigEndian(header[6..]);
             int encoding = BinaryPrimitives.ReadInt32BigEndian(header[8..]);
 
+            if (encoding == EncodingExtendedDesktopSize)
+            {
+                resized |= await ReadDesktopSizeAsync(status: y, w, h, ct);
+                continue;
+            }
             if (encoding == EncodingDesktopSize)
             {
                 Framebuffer.Resize(w, h);
@@ -224,6 +300,61 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
         }
         Raise(new FrameUpdated());
         RequestUpdate(incremental: !resized);
+    }
+
+    /// <summary>桌面尺寸和屏幕布局。收到它也说明服务器允许改尺寸。</summary>
+    async Task<bool> ReadDesktopSizeAsync(int status, int w, int h, CancellationToken ct)
+    {
+        int screens = (await ReadSmallAsync(4, ct)).Span[0];
+        byte[] layout = await ReadAsync(screens * 16, ct);
+        if (status != 0) return false; // 我们的请求被拒绝，尺寸没有变
+        bool changed = (w, h) != (Framebuffer.Width, Framebuffer.Height);
+        if (changed) Framebuffer.Resize(w, h);
+        lock (_resizeGate)
+        {
+            bool first = _remoteScreen is null;
+            _remoteScreen = screens == 0 ? (0, 0)
+                : (BinaryPrimitives.ReadUInt32BigEndian(layout), BinaryPrimitives.ReadUInt32BigEndian(layout.AsSpan(12)));
+            if (first) ApplySize();
+        }
+        return changed;
+    }
+
+    public override void RequestResize(int width, int height, float scale)
+    {
+        if (!resizeRemote || scale <= 0) return;
+        lock (_resizeGate)
+        {
+            // VNC 不能告诉对方缩放比例，按逻辑尺寸请求，否则高分屏上远端的文字会太小
+            _wantedSize = ((int)MathF.Round(width / scale), (int)MathF.Round(height / scale));
+            _resizeDelay?.Cancel();
+            var delay = _resizeDelay = new CancellationTokenSource();
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(ResizeDelay, delay.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                lock (_resizeGate)
+                    if (!delay.IsCancellationRequested) ApplySize();
+            });
+        }
+    }
+
+    /// <summary>在 <see cref="_resizeGate"/> 内调用。服务器表明支持之前先记着。</summary>
+    void ApplySize()
+    {
+        if (_remoteScreen is not var (id, flags) || _wantedSize is not var (width, height)) return;
+        (width, height) = (Math.Clamp(width, MinDesktop, MaxDesktop), Math.Clamp(height, MinDesktop, MaxDesktop));
+        if ((width, height) == (Framebuffer.Width, Framebuffer.Height)) return;
+        var m = new byte[24];
+        m[0] = 251; // SetDesktopSize，一块屏幕占满整个桌面
+        m[6] = 1;
+        foreach (int offset in (ReadOnlySpan<int>)[2, 16])
+        {
+            BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(offset), (ushort)width);
+            BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(offset + 2), (ushort)height);
+        }
+        BinaryPrimitives.WriteUInt32BigEndian(m.AsSpan(8), id);
+        BinaryPrimitives.WriteUInt32BigEndian(m.AsSpan(20), flags);
+        Send(m);
     }
 
     async Task ReadRawAsync(PixelRegion r, CancellationToken ct)
@@ -335,7 +466,7 @@ public sealed class VncSession(string host, int port, Credentials credentials, b
 
     // ---------------------------------------------------------------- 发送
 
-    async Task WriteLoopAsync(NetworkStream output, CancellationToken ct)
+    async Task WriteLoopAsync(Stream output, CancellationToken ct)
     {
         await foreach (byte[] message in _outgoing.Reader.ReadAllAsync(ct)) await output.WriteAsync(message, ct);
     }

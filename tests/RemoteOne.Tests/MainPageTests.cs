@@ -23,11 +23,13 @@ public sealed class MainPageTests : IDisposable
     readonly HeadlessWindow _window;
     readonly SingleViewApplicationLifetime _lifetime;
     readonly IDisposable _session;
+    readonly TestApp _app;
     readonly List<string> _errors = [];
 
     sealed class TestApp(string directory) : Application
     {
-        protected override Node CreateMainView() => new MainPage { DataDirectory = directory };
+        public MainPage Page { get; } = new() { DataDirectory = directory };
+        protected override Node CreateMainView() => Page;
     }
 
     public MainPageTests()
@@ -44,7 +46,8 @@ public sealed class MainPageTests : IDisposable
                 host.UseFluentTheme();
             },
         };
-        _session = _lifetime.Attach(new TestApp(_directory));
+        _app = new TestApp(_directory);
+        _session = _lifetime.Attach(_app);
         Frames();
     }
 
@@ -94,6 +97,19 @@ public sealed class MainPageTests : IDisposable
     {
         var r = (Find(id) ?? throw new InvalidOperationException($"找不到 #{id}")).GetBoundingClientRect();
         ClickAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
+    }
+
+    /// <summary>点击表单里的控件，需要时先滚动到看得见的地方。</summary>
+    void ClickInForm(string id)
+    {
+        for (int i = 0; i < 40; i++)
+        {
+            var r = (Find(id) ?? throw new InvalidOperationException($"找不到 #{id}")).GetBoundingClientRect();
+            if (r.Y > 40 && r.Y + r.Height < 560) break;
+            _window.WheelNotches(new Point(600, 300), r.Y <= 40 ? -1 : 1);
+            Frames(20);
+        }
+        Click(id);
     }
 
     void ClickAt(Point p, PointerButtons button = PointerButtons.Left)
@@ -543,6 +559,142 @@ public sealed class MainPageTests : IDisposable
         Assert.Contains("pc.local", json);
         Assert.DoesNotContain("hunter2", json);
         Assert.NotNull(Find("delete"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Dropped_session_reconnects_by_itself()
+    {
+        using var server = new FakeVncServer { MaxClients = 2 };
+        OpenVnc(server.Port);
+        Until(() => server.UpdateRequests.Count > 0, "第一次连接");
+        server.UpdateRequests.Take();
+        server.DropClient();
+        Until(() => Find("retry") is not null, "自动重连的提示");
+        Screenshot("retry");
+        Until(() => server.UpdateRequests.Count > 0 && Find("disconnect") is not null, "自动重连");
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Automatic_reconnect_can_be_cancelled_or_turned_off()
+    {
+        using (var server = new FakeVncServer { MaxClients = 2 })
+        {
+            OpenVnc(server.Port);
+            Until(() => server.UpdateRequests.Count > 0, "连接");
+            server.DropClient();
+            Until(() => Find("retry") is not null, "自动重连的提示");
+            Click("close-failed");
+            Thread.Sleep(1300); // 超过第一次重连的等待时间
+            Frames();
+            Assert.Equal(1, server.Connections);
+        }
+        using var second = new FakeVncServer { MaxClients = 2 };
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", second.Port.ToString());
+        ClickInForm("more-options");
+        ClickInForm("auto-reconnect");
+        Click("connect");
+        Until(() => second.UpdateRequests.Count > 0, "连接");
+        second.DropClient();
+        Until(() => Find("reconnect") is not null, "断线提示");
+        Assert.Null(Find("retry"));
+        Click("close-failed");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void View_only_sends_nothing()
+    {
+        using var server = new FakeVncServer { Width = 500, Height = 328 };
+        _platform.HeadlessClipboard.Text = "private";
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        ClickInForm("more-options");
+        ClickInForm("view-only");
+        Screenshot("options-vnc");
+        Click("connect");
+        Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
+        server.UpdateRequests.Take();
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0xFF0000u));
+        Until(() => Shows(Color.FromRgb(255, 0, 0)), "画面显示");
+        ClickAt(new Point(600, 244));
+        _window.WheelNotches(new Point(600, 244), 3);
+        _window.TypeKey(PhysicalKey.KeyA);
+        Frames();
+        // 后面的更新请求到达时，之前若有输入也一定到了
+        server.UpdateRequests.Take();
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 1, 1, (_, _) => 0u));
+        Until(() => server.UpdateRequests.Count > 0, "下一次请求");
+        Assert.Equal((0, 0, 0), (server.Pointers.Count, server.Keys.Count, server.CutTexts.Count));
+        Assert.Null(Find("ctrl-alt-del"));
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Special_keys_are_pressed_and_released()
+    {
+        using var server = new FakeVncServer();
+        OpenVnc(server.Port);
+        Until(() => server.UpdateRequests.Count > 0, "连接");
+        Click("more-keys");
+        Screenshot("keys");
+        Click("key-alt-tab");
+        foreach (var key in new[] { (0xffe9u, true), (0xff09u, true), (0xff09u, false), (0xffe9u, false) }) Expect(key, server.Keys);
+        _window.TypeKey(PhysicalKey.KeyA); // 不用再点一下画面就能接着打字
+        Expect((0x61u, true), server.Keys);
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Options_are_saved_with_the_connection()
+    {
+        Fill("host", "pc");
+        ClickInForm("more-options");
+        foreach (string id in new[] { "transfer-files", "use-microphone", "low-bandwidth", "view-only", "auto-reconnect" }) ClickInForm(id);
+        ClickInForm("mac-address");
+        _window.TypeText("not a mac");
+        Screenshot("options-rdp");
+        Click("save");
+        Assert.NotNull(Find("error"));
+        ClickInForm("mac-address");
+        _window.TypeKey(PhysicalKey.End);
+        for (int i = 0; i < 20; i++) _window.TypeKey(PhysicalKey.Backspace);
+        _window.TypeText("AA:BB:CC:DD:EE:FF");
+        Click("save");
+        var saved = new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc");
+        Assert.True(saved is { TransferFiles: true, UseMicrophone: true, LowBandwidth: true, ViewOnly: true, AutoReconnect: false, MacAddress: "AA:BB:CC:DD:EE:FF" });
+        Click("profile-0");
+        Click("profile-1");
+        Click("save"); // 重新打开再保存，选项不变
+        Assert.Equal(saved, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Imports_new_connections_and_skips_known_ones()
+    {
+        var page = _app.Page;
+        page.Import([
+            ("known.rdp", "full address:s:192.168.1.20\nusername:s:lin"u8.ToArray()),
+            ("新电脑.rdp", "full address:s:10.0.0.9"u8.ToArray()),
+        ]);
+        Frames();
+        Assert.NotNull(Find("message"));
+        Screenshot("imported");
+        var all = new ProfileStore(Path.Combine(_directory, "connections.json")).Load();
+        Assert.Equal(["办公室电脑", "新电脑"], all.Select(p => p.Name));
+        Assert.Throws<RemoteSessionException>(() => page.Import([("a.rdp", "full address:s:other"u8.ToArray()), ("b.json", "{"u8.ToArray())]));
+        Assert.Equal(2, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Count);
         Assert.Empty(_errors);
     }
 }
