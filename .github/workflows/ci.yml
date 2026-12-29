@@ -57,3 +57,33 @@ jobs:
       - name: xrdp 日志
         if: failure()
         run: sudo tail -n 150 /var/log/xrdp.log /var/log/xrdp-sesman.log
+
+  vnc-server:
+    # 真实的 TigerVNC：一个只提供证书加密，一个用默认设置
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: 启动 TigerVNC
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends tigervnc-standalone-server tigervnc-tools x11-xserver-utils
+          cd "$RUNNER_TEMP"
+          password=$(openssl rand -hex 4)
+          echo "::add-mask::$password"
+          echo "$password" | tigervncpasswd -f > vnc-password
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=test-vnc -keyout key.pem -out cert.pem
+          Xtigervnc :9 -geometry 1024x768 -depth 24 -rfbauth vnc-password -SecurityTypes X509Vnc -X509Cert cert.pem -X509Key key.pem > vnc9.log 2>&1 &
+          Xtigervnc :10 -geometry 1024x768 -depth 24 -rfbauth vnc-password > vnc10.log 2>&1 &
+          for display in 9 10; do
+            timeout 20 sh -c "until DISPLAY=:$display xsetroot -solid '#ff0000'; do sleep 0.5; done"
+          done
+          echo "REMOTEONE_VNC_PASSWORD=$password" >> "$GITHUB_ENV"
+      - run: dotnet test tests/RemoteOne.Tests -c Release --filter VncServerTests --blame-hang --blame-hang-timeout 90s --blame-hang-dump-type none
+      - name: TigerVNC 日志
+        if: failure()
+        run: tail -n 100 "$RUNNER_TEMP"/vnc9.log "$RUNNER_TEMP"/vnc10.log

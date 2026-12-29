@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using RemoteOne.Core;
 using RemoteOne.Core.Rdp;
@@ -19,10 +18,7 @@ public sealed class RdpSessionTests : IDisposable
     public RdpSessionTests()
     {
         _listener.Start();
-        using var rsa = RSA.Create(2048);
-        using var cert = new CertificateRequest("CN=test-pc", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
-            .CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        _certificate = X509CertificateLoader.LoadPkcs12(cert.Export(X509ContentType.Pfx), null);
+        _certificate = TestCertificate.Create();
     }
 
     public void Dispose()
@@ -52,7 +48,7 @@ public sealed class RdpSessionTests : IDisposable
     }
 
     RdpSession Create(Func<CertificatePrompt, Task<bool>> confirm) =>
-        new("127.0.0.1", ((IPEndPoint)_listener.LocalEndpoint).Port, new("user", "secret"), 1024, 768, Store, confirm, playAudio: true);
+        new(new() { Host = "127.0.0.1", Port = ((IPEndPoint)_listener.LocalEndpoint).Port }, new("user", "secret"), 1024, 768, new(Store, confirm));
 
     [Fact]
     public async Task Rejected_certificate_stops_before_authentication()

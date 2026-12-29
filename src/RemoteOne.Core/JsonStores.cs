@@ -64,6 +64,18 @@ public sealed class CertificateTrustStore(string path)
         }
     }
 
+    public void Remove(string endpoint)
+    {
+        lock (_gate)
+        {
+            var all = Load();
+            if (all.Remove(endpoint)) StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(all, StoreJson.Default.DictionaryStringString));
+        }
+    }
+
+    /// <summary>证书记录的键。同一台电脑的不同端口是不同的服务，分开记录。</summary>
+    public static string Endpoint(string host, int port) => $"{host.ToLowerInvariant()}:{port}";
+
     Dictionary<string, string> Load() =>
         File.Exists(path)
             ? JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.DictionaryStringString) ?? []

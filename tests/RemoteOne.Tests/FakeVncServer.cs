@@ -16,7 +16,7 @@ sealed class FakeVncServer : IDisposable
     readonly MemoryStream _zlibOutput = new();
     readonly ZLibStream _zlib;
     TcpClient? _current;
-    readonly TaskCompletionSource<NetworkStream> _client = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly TaskCompletionSource<Stream> _client = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public FakeVncServer()
     {
@@ -38,12 +38,22 @@ sealed class FakeVncServer : IDisposable
     public Task Completion { get; }
     public int MaxClients { get; init; } = 1;
 
+    /// <summary>设置后额外提供 VeNCrypt（类型 19）和这些子类型，X509 子类型用自签名证书。</summary>
+    public int[]? VeNCrypt { get; init; }
+
+    /// <summary>加密握手的结果：null 表示客户端没有选择加密。</summary>
+    public int? ChosenSubtype { get; private set; }
+    public int Connections { get; private set; }
+
     public void DropClient() => _current!.Dispose();
 
     /// <summary>收到的按键（keysym，是否按下）与指针（按钮掩码，x，y）。</summary>
     public BlockingCollection<(uint Keysym, bool Down)> Keys { get; } = [];
     public BlockingCollection<(int Mask, int X, int Y)> Pointers { get; } = [];
     public BlockingCollection<bool> UpdateRequests { get; } = [];
+
+    /// <summary>收到的改尺寸请求和其中那块屏幕的 16 字节描述。</summary>
+    public BlockingCollection<(int Width, int Height, byte[] Screen)> DesktopSizes { get; } = [];
 
     /// <summary>收到的剪贴板消息；扩展格式时 Extended 为 true，内容以 4 字节标志开头。</summary>
     public BlockingCollection<(bool Extended, byte[] Body)> CutTexts { get; } = [];
@@ -53,25 +63,48 @@ sealed class FakeVncServer : IDisposable
     {
         using var client = await _listener.AcceptTcpClientAsync();
         _current = client;
-        var s = client.GetStream();
+        Connections++;
+        Stream s = client.GetStream();
         await s.WriteAsync(Encoding.ASCII.GetBytes($"RFB {Version}\n"));
         string reply = Encoding.ASCII.GetString(await Read(s, 12));
         int minor = reply[10] - '0';
 
-        if (minor == 3) await s.WriteAsync(new byte[] { 0, 0, 0, Security });
+        byte security = Security;
+        if (VeNCrypt is not null)
+        {
+            await s.WriteAsync(new byte[] { 2, 19, Security });
+            if ((await Read(s, 1))[0] == 19)
+            {
+                await s.WriteAsync(new byte[] { 0, 2 });
+                Assert.Equal(new byte[] { 0, 2 }, await Read(s, 2));
+                await s.WriteAsync(new byte[] { 0, (byte)VeNCrypt.Length });
+                foreach (int subtype in VeNCrypt) await s.WriteAsync(new byte[] { 0, 0, (byte)(subtype >> 8), (byte)subtype });
+                var choice = new byte[4];
+                if (await s.ReadAtLeastAsync(choice, 4, throwOnEndOfStream: false) < 4) return; // 没有能用的子类型
+                ChosenSubtype = BinaryPrimitives.ReadInt32BigEndian(choice);
+                await s.WriteAsync(new byte[] { 1 });
+                var tls = new System.Net.Security.SslStream(s);
+                using var certificate = TestCertificate.Create();
+                await tls.AuthenticateAsServerAsync(certificate);
+                s = tls;
+                security = ChosenSubtype switch { 260 => 1, 261 => 2, _ => 0 };
+            }
+        }
+        else if (minor == 3) await s.WriteAsync(new byte[] { 0, 0, 0, Security });
         else
         {
             await s.WriteAsync(new byte[] { 1, Security });
             Assert.Equal(Security, (await Read(s, 1))[0]);
         }
 
-        bool accepted = Security switch
+        bool accepted = security switch
         {
+            0 => await CheckPlainCredentials(s),
             2 => await CheckVncPassword(s),
             30 => await CheckAppleCredentials(s),
             _ => true,
         };
-        if (Security != 1 || minor == 8)
+        if (security != 1 || minor == 8)
         {
             await s.WriteAsync(new byte[] { 0, 0, 0, accepted ? (byte)0 : (byte)1 });
             if (!accepted)
@@ -115,6 +148,10 @@ sealed class FakeVncServer : IDisposable
                         int length = BinaryPrimitives.ReadInt32BigEndian((await Read(s, 7)).AsSpan(3));
                         CutTexts.Add((length < 0, await Read(s, Math.Abs(length))));
                         break;
+                    case 251:
+                        byte[] size = await Read(s, 23);
+                        DesktopSizes.Add((BinaryPrimitives.ReadUInt16BigEndian(size.AsSpan(1)), BinaryPrimitives.ReadUInt16BigEndian(size.AsSpan(3)), size[7..23]));
+                        break;
                     case var other: throw new InvalidDataException($"客户端消息 {other}");
                 }
             }
@@ -129,7 +166,14 @@ sealed class FakeVncServer : IDisposable
         return b;
     }
 
-    async Task<bool> CheckVncPassword(NetworkStream s)
+    async Task<bool> CheckPlainCredentials(Stream s)
+    {
+        byte[] lengths = await Read(s, 8);
+        string user = Encoding.UTF8.GetString(await Read(s, BinaryPrimitives.ReadInt32BigEndian(lengths)));
+        return user == Username && Encoding.UTF8.GetString(await Read(s, BinaryPrimitives.ReadInt32BigEndian(lengths.AsSpan(4)))) == Password;
+    }
+
+    async Task<bool> CheckVncPassword(Stream s)
     {
         byte[] challenge = RandomNumberGenerator.GetBytes(16);
         await s.WriteAsync(challenge);
@@ -144,7 +188,7 @@ sealed class FakeVncServer : IDisposable
         return des.DecryptEcb(response, PaddingMode.None).AsSpan().SequenceEqual(challenge);
     }
 
-    async Task<bool> CheckAppleCredentials(NetworkStream s)
+    async Task<bool> CheckAppleCredentials(Stream s)
     {
         // RFC 2409 第一组 768 位素数
         byte[] prime = Convert.FromHexString("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD"

@@ -25,11 +25,24 @@ public sealed partial class RemoteScreen : Component
     float _wheelX, _wheelY;
     int _presentQueued;
 
-    public RemoteScreen(RemoteSession session)
+    readonly bool _viewOnly;
+
+    /// <param name="viewOnly">只显示画面，不发送鼠标和键盘。</param>
+    /// <param name="commandAsControl">在 Mac 上把 Command 当作 Ctrl 发送。</param>
+    public RemoteScreen(RemoteSession session, bool viewOnly = false, bool commandAsControl = false)
     {
         Session = session;
-        _keys = new PressedKeys(session.SendKey);
+        _viewOnly = viewOnly;
+        // 在 PressedKeys 之后替换：它要靠 Command 键补发 macOS 不上报的抬起
+        _keys = new PressedKeys(commandAsControl && OperatingSystem.IsMacOS() ? key => session.SendKey(CommandToControl(key)) : session.SendKey);
     }
+
+    internal static KeyInput CommandToControl(KeyInput key) => key.Code switch
+    {
+        "MetaLeft" => key with { Code = "ControlLeft", Key = "Control" },
+        "MetaRight" => key with { Code = "ControlRight", Key = "Control" },
+        _ => key,
+    };
 
     public RemoteSession Session { get; }
 
@@ -190,13 +203,13 @@ public sealed partial class RemoteScreen : Component
         _pointer = e.Position;
         _buttons = e.Buttons;
         // 两边的按钮标志位定义相同
-        if (ToRemote(e.Position) is var (x, y)) Session.SendPointer(x, y, (RemoteButtons)e.Buttons);
+        if (!_viewOnly && ToRemote(e.Position) is var (x, y)) Session.SendPointer(x, y, (RemoteButtons)e.Buttons);
         if (_cursor is not null) Repaint();
     }
 
     void ReleaseButtons(Point position)
     {
-        if (_buttons == PointerButtons.None) return;
+        if (_viewOnly || _buttons == PointerButtons.None) return;
         _buttons = PointerButtons.None;
         if (ToRemote(position) is var (x, y)) Session.SendPointer(x, y, RemoteButtons.None);
     }
@@ -204,6 +217,7 @@ public sealed partial class RemoteScreen : Component
     void ForwardWheel(WheelEvent e)
     {
         e.PreventDefault();
+        if (_viewOnly) return;
         if (ToRemote(e.Position) is not var (x, y)) return;
         _wheelX += e.DeltaX * WheelUnitsPerPixel;
         _wheelY -= e.DeltaY * WheelUnitsPerPixel; // 协议以向上为正
@@ -215,6 +229,7 @@ public sealed partial class RemoteScreen : Component
 
     void ForwardKey(KeyEvent e, bool down)
     {
+        if (_viewOnly) return;
         e.PreventDefault();
         e.StopPropagation();
         _keys.Handle(new KeyInput(e.PhysicalKey.ToString(), e.Key, down));

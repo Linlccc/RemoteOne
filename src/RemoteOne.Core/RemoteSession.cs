@@ -1,6 +1,12 @@
+using System.Net.Sockets;
+
 namespace RemoteOne.Core;
 
-public sealed class RemoteSessionException(string message, Exception? inner = null) : Exception(message, inner);
+public sealed class RemoteSessionException(string message, Exception? inner = null) : Exception(message, inner)
+{
+    /// <summary>网络原因造成，稍后重试可能成功；登录失败、证书不受信任等不算。</summary>
+    public bool IsNetworkFailure { get; init; }
+}
 
 public sealed record Credentials(string Username, string Password, string Domain = "");
 
@@ -51,10 +57,10 @@ public abstract class RemoteSession(PixelOrder order)
             await Task.Run(() => RunCoreAsync(cancellationToken), cancellationToken);
         }
         catch (Exception) when (cancellationToken.IsCancellationRequested) { }
-        catch (EndOfStreamException e) { throw new RemoteSessionException("远端关闭了连接", e); }
-        catch (Exception e) when (e is IOException or System.Net.Sockets.SocketException)
+        catch (EndOfStreamException e) { throw new RemoteSessionException("远端关闭了连接", e) { IsNetworkFailure = true }; }
+        catch (Exception e) when (e is IOException or SocketException)
         {
-            throw new RemoteSessionException("网络错误：" + e.Message, e);
+            throw new RemoteSessionException("网络错误：" + e.Message, e) { IsNetworkFailure = true };
         }
     }
 
@@ -80,21 +86,26 @@ public abstract class RemoteSession(PixelOrder order)
     /// <summary>把本地剪贴板文本交给远端。</summary>
     public virtual void SendClipboardText(string text) { }
 
-    protected static async Task<System.Net.Sockets.TcpClient> ConnectTcpAsync(string host, int port, CancellationToken cancellationToken)
+    protected static async Task<TcpClient> ConnectTcpAsync(string host, int port, CancellationToken cancellationToken)
     {
-        var client = new System.Net.Sockets.TcpClient { NoDelay = true };
+        var client = new TcpClient { NoDelay = true };
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(ConnectTimeout);
         try
         {
             await client.ConnectAsync(host, port, timeout.Token);
+            // 拔网线或电脑休眠后对方不会发来任何消息，靠保活约半分钟内发现
+            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 15);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
             return client;
         }
         catch (Exception e)
         {
             client.Dispose();
             if (e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                throw new RemoteSessionException($"连接 {host}:{port} 超时", e);
+                throw new RemoteSessionException($"连接 {host}:{port} 超时", e) { IsNetworkFailure = true };
             throw;
         }
     }

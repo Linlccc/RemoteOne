@@ -13,13 +13,20 @@ namespace RemoteOne;
 internal sealed class SessionTab(
     ConnectionProfile profile, Credentials credentials, UIHost host, IDispatcher dispatcher, CertificateTrustStore trust)
 {
+    static readonly int[] RetrySeconds = [1, 2, 5, 10, 15, 30];
+
+    /// <summary>连上之后稳定这么久才重新计数；两台电脑抢同一个账户时不会没完没了地互相顶掉。</summary>
+    static readonly TimeSpan StableTime = TimeSpan.FromMinutes(1);
+
     readonly State<RemoteSession?> _session = new(null);
     readonly State<CertificatePrompt?> _prompt = new(null);
-    readonly State<string> _status = new(""), _error = new("");
+    readonly State<string> _status = new(""), _error = new(""), _retry = new("");
     CancellationTokenSource? _stop;
     TaskCompletionSource<bool>? _promptAnswer;
     ClipboardTextSync? _textSync;
-    bool _isActive;
+    Timer? _retryTimer;
+    int _attempt, _width, _height;
+    bool _hasConnected, _isActive;
 
     public ConnectionProfile Profile => profile;
     public string Password => credentials.Password;
@@ -28,6 +35,9 @@ internal sealed class SessionTab(
     public RemoteSession? Session => _session.Value;
     public CertificatePrompt? Prompt => _prompt.Value;
     public string Error => _error.Value;
+
+    /// <summary>等待自动重连时的说明，否则为空。</summary>
+    public string Retry => _retry.Value;
 
     /// <summary>显示在标签上的状态，已连接时为空。</summary>
     public string Status => _prompt.Value is not null ? "等待确认" : _status.Value;
@@ -46,36 +56,80 @@ internal sealed class SessionTab(
         }
     }
 
-    public async void Connect(int width, int height)
+    /// <summary>由用户发起的连接；正在等待自动重连时立即开始。</summary>
+    public void Connect(int width, int height)
     {
         if (_stop is not null) return;
+        CancelRetry();
+        (_attempt, _width, _height) = (0, width, height);
+        Start();
+    }
+
+    void CancelRetry()
+    {
+        _retryTimer?.Dispose();
+        _retryTimer = null;
+        _retry.Value = "";
+    }
+
+    /// <summary>只在曾经连上、又因网络原因中断时自动重连。</summary>
+    bool ScheduleRetry(Exception? failure, TimeSpan connectedFor)
+    {
+        if (connectedFor >= StableTime) _attempt = 0;
+        if (!profile.AutoReconnect || !_hasConnected || failure is not RemoteSessionException { IsNetworkFailure: true } || _attempt >= RetrySeconds.Length)
+            return false;
+        int seconds = RetrySeconds[_attempt++];
+        _retry.Value = $"{seconds} 秒后自动重连（第 {_attempt} 次，共 {RetrySeconds.Length} 次）";
+        Timer? timer = null;
+        timer = _retryTimer = new Timer(_ => dispatcher.Post(() =>
+        {
+            if (timer is null || !ReferenceEquals(_retryTimer, timer)) return; // 已取消或已手动重连
+            CancelRetry();
+            Start();
+        }), null, Timeout.Infinite, Timeout.Infinite);
+        timer.Change(TimeSpan.FromSeconds(seconds), Timeout.InfiniteTimeSpan);
+        return true;
+    }
+
+    async void Start()
+    {
         var stop = _stop = new CancellationTokenSource();
         RdpClipboard? rdpClipboard = null;
+        bool syncClipboard = profile.SyncClipboard && !profile.ViewOnly;
+        var identity = new ServerIdentity(trust, AskAsync);
         RemoteSession session;
         if (profile.Protocol == RemoteProtocol.Vnc)
         {
-            session = new VncSession(profile.Host, profile.Port, credentials, profile.SyncClipboard);
+            session = new VncSession(profile.Host, profile.Port, credentials, syncClipboard,
+                identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly);
         }
         else
         {
-            if (profile.SyncClipboard) rdpClipboard = RdpClipboard.TryCreate();
-            session = new RdpSession(profile.Host, profile.Port, credentials, width, height, trust, AskAsync, profile.PlayAudio, rdpClipboard);
+            if (syncClipboard) rdpClipboard = RdpClipboard.TryCreate(profile.TransferFiles);
+            session = new RdpSession(profile, credentials, _width, _height, identity, rdpClipboard);
         }
 
         var textSync = _textSync = session.SyncsClipboardText ? new ClipboardTextSync(session, host, dispatcher, () => _isActive) : null;
+        long? connectedAt = null;
         session.EventRaised += e =>
         {
-            if (e is SessionConnected) dispatcher.Post(() => _status.Value = "");
+            if (e is not SessionConnected) return;
+            connectedAt = Environment.TickCount64;
+            dispatcher.Post(() =>
+            {
+                _hasConnected = true;
+                _status.Value = "";
+            });
         };
         _error.Value = "";
-        _status.Value = "正在连接…";
+        _status.Value = _attempt > 0 ? "正在重连…" : "正在连接…";
         _session.Value = session;
 
-        string error = "";
+        Exception? failure = null;
         using (rdpClipboard is null ? null : new Timer(_ => dispatcher.Post(rdpClipboard.Poll), null, RdpClipboard.PollInterval, RdpClipboard.PollInterval))
         {
             try { await session.RunAsync(stop.Token); }
-            catch (Exception e) { error = e.Message; } // async void：任何异常都要变成界面上的提示，否则进程会退出
+            catch (Exception e) { failure = e; } // async void：任何异常都要变成界面上的提示，否则进程会退出
         }
         dispatcher.Post(() =>
         {
@@ -84,14 +138,17 @@ internal sealed class SessionTab(
             AnswerPrompt(false);
             (_stop, _textSync) = (null, null);
             _session.Value = null;
-            _error.Value = error;
-            _status.Value = error.Length > 0 ? "已断开" : "";
-            if (error.Length == 0) Ended?.Invoke(this);
+            _error.Value = failure?.Message ?? "";
+            var connectedFor = connectedAt is { } since ? TimeSpan.FromMilliseconds(Environment.TickCount64 - since) : TimeSpan.Zero;
+            bool retrying = !stop.IsCancellationRequested && ScheduleRetry(failure, connectedFor);
+            _status.Value = retrying ? "等待重连" : failure is not null ? "已断开" : "";
+            if (failure is null) Ended?.Invoke(this);
         });
     }
 
     public void Disconnect()
     {
+        CancelRetry();
         AnswerPrompt(false);
         _stop?.Cancel();
     }

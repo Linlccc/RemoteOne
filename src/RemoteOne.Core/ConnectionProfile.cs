@@ -23,6 +23,40 @@ public sealed record ConnectionProfile
     /// <summary>在本机播放远端的声音，只用于 RDP。</summary>
     public bool PlayAudio { get; init; } = true;
 
+    /// <summary>复制粘贴文件，只用于 RDP。开启后远端能读取本机剪贴板里的文件，所以默认关闭。</summary>
+    public bool TransferFiles { get; init; }
+
+    /// <summary>把本机麦克风提供给远端，只用于 RDP。</summary>
+    public bool UseMicrophone { get; init; }
+
+    /// <summary>RDP 的桌面尺寸（像素）；0 表示跟随窗口。</summary>
+    public int DesktopWidth { get; init; }
+    public int DesktopHeight { get; init; }
+
+    /// <summary>关掉远端的壁纸、动画等效果，只用于 RDP。</summary>
+    public bool LowBandwidth { get; init; }
+
+    /// <summary>Kerberos 域控制器地址，只用于 RDP；空表示用 NTLM 登录。</summary>
+    public string KerberosKdc { get; init; } = "";
+
+    /// <summary>让远端桌面跟随窗口改变尺寸，只用于 VNC。会影响正在看同一桌面的其他人，所以默认关闭。</summary>
+    public bool ResizeRemote { get; init; }
+
+    /// <summary>服务器不支持加密时拒绝连接，只用于 VNC。</summary>
+    public bool RequireEncryption { get; init; }
+
+    /// <summary>只看不操作：不发送鼠标、键盘和剪贴板。</summary>
+    public bool ViewOnly { get; init; }
+
+    /// <summary>在 Mac 上把 Command 键当作 Ctrl 发送。</summary>
+    public bool CommandAsControl { get; init; }
+
+    /// <summary>网络中断后自动重连。</summary>
+    public bool AutoReconnect { get; init; } = true;
+
+    /// <summary>用于网络唤醒的网卡地址，空表示不用。</summary>
+    public string MacAddress { get; init; } = "";
+
     public string DisplayName => Name.Length > 0 ? Name : Host;
 
     public static int DefaultPort(RemoteProtocol protocol) => protocol == RemoteProtocol.Rdp ? 3389 : 5900;

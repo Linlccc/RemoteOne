@@ -187,4 +187,105 @@ public sealed class VncSessionTests : IDisposable
         var session = new VncSession("127.0.0.1", server.Port, new("", ""));
         Assert.Contains("用户名和密码", (await Assert.ThrowsAsync<RemoteSessionException>(() => session.RunAsync(_stop.Token))).Message);
     }
+
+    static ServerIdentity Identity(string directory, Func<CertificatePrompt, Task<bool>> confirm) =>
+        new(new CertificateTrustStore(Path.Combine(directory, "certs.json")), confirm);
+
+    [Theory]
+    [InlineData("lin", "password", 262)]
+    [InlineData("", "password", 261)]
+    [InlineData("", "", 260)]
+    public async Task Encrypts_when_the_server_has_a_certificate(string user, string password, int expected)
+    {
+        string directory = Directory.CreateTempSubdirectory("remoteone").FullName;
+        try
+        {
+            for (int round = 0; round < 2; round++)
+            {
+                int prompts = 0;
+                using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                using var server = new FakeVncServer { VeNCrypt = [258, 260, 261, 262], Username = "lin", Password = "password" };
+                var session = new VncSession("127.0.0.1", server.Port, new(user, password),
+                    identity: Identity(directory, _ => { prompts++; return Task.FromResult(true); }), requireEncryption: true);
+                var run = session.RunAsync(stop.Token);
+                await server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 100, 80, (_, _) => 0x123456));
+                Assert.False(server.UpdateRequests.Take(stop.Token)); // 加密之后双向都通
+                Assert.True(server.UpdateRequests.Take(stop.Token));
+                Assert.Equal((expected, 1), (server.ChosenSubtype, prompts)); // 每次是新端口、新证书
+                await stop.CancelAsync();
+                await run;
+            }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Untrusted_certificate_gets_no_password()
+    {
+        string directory = Directory.CreateTempSubdirectory("remoteone").FullName;
+        using var server = new FakeVncServer { VeNCrypt = [262], Username = "lin", Password = "password" };
+        var session = new VncSession("127.0.0.1", server.Port, new("lin", "password"), identity: Identity(directory, _ => Task.FromResult(false)));
+        Assert.Contains("证书", (await Assert.ThrowsAsync<RemoteSessionException>(() => session.RunAsync(_stop.Token))).Message);
+        await Assert.ThrowsAsync<EndOfStreamException>(() => server.Completion.WaitAsync(Wait)); // 服务器还在等用户名
+        Directory.Delete(directory, recursive: true);
+    }
+
+    [Fact]
+    public async Task Anonymous_tls_falls_back_unless_encryption_is_required()
+    {
+        var identity = Identity("unused", _ => throw new InvalidOperationException("不该询问证书"));
+        using var server = new FakeVncServer { VeNCrypt = [258], Security = 2, Password = "password", MaxClients = 3 };
+        var strict = new VncSession("127.0.0.1", server.Port, new("", "password"), identity: identity, requireEncryption: true);
+        Assert.Contains("加密", (await Assert.ThrowsAsync<RemoteSessionException>(() => strict.RunAsync(_stop.Token))).Message);
+
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var run = new VncSession("127.0.0.1", server.Port, new("", "password"), identity: identity).RunAsync(stop.Token);
+        Assert.False(server.UpdateRequests.Take(stop.Token));
+        Assert.Equal((3, (int?)null), (server.Connections, server.ChosenSubtype));
+        await stop.CancelAsync();
+        await run;
+    }
+
+    [Fact]
+    public async Task Required_encryption_rejects_a_plain_server()
+    {
+        using var server = new FakeVncServer { Security = 2, Password = "password" };
+        var session = new VncSession("127.0.0.1", server.Port, new("", "password"), requireEncryption: true);
+        Assert.Contains("加密", (await Assert.ThrowsAsync<RemoteSessionException>(() => session.RunAsync(_stop.Token))).Message);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Resizes_the_remote_desktop_only_when_allowed(bool allowed)
+    {
+        using var server = new FakeVncServer();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var session = new VncSession("127.0.0.1", server.Port, new("", ""), resizeRemote: allowed);
+        var run = session.RunAsync(stop.Token);
+        Assert.False(server.UpdateRequests.Take(stop.Token));
+        session.RequestResize(1600, 1200, 2); // 服务器表明支持之前先记着
+        byte[] layout = [1, 0, 0, 0, /* id */ 0, 0, 0, 9, /* x y w h */ 0, 0, 0, 0, 0, 100, 0, 80, /* flags */ 0, 0, 0, 5];
+        await server.SendUpdateAsync(FakeVncServer.Rect(0, 0, 100, 80, -308, layout));
+        if (!allowed)
+        {
+            Assert.False(server.DesktopSizes.TryTake(out _, 700));
+            await stop.CancelAsync();
+            await run;
+            return;
+        }
+        var (width, height, screen) = server.DesktopSizes.Take(stop.Token);
+        Assert.Equal((800, 600), (width, height));
+        Assert.Equal(new byte[] { 0, 0, 0, 9, 0, 0, 0, 0, 3, 32, 2, 88, 0, 0, 0, 5 }, screen);
+        Assert.True(server.UpdateRequests.Take(stop.Token)); // 尺寸没变，只要增量
+
+        await server.SendUpdateAsync(FakeVncServer.Rect(1, 3, 800, 600, -308, layout)); // 被拒绝
+        Assert.True(server.UpdateRequests.Take(stop.Token));
+        Assert.Equal(100, session.Framebuffer.Width);
+        await server.SendUpdateAsync(FakeVncServer.Rect(1, 0, 800, 600, -308, layout));
+        Assert.False(server.UpdateRequests.Take(stop.Token));
+        Assert.Equal((800, 600), (session.Framebuffer.Width, session.Framebuffer.Height));
+        await stop.CancelAsync();
+        await run;
+    }
 }
