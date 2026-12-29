@@ -26,11 +26,14 @@ public sealed partial class RemoteScreen : Component
     int _presentQueued;
 
     readonly bool _viewOnly;
+    readonly Action<RemoteScreen>? _mounted;
 
     /// <param name="viewOnly">只显示画面，不发送鼠标和键盘。</param>
     /// <param name="commandAsControl">在 Mac 上把 Command 当作 Ctrl 发送。</param>
-    public RemoteScreen(RemoteSession session, bool viewOnly = false, bool commandAsControl = false)
+    /// <param name="mounted">画面真正显示时调用，把实例交给父组件。</param>
+    public RemoteScreen(RemoteSession session, bool viewOnly = false, bool commandAsControl = false, Action<RemoteScreen>? mounted = null)
     {
+        _mounted = mounted;
         Session = session;
         _viewOnly = viewOnly;
         // 在 PressedKeys 之后替换：它要靠 Command 键补发 macOS 不上报的抬起
@@ -72,11 +75,15 @@ public sealed partial class RemoteScreen : Component
         OnBlur = _ => _keys.ReleaseAll(),
     };
 
+    /// <summary>让键盘输入回到远端。</summary>
+    public void Focus() => _surface.Current?.Focus();
+
     protected override void OnMount()
     {
         _dispatcher = Root?.Host?.Dispatcher;
         Session.EventRaised += OnSessionEvent;
-        _surface.Current?.Focus();
+        _mounted?.Invoke(this);
+        Focus();
         SetCursor(Session.Cursor);
         Present();
     }

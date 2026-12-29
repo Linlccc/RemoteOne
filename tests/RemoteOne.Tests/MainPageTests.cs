@@ -648,6 +648,8 @@ public sealed class MainPageTests : IDisposable
         Screenshot("keys");
         Click("key-alt-tab");
         foreach (var key in new[] { (0xffe9u, true), (0xff09u, true), (0xff09u, false), (0xffe9u, false) }) Expect(key, server.Keys);
+        _window.TypeKey(PhysicalKey.KeyA); // 不用再点一下画面就能接着打字
+        Expect((0x61u, true), server.Keys);
         Click("disconnect");
         Until(() => Find("connect") is not null, "返回主页");
         Assert.Empty(_errors);

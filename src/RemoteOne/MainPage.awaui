@@ -45,7 +45,7 @@
         <div class="screen">
             @if (active.Session is { } session)
             {
-                @(new RemoteScreen(session, active.Profile.ViewOnly, active.Profile.CommandAsControl) { Key = session })
+                @(new RemoteScreen(session, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => _screen = screen) { Key = session })
                 @if (_showKeys.Value && !active.Profile.ViewOnly)
                 {
                     <div class="keys">

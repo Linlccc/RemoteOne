@@ -25,6 +25,7 @@ public sealed partial class MainPage
         _requireEncryption = new(false), _viewOnly = new(false), _commandAsControl = new(false), _autoReconnect = new(true);
     readonly State<string> _kerberosKdc = new(""), _macAddress = new(""), _message = new("");
     readonly State<(int Width, int Height)> _desktopSize = new((0, 0));
+    RemoteScreen? _screen;
     readonly State<bool> _moreOptions = new(false), _showKeys = new(false);
 
     void EditOptions(ConnectionProfile profile)
@@ -69,10 +70,12 @@ public sealed partial class MainPage
 
     List<string> DesktopSizeNames => [.. DesktopSizes.Select(s => s.Width == 0 ? "跟随窗口" : $"{s.Width} × {s.Height}")];
 
-    static void SendKeys(RemoteSession session, (string Code, string Key)[] keys)
+    /// <summary>发送后把焦点还给画面，用户可以接着打字（例如 Win+R 之后）。</summary>
+    void SendKeys(RemoteSession session, (string Code, string Key)[] keys)
     {
         foreach (var (code, key) in keys) session.SendKey(new(code, key, true));
         foreach (var (code, key) in keys.Reverse()) session.SendKey(new(code, key, false));
+        _screen?.Focus();
     }
 
     async void Wake()
