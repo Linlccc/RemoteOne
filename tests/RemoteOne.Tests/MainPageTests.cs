@@ -946,9 +946,9 @@ public sealed class MainPageTests : IDisposable
     }
 
     [Fact]
-    public void Mac_graphics_check_runs()
+    public void Metal_still_has_the_method_we_replace()
     {
-        // 只确认系统调用本身有效；没有目标架构的 Intel Mac 由 CI 上的安装包检查覆盖
-        if (OperatingSystem.IsMacOS()) MacGraphics.HasTargetArchitecture();
+        // 系统更新后改了名字的话，Intel Mac 上会重新开始崩溃
+        if (OperatingSystem.IsMacOS()) Assert.True(MacGraphics.DisablePipelineCache());
     }
 }
