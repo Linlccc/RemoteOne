@@ -22,10 +22,7 @@ codesign --verify --deep --strict "$app"
 
 ln -s /Applications "$work/dmg/Applications"
 dmg="artifacts/RemoteOne-$version-macos-$arch.dmg"
-# 系统正在扫描刚生成的文件时，hdiutil 会报“Resource busy”，过一会儿再试就好
-for attempt in 1 2 3 4; do
-    hdiutil create -ov -volname RemoteOne -srcfolder "$work/dmg" -format UDZO "$dmg" && break
-    [ $attempt -lt 4 ] || exit 1
-    sleep 5
-done
+# hdiutil 自己估算的大小有时不够，会报“No space left on device”。多留的空白压缩后不占地方
+size=$(($(du -sm "$work/dmg" | cut -f1) + 100))
+hdiutil create -ov -volname RemoteOne -srcfolder "$work/dmg" -size "${size}m" -format UDZO "$dmg" || { df -h "$work"; exit 1; }
 echo "$dmg"
