@@ -42,4 +42,20 @@ public sealed class InputAndStoreTests : IDisposable
         store.Save([profile]);
         Assert.Equal([profile], store.Load());
     }
+
+    [Fact]
+    public void Options_missing_from_an_older_file_are_on()
+    {
+        string path = Path.Combine(_directory, "profiles.json");
+        var store = new ProfileStore(path);
+        store.Save([new() { Host = "h", SyncClipboard = false, PlayAudio = false }]);
+        var saved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+        var entry = saved.AsArray()[0]!.AsObject();
+        string key = entry.Single(p => p.Key.Equals("PlayAudio", StringComparison.OrdinalIgnoreCase)).Key;
+        Assert.False(store.Load()[0].PlayAudio);
+        entry.Remove(key);
+        File.WriteAllText(path, saved.ToJsonString());
+        Assert.True(store.Load()[0].PlayAudio);
+        Assert.False(store.Load()[0].SyncClipboard);
+    }
 }

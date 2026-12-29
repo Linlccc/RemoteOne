@@ -14,7 +14,7 @@ namespace RemoteOne.Core.Rdp;
 /// </summary>
 public sealed class RdpSession(
     string host, int port, Credentials credentials, int width, int height,
-    CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirmCertificate, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
+    CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirmCertificate, bool playAudio, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
 {
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
 
@@ -91,6 +91,12 @@ public sealed class RdpSession(
         var connector = ClientConnector.New(BuildConfig(), client.Client.LocalEndPoint!.ToString()!);
         connector.WithDynamicChannelDirect(DisplayChannelConfig());
         if (clipboard is not null) connector.AttachStaticCliprdr(clipboard.BuildChannel());
+        if (playAudio)
+        {
+            // 只播放，不启用麦克风。通道由连接持有，会话释放时停止播放
+            using var audio = NativeAudio.New(playback: true, capture: false, "", "", 0);
+            connector.WithNativeAudio(audio);
+        }
         using var buffer = WriteBuf.New();
 
         SslStream tls;
@@ -148,6 +154,10 @@ public sealed class RdpSession(
         builder.WithUsernameAndPassword(credentials.Username, credentials.Password);
         if (credentials.Domain.Length > 0) builder.Domain = credentials.Domain;
         builder.SetDesktopSize((ushort)_appliedLayout.Height, (ushort)_appliedLayout.Width);
+        // 同时声明 TLS 和 NLA：支持 NLA 的服务器仍会选 NLA，xrdp 只支持 TLS
+        builder.EnableTls = true;
+        builder.EnableCredssp = true;
+        builder.Autologon = true; // 没有 NLA 时也直接用填好的密码登录，不用在远端再输一遍
         builder.ClientName = "RemoteOne";
         builder.ClientDir = "C:\\";
         builder.PerformanceFlags = PerformanceFlags.NewDefault();

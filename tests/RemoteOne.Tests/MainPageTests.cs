@@ -96,11 +96,11 @@ public sealed class MainPageTests : IDisposable
         ClickAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
     }
 
-    void ClickAt(Point p)
+    void ClickAt(Point p, PointerButtons button = PointerButtons.Left)
     {
         Send(RawPointerEventType.Move, PointerButtons.None, PointerButtons.None);
-        Send(RawPointerEventType.Down, PointerButtons.Left, PointerButtons.Left);
-        Send(RawPointerEventType.Up, PointerButtons.Left, PointerButtons.None);
+        Send(RawPointerEventType.Down, button, button);
+        Send(RawPointerEventType.Up, button, PointerButtons.None);
         Frames();
 
         void Send(RawPointerEventType type, PointerButtons changed, PointerButtons held) =>
@@ -146,11 +146,20 @@ public sealed class MainPageTests : IDisposable
         Assert.Equal((0, 300, 100), server.Pointers.Take());
         Assert.Equal((1, 300, 100), server.Pointers.Take());
         Assert.Equal((0, 300, 100), server.Pointers.Take());
+        ClickAt(new Point(600, 44 + 200), PointerButtons.Right);
+        Assert.Equal((0, 300, 100), server.Pointers.Take());
+        Assert.Equal((4, 300, 100), server.Pointers.Take()); // RFB 的右键是第 3 位
+        Assert.Equal((0, 300, 100), server.Pointers.Take());
         _window.TypeKey(PhysicalKey.KeyA, KeyModifiers.Shift);
         Assert.Equal((0x41u, true), server.Keys.Take());
         Assert.Equal((0x41u, false), server.Keys.Take());
         _window.TypeKey(PhysicalKey.Tab); // Tab 要发给远端，不能移动本地焦点
         Assert.Equal((0xff09u, true), server.Keys.Take());
+
+        Assert.Equal((0xff09u, false), server.Keys.Take());
+        Click("ctrl-alt-del");
+        (uint, bool)[] expected = [(0xffe3, true), (0xffe9, true), (0xffff, true), (0xffff, false), (0xffe9, false), (0xffe3, false)];
+        foreach (var key in expected) Assert.Equal(key, server.Keys.Take());
 
         Click("disconnect");
         Until(() => Find("connect") is not null, "返回主页");
@@ -202,6 +211,218 @@ public sealed class MainPageTests : IDisposable
         Assert.Empty(server.CutTexts);
         Click("disconnect"); // xUnit 会等 async void 的连接过程结束，不断开就一直等下去
         Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Audio_can_be_turned_off_for_rdp_only()
+    {
+        Click("protocol-vnc");
+        Assert.Null(Find("play-audio"));
+        Click("protocol-rdp");
+        Fill("host", "pc");
+        Click("play-audio");
+        Screenshot("audio-off");
+        Click("save");
+        Assert.False(new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc").PlayAudio);
+        Assert.Empty(_errors);
+    }
+
+    void SaveProfile(string host, string group)
+    {
+        Click("new-profile");
+        Fill("host", host);
+        Fill("group", group);
+        Click("save");
+    }
+
+    [Fact]
+    public void Groups_collapse_and_reuse_existing_names()
+    {
+        Assert.Null(Find("group-")); // 没有任何分组时不显示标题
+        SaveProfile("web.example", "Work");
+        SaveProfile("db.example", "work"); // 大小写不同仍是同一组
+        SaveProfile("nas.home", "Home");
+        Click("new-profile");
+        Fill("host", "tv.home");
+        Click("pick-Home");
+        Click("save");
+        Assert.Equal("Home", new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "tv.home").Group);
+        Assert.True(Top("group-Home") < Top("group-Work") && Top("group-Work") < Top("group-")); // 未分组在最后
+        Screenshot("groups");
+
+        Click("group-Work");
+        Assert.Null(Find("profile-1"));
+        Assert.Null(Find("profile-2"));
+        Assert.NotNull(Find("profile-3"));
+        Fill("search", "db"); // 折叠的组里也要搜得到
+        Assert.NotNull(Find("profile-2"));
+        Fill("search", "");
+        Assert.Null(Find("profile-2"));
+        Click("group-Work");
+        Assert.NotNull(Find("profile-2"));
+        Assert.Empty(_errors);
+
+        float Top(string id) => Find(id)!.GetBoundingClientRect().Y;
+    }
+
+    [Fact]
+    public void Search_matches_every_word_and_enter_connects_the_only_result()
+    {
+        using var server = new FakeVncServer();
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Fill("name", "Lab Mac");
+        Fill("group", "Office");
+        Click("save");
+        SaveProfile("lab.example", "");
+
+        Fill("search", "LAB");
+        Assert.NotNull(Find("profile-1"));
+        Assert.NotNull(Find("profile-2"));
+        Assert.Null(Find("profile-0"));
+        _window.TypeKey(PhysicalKey.Enter); // 不止一台时不连接
+        Frames();
+        Assert.Null(Find("tab-0"));
+        Fill("search", "nothing");
+        Assert.NotNull(Find("no-match"));
+        Fill("search", "lab office");
+        Assert.Null(Find("profile-2"));
+        Screenshot("search");
+        _window.TypeKey(PhysicalKey.Enter);
+        Until(() => server.UpdateRequests.Count > 0, "回车连接");
+        Disconnect();
+        Assert.Empty(_errors);
+    }
+
+    string Read(string file) => File.ReadAllText(Path.Combine(_directory, file));
+
+    void Disconnect()
+    {
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+    }
+
+    [Fact]
+    public void Connecting_keeps_the_connection_once()
+    {
+        using var server = new FakeVncServer { MaxClients = 3 };
+        for (int round = 0; round < 2; round++) // 第二次手工填同样的内容，不能多出一条
+        {
+            OpenVnc(server.Port);
+            Until(() => server.UpdateRequests.Count > 0, "连接");
+            server.UpdateRequests.Take();
+            Disconnect();
+        }
+        Assert.NotNull(Find("profile-1"));
+        Assert.Null(Find("profile-2"));
+
+        Click("profile-connect-1"); // 从列表直接连接
+        Until(() => server.UpdateRequests.Count > 0, "从列表连接");
+        Disconnect();
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Remembered_password_reconnects_without_typing_and_stays_out_of_files()
+    {
+        using var server = new FakeVncServer { Security = 2, Password = "hunter2", MaxClients = 2 };
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Fill("password", "hunter2");
+        Click("remember");
+        Click("connect");
+        Until(() => server.UpdateRequests.Count > 0, "第一次连接");
+        server.UpdateRequests.Take();
+        Disconnect();
+        Click("profile-connect-1");
+        Until(() => server.UpdateRequests.Count > 0, "用保存的密码连接");
+        Disconnect();
+        Assert.DoesNotContain("hunter2", Read("connections.json") + Read("credentials.json"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Credentials_can_be_created_shared_changed_and_deleted()
+    {
+        Click("nav-credentials");
+        Click("credential-save");
+        Assert.NotNull(Find("credential-error")); // 什么都没填
+        Fill("credential-name", "office");
+        Fill("credential-username", "someone");
+        Fill("credential-password", "nope");
+        Click("credential-save");
+        Assert.NotNull(Find("credential-0"));
+        Screenshot("credentials");
+
+        using var server = new FakeVncServer { Security = 2, Password = "secret" };
+        Click("nav-connections");
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Click("credential");
+        _window.TypeKey(PhysicalKey.ArrowDown);
+        _window.TypeKey(PhysicalKey.Enter);
+        Frames();
+        Assert.Null(Find("password")); // 用凭证时不再要求填写
+        Screenshot("with-credential");
+        Click("connect");
+        Until(() => Find("session-error") is not null, "旧密码登录失败");
+        Click("edit-failed");
+
+        // 只改凭证，连接不用动
+        Click("edit-credential");
+        Fill("credential-password", "secret");
+        Click("credential-save");
+        using var second = new FakeVncServer { Security = 2, Password = "secret" };
+        Click("nav-connections");
+        Fill("port", second.Port.ToString());
+        Click("connect");
+        Until(() => second.UpdateRequests.Count > 0, "改过的密码生效");
+        Disconnect();
+
+        Click("nav-credentials");
+        Click("credential-0");
+        Click("credential-delete");
+        Assert.NotNull(Find("credential-confirm"));
+        Assert.NotNull(Find("credential-0")); // 只点一次不会删除
+        Screenshot("credential-delete");
+        Click("credential-delete");
+        Assert.Null(Find("credential-0"));
+        Assert.Contains("\"CredentialId\": null", Read("connections.json"));
+        Click("nav-connections");
+        Click("profile-1");
+        Assert.NotNull(Find("password"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Missing_password_is_asked_for_and_then_kept()
+    {
+        Click("nav-credentials");
+        Fill("credential-username", "someone");
+        Click("credential-save");
+        using var server = new FakeVncServer { Security = 2, Password = "secret", MaxClients = 2 };
+        Click("nav-connections");
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Click("credential");
+        _window.TypeKey(PhysicalKey.ArrowDown);
+        _window.TypeKey(PhysicalKey.Enter);
+        Frames();
+        Click("connect");
+        Assert.NotNull(Find("error"));
+        Fill("password", "secret");
+        Click("connect");
+        Until(() => server.UpdateRequests.Count > 0, "填写后连接");
+        server.UpdateRequests.Take();
+        Disconnect();
+        Click("profile-connect-1");
+        Until(() => server.UpdateRequests.Count > 0, "不再询问");
+        Disconnect();
         Assert.Empty(_errors);
     }
 

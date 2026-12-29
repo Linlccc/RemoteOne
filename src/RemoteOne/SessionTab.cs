@@ -59,7 +59,7 @@ internal sealed class SessionTab(
         else
         {
             if (profile.SyncClipboard) rdpClipboard = RdpClipboard.TryCreate();
-            session = new RdpSession(profile.Host, profile.Port, credentials, width, height, trust, AskAsync, rdpClipboard);
+            session = new RdpSession(profile.Host, profile.Port, credentials, width, height, trust, AskAsync, profile.PlayAudio, rdpClipboard);
         }
 
         var textSync = _textSync = session.SyncsClipboardText ? new ClipboardTextSync(session, host, dispatcher, () => _isActive) : null;
