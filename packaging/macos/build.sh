@@ -22,5 +22,10 @@ codesign --verify --deep --strict "$app"
 
 ln -s /Applications "$work/dmg/Applications"
 dmg="artifacts/RemoteOne-$version-macos-$arch.dmg"
-hdiutil create -quiet -ov -volname RemoteOne -srcfolder "$work/dmg" -format UDZO "$dmg"
+# 系统正在扫描刚生成的文件时，hdiutil 会报“Resource busy”，过一会儿再试就好
+for attempt in 1 2 3 4; do
+    hdiutil create -ov -volname RemoteOne -srcfolder "$work/dmg" -format UDZO "$dmg" && break
+    [ $attempt -lt 4 ] || exit 1
+    sleep 5
+done
 echo "$dmg"
