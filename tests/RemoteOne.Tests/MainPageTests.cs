@@ -788,7 +788,7 @@ public sealed class MainPageTests : IDisposable
         Assert.False(File.Exists(path));
         Fill("file-password-again", "long enough");
         Click("export-confirm");
-        Until(() => Find("message") is not null, "导出完成");
+        Until(() => Find("export-confirm") is null, "导出完成"); // 上一次导出的提示还在，不能靠它判断
         Assert.DoesNotContain("hunter2", Read("export.json"));
 
         // 像换了一台电脑：删掉连接和凭证再导入
@@ -943,5 +943,12 @@ public sealed class MainPageTests : IDisposable
         Click("nav-credentials");
         Screenshot("dark-credentials-empty");
         Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Mac_graphics_check_runs()
+    {
+        // 只确认系统调用本身有效；没有目标架构的 Intel Mac 由 CI 上的安装包检查覆盖
+        if (OperatingSystem.IsMacOS()) MacGraphics.HasTargetArchitecture();
     }
 }

@@ -9,10 +9,12 @@ namespace RemoteOne;
 
 public static class Program
 {
-    public static int Main(string[] args) =>
-        AwAppBuilder.Create()
-            .UseSynchronizationContext() // await 之后回到界面线程
-            .Run<App>(args);
+    public static int Main(string[] args)
+    {
+        var builder = AwAppBuilder.Create().UseSynchronizationContext(); // await 之后回到界面线程
+        if (OperatingSystem.IsMacOS() && MacGraphics.NeedsSoftwareRenderer()) builder.UseSoftwareRenderer();
+        return builder.Run<App>(args);
+    }
 }
 
 public sealed class App : Application
