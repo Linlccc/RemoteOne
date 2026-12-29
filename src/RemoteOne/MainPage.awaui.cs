@@ -1,3 +1,4 @@
+using AwAUI.Controls.Primitives;
 using AwAUI.Platform;
 using AwAUI.UI;
 using RemoteOne.Core;
@@ -6,6 +7,9 @@ namespace RemoteOne;
 
 public partial class MainPage
 {
+    /// <summary>主页上打开的面板。两个面板共用同一份表单内容。</summary>
+    enum Panel { None, Edit, Password }
+
     const int ToolbarHeight = 44;
 
     readonly State<List<ConnectionProfile>> _profiles = new([]);
@@ -17,7 +21,12 @@ public partial class MainPage
     readonly State<List<SessionTab>> _tabs = new([]);
     readonly State<SessionTab?> _active = new(null);
 
+    readonly State<Panel> _panel = new(Panel.None);
+    readonly State<bool> _confirmRemove = new(false), _fullScreen = new(false), _showBar = new(false);
+
     ProfileStore _store = null!;
+    ViewSettingsStore _viewSettings = null!;
+    IDisposable? _appearance;
     CertificateTrustStore _trust = null!;
     CredentialVault _vault = null!;
 
@@ -29,6 +38,10 @@ public partial class MainPage
         _store = new ProfileStore(Path.Combine(DataDirectory, "connections.json"));
         _trust = new CertificateTrustStore(Path.Combine(DataDirectory, "trusted-certificates.json"));
         _vault = new CredentialVault(Path.Combine(DataDirectory, "credentials.json"), Root!.Host!.Platform.SecureStorage);
+        _viewSettings = new ViewSettingsStore(Path.Combine(DataDirectory, "view.json"));
+        _collapsed.Value = _viewSettings.Load().CollapsedGroups;
+        Root.Host.WindowStateChanged += OnWindowStateChanged;
+        if (OperatingSystem.IsMacOS()) _appearance = MacAppearance.Follow(Root.Host);
         _canSavePasswords.Value = _vault.CanSavePasswords;
         try
         {
@@ -44,10 +57,51 @@ public partial class MainPage
 
     protected override void OnUnmount()
     {
+        if (Root?.Host is { } host) host.WindowStateChanged -= OnWindowStateChanged;
+        _appearance?.Dispose();
         foreach (var tab in _tabs.Value) tab.Disconnect();
     }
 
     // ---------------------------------------------------------------- 编辑
+
+    void AddProfile()
+    {
+        NewProfile();
+        _panel.Value = Panel.Edit;
+    }
+
+    void OpenProfile(ConnectionProfile profile)
+    {
+        Edit(profile);
+        _panel.Value = Panel.Edit;
+    }
+
+    void ClosePanel()
+    {
+        NewProfile(); // 不留下填到一半的密码
+        _panel.Value = Panel.None;
+    }
+
+    /// <summary>面板打开后可以直接输入，Esc 也才能收到。</summary>
+    static void FocusField(FocusScopeAutoFocusEvent e, string id)
+    {
+        if (Search(e.Container) is not { } field) return;
+        e.PreventDefault();
+        field.Focus();
+
+        Element? Search(Element parent)
+        {
+            if (parent.Id == id) return parent;
+            foreach (var child in parent.Children)
+                if (Search(child) is { } found) return found;
+            return null;
+        }
+    }
+
+    void ClosePanelOnEscape(KeyEvent e)
+    {
+        if (e.Key == "Escape") ClosePanel();
+    }
 
     void NewProfile() => Edit(new ConnectionProfile { Port = ConnectionProfile.DefaultPort(RemoteProtocol.Rdp) }, saved: false);
 
@@ -67,6 +121,7 @@ public partial class MainPage
         _playAudio.Value = profile.PlayAudio;
         EditOptions(profile);
         SelectCredential(profile.CredentialId);
+        _confirmRemove.Value = false;
         _error.Value = "";
     }
 
@@ -92,6 +147,7 @@ public partial class MainPage
             Id = _editingId.Value ?? Guid.NewGuid(),
             Name = _name.Value.Trim(),
             Group = _group.Value.Trim(),
+            IsFavorite = _profiles.Value.Find(p => p.Id == _editingId.Value)?.IsFavorite ?? false,
             Protocol = _protocol.Value,
             Host = host,
             Port = port,
@@ -110,7 +166,7 @@ public partial class MainPage
         catch (Exception e) { _error.Value = "保存密码失败：" + e.Message; return; }
         if (!Store(profile)) return;
         if (!Matches(profile)) _search.Value = ""; // 刚保存的要看得到
-        Edit(profile);
+        ClosePanel();
     }
 
     bool Store(ConnectionProfile profile)
@@ -122,9 +178,11 @@ public partial class MainPage
         return Store(next);
     }
 
+    /// <summary>第一次点只要求确认。</summary>
     void Delete()
     {
-        if (Store([.. _profiles.Value.Where(p => p.Id != _editingId.Value)])) NewProfile();
+        if (!_confirmRemove.Value) { _confirmRemove.Value = true; return; }
+        if (Store([.. _profiles.Value.Where(p => p.Id != _editingId.Value)])) ClosePanel();
     }
 
     bool Store(List<ConnectionProfile> next)
@@ -147,18 +205,26 @@ public partial class MainPage
     (int Width, int Height) ScreenSize()
     {
         var viewport = Root!.RootElement.GetBoundingClientRect();
-        return ((int)viewport.Width, (int)viewport.Height - ToolbarHeight);
+        return ((int)viewport.Width, (int)viewport.Height - (_fullScreen.Value ? 0 : ToolbarHeight));
     }
 
+    /// <summary>点列表里的电脑：已经连着就切过去；缺密码时只问密码，不打开整张表单。</summary>
     void ConnectTo(ConnectionProfile profile)
     {
+        if (TabOf(profile) is { } tab)
+        {
+            if (tab.Session is not null) { Activate(tab); return; }
+            Close(tab); // 断开的重新连一次，用现在保存的内容
+        }
         Edit(profile);
-        Connect();
+        if (profile.CredentialId is null && (profile.Protocol == RemoteProtocol.Rdp || profile.Username.Length > 0)) _panel.Value = Panel.Password;
+        else Connect();
     }
 
     async void Connect()
     {
-        if (Root is not { Host: { Dispatcher: { } dispatcher } host } || ReadForm() is not { } profile) return;
+        if (Root is not { Host: { Dispatcher: { } dispatcher } host }) return;
+        if (ReadForm() is not { } profile) { _panel.Value = Panel.Edit; return; } // 地址之类的内容不对，要在完整表单里改
         string password = _password.Value;
         try
         {
@@ -170,6 +236,7 @@ public partial class MainPage
                 {
                     _askPassword.Value = true;
                     _error.Value = $"没有读到“{credential.DisplayName}”的密码，请填写";
+                    if (_panel.Value == Panel.None) _panel.Value = Panel.Password;
                     return;
                 }
             }
@@ -184,6 +251,7 @@ public partial class MainPage
         catch (Exception e) // async void：钥匙串或文件出错都要变成提示，否则进程会退出
         {
             _error.Value = "读写凭证失败：" + e.Message;
+            if (_panel.Value == Panel.None) _panel.Value = Panel.Password;
             return;
         }
 
@@ -192,6 +260,7 @@ public partial class MainPage
             profile = profile with
             {
                 Id = known.Id,
+                IsFavorite = known.IsFavorite,
                 Name = profile.Name.Length > 0 ? profile.Name : known.Name,
                 Group = profile.Group.Length > 0 ? profile.Group : known.Group,
             };
@@ -200,7 +269,7 @@ public partial class MainPage
 
         var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain), host, dispatcher, _trust);
         tab.Ended += Close;
-        NewProfile(); // 密码已交给标签；表单清空，留给下一条连接
+        ClosePanel(); // 密码已交给标签
         _error.Value = error;
         _tabs.Value = [.. _tabs.Value, tab];
         Activate(tab);
@@ -223,6 +292,7 @@ public partial class MainPage
         if (ReferenceEquals(_active.Value, tab)) return;
         if (_active.Value is { } previous) previous.IsActive = false;
         _active.Value = tab;
+        _showBar.Value = false;
         if (tab is not null) tab.IsActive = true;
     }
 
@@ -241,8 +311,25 @@ public partial class MainPage
     {
         Edit(tab.Profile, saved: _profiles.Value.Any(p => p.Id == tab.Profile.Id));
         if (tab.Profile.CredentialId is null) _password.Value = tab.Password;
+        _managing.Value = false;
+        _panel.Value = Panel.Edit;
         Activate(null);
         Close(tab);
+    }
+
+    /// <summary>全屏显示远程画面时工具栏收起来，由顶部的小按钮叫出。</summary>
+    bool IsImmersive => _fullScreen.Value && _active.Value?.Session is not null;
+
+    void OnWindowStateChanged(WindowState state)
+    {
+        _fullScreen.Value = state == WindowState.FullScreen;
+        _showBar.Value = false;
+    }
+
+    void ToggleBar()
+    {
+        _showBar.Value = !_showBar.Value;
+        _screen?.Focus();
     }
 
     void ToggleFullScreen()

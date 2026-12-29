@@ -93,6 +93,8 @@ public sealed class MainPageTests : IDisposable
         return null;
     }
 
+    static string TextOf(Element e) => string.Concat(e.TextContent);
+
     void Click(string id)
     {
         var r = (Find(id) ?? throw new InvalidOperationException($"找不到 #{id}")).GetBoundingClientRect();
@@ -144,6 +146,7 @@ public sealed class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer { Security = 2, Password = "secret", Width = 500, Height = 328 };
         Screenshot("home");
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -178,7 +181,7 @@ public sealed class MainPageTests : IDisposable
         foreach (var key in expected) Assert.Equal(key, server.Keys.Take());
 
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Null(Find("error"));
         Assert.Empty(_errors);
     }
@@ -188,6 +191,7 @@ public sealed class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer();
         _platform.HeadlessClipboard.Text = "before";
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -203,7 +207,7 @@ public sealed class MainPageTests : IDisposable
         Until(() => server.CutTexts.Count > 0, "切回窗口后发送新内容");
         Assert.Equal("copied elsewhere", Encoding.Latin1.GetString(server.CutTexts.Take().Body));
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(server.CutTexts);
         Assert.Empty(_errors);
     }
@@ -213,10 +217,11 @@ public sealed class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer();
         _platform.HeadlessClipboard.Text = "private";
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
-        Click("sync-clipboard");
+        ClickInForm("sync-clipboard");
         Screenshot("sync-off");
         Click("connect");
         Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
@@ -226,18 +231,19 @@ public sealed class MainPageTests : IDisposable
         Assert.True(server.Keys.TryTake(out _, TimeSpan.FromSeconds(5)));
         Assert.Empty(server.CutTexts);
         Click("disconnect"); // xUnit 会等 async void 的连接过程结束，不断开就一直等下去
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 
     [Fact]
     public void Audio_can_be_turned_off_for_rdp_only()
     {
+        Click("new-profile");
         Click("protocol-vnc");
         Assert.Null(Find("play-audio"));
         Click("protocol-rdp");
         Fill("host", "pc");
-        Click("play-audio");
+        ClickInForm("play-audio");
         Screenshot("audio-off");
         Click("save");
         Assert.False(new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc").PlayAudio);
@@ -286,6 +292,7 @@ public sealed class MainPageTests : IDisposable
     public void Search_matches_every_word_and_enter_connects_the_only_result()
     {
         using var server = new FakeVncServer();
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -317,7 +324,7 @@ public sealed class MainPageTests : IDisposable
     void Disconnect()
     {
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
     }
 
     [Fact]
@@ -344,6 +351,7 @@ public sealed class MainPageTests : IDisposable
     public void Remembered_password_reconnects_without_typing_and_stays_out_of_files()
     {
         using var server = new FakeVncServer { Security = 2, Password = "hunter2", MaxClients = 2 };
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -364,6 +372,7 @@ public sealed class MainPageTests : IDisposable
     public void Credentials_can_be_created_shared_changed_and_deleted()
     {
         Click("nav-credentials");
+        Click("new-credential");
         Click("credential-save");
         Assert.NotNull(Find("credential-error")); // 什么都没填
         Fill("credential-name", "office");
@@ -375,6 +384,7 @@ public sealed class MainPageTests : IDisposable
 
         using var server = new FakeVncServer { Security = 2, Password = "secret" };
         Click("nav-connections");
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -392,8 +402,7 @@ public sealed class MainPageTests : IDisposable
         Click("edit-credential");
         Fill("credential-password", "secret");
         Click("credential-save");
-        using var second = new FakeVncServer { Security = 2, Password = "secret" };
-        Click("nav-connections");
+        using var second = new FakeVncServer { Security = 2, Password = "secret" }; // 关掉凭证后回到原来的表单
         Fill("port", second.Port.ToString());
         Click("connect");
         Until(() => second.UpdateRequests.Count > 0, "改过的密码生效");
@@ -418,10 +427,12 @@ public sealed class MainPageTests : IDisposable
     public void Missing_password_is_asked_for_and_then_kept()
     {
         Click("nav-credentials");
+        Click("new-credential");
         Fill("credential-username", "someone");
         Click("credential-save");
         using var server = new FakeVncServer { Security = 2, Password = "secret", MaxClients = 2 };
         Click("nav-connections");
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -444,6 +455,7 @@ public sealed class MainPageTests : IDisposable
 
     void OpenVnc(int port, string password = "")
     {
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", port.ToString());
@@ -476,7 +488,8 @@ public sealed class MainPageTests : IDisposable
         Expect((0x61u, true), red.Keys);
         Click("new-tab");
         Expect((0x61u, false), red.Keys);
-        Assert.NotNull(Find("host"));
+        Assert.NotNull(Find("nav-connections"));
+        Screenshot("home-with-tab");
 
         OpenVnc(blue.Port);
         Until(() => blue.UpdateRequests.Count > 0 && blue.CutTexts.Count == 1, "第二个会话就绪");
@@ -508,7 +521,7 @@ public sealed class MainPageTests : IDisposable
         Click("tab-close-0");
         Until(() => Find("tab-1") is null && Shows(Color.FromRgb(0, 0, 255)), "剩下的标签");
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Null(Find("tab-0"));
         Assert.Empty(_errors);
     }
@@ -528,7 +541,7 @@ public sealed class MainPageTests : IDisposable
         Click("connect");
         Until(() => second.UpdateRequests.Count > 0, "用带回的密码连上");
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 
@@ -544,13 +557,14 @@ public sealed class MainPageTests : IDisposable
         Click("reconnect");
         Until(() => server.UpdateRequests.Count > 0 && Find("disconnect") is not null, "重新连上");
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 
     [Fact]
     public void Saves_a_profile_without_the_password()
     {
+        Click("new-profile");
         Fill("host", "pc.local");
         Fill("username", "someone");
         Fill("password", "hunter2");
@@ -558,7 +572,11 @@ public sealed class MainPageTests : IDisposable
         string json = File.ReadAllText(Path.Combine(_directory, "connections.json"));
         Assert.Contains("pc.local", json);
         Assert.DoesNotContain("hunter2", json);
-        Assert.NotNull(Find("delete"));
+        Click("profile-1");
+        Click("delete");
+        Assert.Equal("确认删除", TextOf(Find("delete")!)); // 只点一次不会删除
+        Click("delete");
+        Assert.Null(Find("profile-1"));
         Assert.Empty(_errors);
     }
 
@@ -574,7 +592,7 @@ public sealed class MainPageTests : IDisposable
         Screenshot("retry");
         Until(() => server.UpdateRequests.Count > 0 && Find("disconnect") is not null, "自动重连");
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 
@@ -593,6 +611,7 @@ public sealed class MainPageTests : IDisposable
             Assert.Equal(1, server.Connections);
         }
         using var second = new FakeVncServer { MaxClients = 2 };
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", second.Port.ToString());
@@ -612,6 +631,7 @@ public sealed class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer { Width = 500, Height = 328 };
         _platform.HeadlessClipboard.Text = "private";
+        Click("new-profile");
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -634,7 +654,7 @@ public sealed class MainPageTests : IDisposable
         Assert.Equal((0, 0, 0), (server.Pointers.Count, server.Keys.Count, server.CutTexts.Count));
         Assert.Null(Find("ctrl-alt-del"));
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 
@@ -651,13 +671,14 @@ public sealed class MainPageTests : IDisposable
         _window.TypeKey(PhysicalKey.KeyA); // 不用再点一下画面就能接着打字
         Expect((0x61u, true), server.Keys);
         Click("disconnect");
-        Until(() => Find("connect") is not null, "返回主页");
+        Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 
     [Fact]
     public void Options_are_saved_with_the_connection()
     {
+        Click("new-profile");
         Fill("host", "pc");
         ClickInForm("more-options");
         foreach (string id in new[] { "transfer-files", "use-microphone", "low-bandwidth", "view-only", "auto-reconnect" }) ClickInForm(id);
@@ -673,7 +694,6 @@ public sealed class MainPageTests : IDisposable
         Click("save");
         var saved = new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc");
         Assert.True(saved is { TransferFiles: true, UseMicrophone: true, LowBandwidth: true, ViewOnly: true, AutoReconnect: false, MacAddress: "AA:BB:CC:DD:EE:FF" });
-        Click("profile-0");
         Click("profile-1");
         Click("save"); // 重新打开再保存，选项不变
         Assert.Equal(saved, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc"));
@@ -695,6 +715,109 @@ public sealed class MainPageTests : IDisposable
         Assert.Equal(["办公室电脑", "新电脑"], all.Select(p => p.Name));
         Assert.Throws<RemoteSessionException>(() => page.Import([("a.rdp", "full address:s:other"u8.ToArray()), ("b.json", "{"u8.ToArray())]));
         Assert.Equal(2, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Count);
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Favorites_come_first_and_the_layout_is_remembered()
+    {
+        SaveProfile("web.example", "Work");
+        SaveProfile("db.example", "Work");
+        Click("profile-star-2");
+        Assert.True(Top("group- 收藏") < Top("group-Work"));
+        Assert.True(Top("profile-2") < Top("group-Work"));
+        Click("profile-2");
+        Click("save"); // 在表单里保存不能丢掉收藏
+        Click("group-Work");
+        Assert.Null(Find("profile-1"));
+        Screenshot("favorites");
+        Assert.Equal([false, false, true], new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Select(p => p.IsFavorite));
+        Assert.Equal(["Work"], new ViewSettingsStore(Path.Combine(_directory, "view.json")).Load().CollapsedGroups);
+        Click("profile-star-2");
+        Assert.Null(Find("group- 收藏"));
+        Assert.Empty(_errors);
+
+        float Top(string id) => Find(id)!.GetBoundingClientRect().Y;
+    }
+
+    [Fact]
+    public void Clicking_a_computer_asks_only_for_the_password()
+    {
+        Click("profile-connect-0");
+        Assert.NotNull(Find("password"));
+        Assert.Null(Find("host"));
+        Assert.Null(Find("error"));
+        Screenshot("ask-password");
+        Click("connect");
+        Assert.NotNull(Find("error")); // 没填密码
+        Click("password-cancel");
+        Click("profile-connect-0");
+        _window.TypeText("secret"); // 打开后不用再点输入框
+        Frames();
+        Assert.Equal("secret", ((InputElement)Find("password")!).Value);
+        _window.TypeKey(PhysicalKey.Escape);
+        Frames();
+        Assert.Null(Find("password"));
+        Click("profile-connect-0");
+        Assert.DoesNotContain("secret", ((InputElement)Find("password")!).Value);
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Clicking_a_connected_computer_returns_to_its_tab()
+    {
+        using var server = new FakeVncServer();
+        OpenVnc(server.Port);
+        Until(() => server.UpdateRequests.Count > 0, "连接");
+        Click("new-tab");
+        Click("profile-connect-1");
+        Assert.NotNull(Find("disconnect"));
+        Assert.Null(Find("tab-1"));
+        Assert.Equal(1, server.Connections);
+        Disconnect();
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Full_screen_hides_the_toolbar_until_asked()
+    {
+        using var server = new FakeVncServer { Width = 500, Height = 350 };
+        OpenVnc(server.Port);
+        Until(() => server.UpdateRequests.Count > 0, "连接");
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 350, (_, _) => 0xFF0000u));
+        Until(() => Shows(Color.FromRgb(255, 0, 0)), "画面");
+        _window.SendStateChanged(WindowState.FullScreen);
+        Frames();
+        Assert.Null(Find("disconnect"));
+        Assert.Equal(Color.FromRgb(255, 0, 0), _window.Framebuffer!.GetPixel(5, 5)); // 画面占满整个窗口
+        Screenshot("fullscreen");
+        Click("peek");
+        Assert.NotNull(Find("disconnect"));
+        Screenshot("fullscreen-bar");
+        Click("peek");
+        Assert.Null(Find("disconnect"));
+        _window.TypeKey(PhysicalKey.KeyA); // 焦点还在画面上
+        Expect((0x61u, true), server.Keys);
+        _window.SendStateChanged(WindowState.Normal);
+        Frames();
+        Disconnect();
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Follows_the_system_dark_appearance()
+    {
+        SaveProfile("web.example", "Work");
+        var light = _window.Framebuffer!.GetPixel(900, 690);
+        _platform.AppearancePreference.PrefersDark = true;
+        Frames();
+        Assert.NotEqual(light, _window.Framebuffer!.GetPixel(900, 690));
+        Screenshot("dark-home");
+        Click("new-profile");
+        Screenshot("dark-form");
+        Click("panel-close");
+        Click("nav-credentials");
+        Screenshot("dark-credentials-empty");
         Assert.Empty(_errors);
     }
 }
