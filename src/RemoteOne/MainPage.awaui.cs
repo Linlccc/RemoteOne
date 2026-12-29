@@ -33,8 +33,8 @@ public partial class MainPage
     /// <summary>连接列表与已信任证书的存放目录。</summary>
     public string DataDirectory { get; set; } = "";
 
-    /// <summary>让用户选择保存位置（文件名、扩展名），取消时返回 null。为 null 时用框架自带的保存面板。</summary>
-    public Func<string, string, Task<string?>>? PickSavePath { get; set; }
+    /// <summary>让用户选择保存位置（参数是建议的文件名），取消时返回 null。为 null 时用框架自带的保存面板。</summary>
+    public Func<string, Task<string?>>? PickSavePath { get; set; }
 
     protected override void OnMount()
     {

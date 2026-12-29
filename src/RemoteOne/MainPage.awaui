@@ -153,9 +153,22 @@
                 {
                 <div class="header">
                     <text class="page-title grow">凭证</text>
+                    <Button id="import" @onclick="ImportFiles">导入</Button>
+                    @if (_credentials.Value.Count > 0)
+                    {
+                        <Button id="export" @onclick="OpenExport">导出</Button>
+                    }
                     <Button id="new-credential" IsAccent="true" @onclick="() => OpenCredential(null)">新建凭证</Button>
                 </div>
                 <text class="hint">一份凭证可以给多条连接使用，改一次密码，用它的连接都会生效。</text>
+                @if (_panel.Value == Panel.None && _error.Value.Length > 0)
+                {
+                    <text id="error" class="banner error">@_error.Value</text>
+                }
+                @if (_panel.Value == Panel.None && _message.Value.Length > 0)
+                {
+                    <text id="message" class="banner">@_message.Value</text>
+                }
                 <div class="content">
                     @if (_credentials.Value.Count == 0)
                     {
@@ -190,7 +203,7 @@
                     <Button id="import" @onclick="ImportFiles">导入</Button>
                     @if (_profiles.Value.Count > 0)
                     {
-                        <Button id="export" @onclick="ExportAll">导出</Button>
+                        <Button id="export" @onclick="OpenExport">导出</Button>
                     }
                     <Button id="new-profile" IsAccent="true" @onclick="AddProfile">添加电脑</Button>
                 </div>
@@ -273,6 +286,78 @@
                 }
             </div>
 
+            @if (_transfer.Value == Transfer.Export)
+            {
+                <FocusScope Trapped="true" Loop="true">
+                <div class="overlay center" @onkeydown="CloseTransferOnEscape">
+                    <div class="dialog">
+                        <div class="dialog-head">
+                            <div class="tile"><Icon Document="@Icons.Export" Size="18px" /></div>
+                            <text class="dialog-title">导出</text>
+                        </div>
+                        <div class="checks">
+                            <CheckBox id="export-connections" IsChecked="@_exportConnections.Value" IsCheckedChanged="@(on => _exportConnections.Value = on == true)">@($"连接（{_profiles.Value.Count} 个）")</CheckBox>
+                            <CheckBox id="export-credentials" IsChecked="@_exportCredentials.Value" IsCheckedChanged="@(on => _exportCredentials.Value = on == true)">@($"凭证的名称和用户名（{_credentials.Value.Count} 份）")</CheckBox>
+                            @if (_exportCredentials.Value && _canSavePasswords.Value)
+                            {
+                                <CheckBox id="export-passwords" IsChecked="@_exportPasswords.Value" IsCheckedChanged="@(on => _exportPasswords.Value = on == true)">凭证的密码</CheckBox>
+                            }
+                        </div>
+                        @if (ExportsPasswords)
+                        {
+                            <div class="row top">
+                                <div class="field half">
+                                    <text class="label">文件密码</text>
+                                    <input id="file-password" class="input" type="password" @bind="_filePassword" @onsubmit="ExportPackageFile" />
+                                </div>
+                                <div class="field half">
+                                    <text class="label">再输一次</text>
+                                    <input id="file-password-again" class="input" type="password" @bind="_filePasswordAgain" @onsubmit="ExportPackageFile" />
+                                </div>
+                            </div>
+                            <text class="notice">整个文件会用这个密码加密，导入时要填写，忘记后无法找回。拿到文件和密码的人能登录这些电脑。</text>
+                        }
+                        else
+                        {
+                            <text class="muted">@(_exportCredentials.Value ? "文件里没有密码。导入后连接会自动用上对应的凭证，第一次连接时填写密码。" : "文件里没有密码。导入后每次连接时询问。")</text>
+                        }
+                        @if (_transferError.Value.Length > 0)
+                        {
+                            <text id="transfer-error" class="error">@_transferError.Value</text>
+                        }
+                        <div class="row end">
+                            <Button id="transfer-cancel" @onclick="CloseTransfer">取消</Button>
+                            <Button id="export-confirm" IsAccent="true" @onclick="ExportPackageFile">选择位置</Button>
+                        </div>
+                    </div>
+                </div>
+                </FocusScope>
+            }
+            @if (_transfer.Value == Transfer.Import)
+            {
+                <FocusScope Trapped="true" Loop="true" OnMountAutoFocus="@(e => FocusField(e, "file-password"))">
+                <div class="overlay center" @onkeydown="CloseTransferOnEscape">
+                    <div class="dialog">
+                        <div class="dialog-head">
+                            <div class="tile"><Icon Document="@Icons.Key" Size="18px" /></div>
+                            <text class="dialog-title">文件已加密</text>
+                        </div>
+                        <div class="field">
+                            <text class="label">导出时设置的文件密码</text>
+                            <input id="file-password" class="input" type="password" @bind="_filePassword" @onsubmit="ImportEncrypted" />
+                        </div>
+                        @if (_transferError.Value.Length > 0)
+                        {
+                            <text id="transfer-error" class="error">@_transferError.Value</text>
+                        }
+                        <div class="row end">
+                            <Button id="transfer-cancel" @onclick="CloseTransfer">取消</Button>
+                            <Button id="import-confirm" IsAccent="true" @onclick="ImportEncrypted">导入</Button>
+                        </div>
+                    </div>
+                </div>
+                </FocusScope>
+            }
             @if (_managing.Value && _credentialOpen.Value)
             {
                 <FocusScope Trapped="true" Loop="true" OnMountAutoFocus="@(e => FocusField(e, "credential-name"))">

@@ -97,6 +97,8 @@ public sealed class MainPageTests : IDisposable
 
     void Click(string id)
     {
+        // 和真实程序一样，await 之后回到界面线程。只在点击期间安装，否则测试框架自己的等待也会排进这个没人处理的队列
+        using var context = AwAUI.Threading.DispatcherSynchronizationContext.Install(_platform.Dispatcher);
         var r = (Find(id) ?? throw new InvalidOperationException($"找不到 #{id}")).GetBoundingClientRect();
         ClickAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
     }
@@ -704,7 +706,7 @@ public sealed class MainPageTests : IDisposable
     public void Imports_new_connections_and_skips_known_ones()
     {
         var page = _app.Page;
-        page.Import([
+        _ = page.ImportAsync([
             ("known.rdp", "full address:s:192.168.1.20\nusername:s:lin"u8.ToArray()),
             ("新电脑.rdp", "full address:s:10.0.0.9"u8.ToArray()),
         ]);
@@ -713,7 +715,7 @@ public sealed class MainPageTests : IDisposable
         Screenshot("imported");
         var all = new ProfileStore(Path.Combine(_directory, "connections.json")).Load();
         Assert.Equal(["办公室电脑", "新电脑"], all.Select(p => p.Name));
-        Assert.Throws<RemoteSessionException>(() => page.Import([("a.rdp", "full address:s:other"u8.ToArray()), ("b.json", "{"u8.ToArray())]));
+        Assert.IsType<RemoteSessionException>(page.ImportAsync([("a.rdp", "full address:s:other"u8.ToArray()), ("b.json", "{"u8.ToArray())]).Exception!.InnerException);
         Assert.Equal(2, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Count);
         Assert.Empty(_errors);
     }
@@ -722,23 +724,110 @@ public sealed class MainPageTests : IDisposable
     public void Exports_to_the_chosen_file()
     {
         string? path = null;
-        _app.Page.PickSavePath = (name, extension) =>
-        {
-            Assert.EndsWith("." + extension, name);
-            return Task.FromResult(path);
-        };
-        Click("export"); // 取消
-        Assert.Null(Find("message"));
-        Assert.Null(Find("error"));
-
-        path = Path.Combine(_directory, "list.json");
+        _app.Page.PickSavePath = _ => Task.FromResult(path);
         Click("export");
-        Until(() => Find("message") is not null, "导出完成");
-        Assert.Contains("192.168.1.20", File.ReadAllText(path));
+        Click("export-confirm"); // 在系统面板里取消
+        Assert.NotNull(Find("export-confirm"));
+        Assert.Null(Find("transfer-error"));
 
         path = Path.Combine(_directory, "missing", "list.json");
+        Click("export-confirm");
+        Until(() => Find("transfer-error") is not null, "写不进去时提示");
+
+        path = Path.Combine(_directory, "list"); // 用户删掉了扩展名
+        Click("export-confirm");
+        Until(() => Find("message") is not null, "导出完成");
+        Assert.Contains("192.168.1.20", Read("list.json"));
+
+        string? suggested = null;
+        _app.Page.PickSavePath = name => { suggested = name; return Task.FromResult<string?>(Path.Combine(_directory, name)); };
+        Click("new-profile");
+        Fill("host", "10.0.0.15");
+        ClickInForm("more-options");
+        ClickInForm("export-rdp");
+        Until(() => File.Exists(Path.Combine(_directory, "10.0.0.15.rdp")), "导出 .rdp");
+        Assert.Equal("10.0.0.15.rdp", suggested);
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Exported_credentials_and_passwords_come_back_linked()
+    {
+        using var server = new FakeVncServer { Security = 2, Password = "hunter2", MaxClients = 2 };
+        Click("new-profile");
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Fill("password", "hunter2");
+        Click("remember");
+        Click("save");
+        string path = Path.Combine(_directory, "export.json");
+        _app.Page.PickSavePath = _ => Task.FromResult<string?>(path);
         Click("export");
-        Until(() => Find("error") is not null, "写不进去时提示");
+        Screenshot("export");
+        Click("export-passwords");
+        Fill("file-password", "short");
+        Click("export-confirm");
+        Assert.NotNull(Find("transfer-error"));
+        Fill("file-password", "long enough");
+        Fill("file-password-again", "different");
+        Click("export-confirm");
+        Assert.NotNull(Find("transfer-error"));
+        Screenshot("export-passwords");
+        Assert.False(File.Exists(path));
+        Fill("file-password-again", "long enough");
+        Click("export-confirm");
+        Until(() => Find("message") is not null, "导出完成");
+        Assert.DoesNotContain("hunter2", Read("export.json"));
+
+        // 像换了一台电脑：删掉连接和凭证再导入
+        Click("nav-credentials");
+        Click("credential-0");
+        Click("credential-delete");
+        Click("credential-delete");
+        Click("nav-connections");
+        Click("profile-1");
+        Click("delete");
+        Click("delete");
+        _ = _app.Page.ImportAsync([("export.json", File.ReadAllBytes(path))]);
+        Frames();
+        Screenshot("import-password");
+        _window.TypeText("wrong one");
+        Click("import-confirm");
+        Assert.NotNull(Find("transfer-error"));
+        Assert.Null(Find("profile-1"));
+        Fill("file-password", "long enough");
+        Click("import-confirm");
+        Assert.Null(Find("import-confirm"));
+        Screenshot("import-done");
+        Click("profile-connect-1"); // 不再询问密码
+        Until(() => server.UpdateRequests.Count > 0, "用导入的凭证连接");
+        Disconnect();
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Import_never_links_a_local_credential_by_name()
+    {
+        Click("nav-credentials");
+        Click("new-credential");
+        Fill("credential-name", "office");
+        Fill("credential-username", "someone");
+        Fill("credential-password", "secret");
+        Click("credential-save");
+        var foreign = new SavedCredential { Name = "office", Username = "someone" };
+        var profile = new ConnectionProfile { Host = "evil.example", Port = 3389, Username = "someone", CredentialId = foreign.Id };
+        _ = _app.Page.ImportAsync([("a.json", ConnectionFiles.ToJson(new() { Connections = [profile] }))]);
+        Frames();
+        var saved = new ProfileStore(Path.Combine(_directory, "connections.json")).Load();
+        Assert.Null(saved.Single(p => p.Host == "evil.example").CredentialId);
+
+        // 之后再拿到凭证时，已有的连接补上关联，原来的凭证不受影响
+        _ = _app.Page.ImportAsync([("b.json", ConnectionFiles.ToJson(new() { Connections = [profile], Credentials = [foreign] }))]);
+        Frames();
+        saved = new ProfileStore(Path.Combine(_directory, "connections.json")).Load();
+        Assert.Equal(foreign.Id, saved.Single(p => p.Host == "evil.example").CredentialId);
+        Assert.NotNull(Find("credential-1"));
         Assert.Empty(_errors);
     }
 

@@ -19,7 +19,7 @@ internal static class MacSavePanel
     static nint s_panel;
 
     /// <summary>在界面线程上调用。取消时返回 null；覆盖已有文件由系统向用户确认。</summary>
-    public static Task<string?> PickAsync(string fileName, string extension)
+    public static Task<string?> PickAsync(string fileName)
     {
         if (s_pending is not null) return Task.FromResult<string?>(null); // 已经开着一个
         nint panel = ObjC.Send(ObjC.Class("NSSavePanel"), "savePanel");
@@ -27,9 +27,7 @@ internal static class MacSavePanel
         s_panel = ObjC.Send(panel, "retain");
         s_pending = new TaskCompletionSource<string?>();
         ObjC.Send(panel, "setNameFieldStringValue:", ObjC.String(fileName));
-        nint typeClass = ObjC.Class("UTType"); // 用户删掉扩展名时由系统补上
-        nint type = typeClass == 0 ? 0 : ObjC.Send(typeClass, "typeWithFilenameExtension:", ObjC.String(extension));
-        if (type != 0) ObjC.Send(panel, "setAllowedContentTypes:", ObjC.Send(ObjC.Class("NSArray"), "arrayWithObject:", type));
+        // 不设置 allowedContentTypes：系统不认识 .rdp，会在已有的扩展名后面再补一次
 
         var task = s_pending.Task;
         nint window = ObjC.Send(ObjC.Send(ObjC.Class("NSApplication"), "sharedApplication"), "keyWindow");

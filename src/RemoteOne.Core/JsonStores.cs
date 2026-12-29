@@ -8,6 +8,8 @@ namespace RemoteOne.Core;
 [JsonSerializable(typeof(List<SavedCredential>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(ViewSettings))]
+[JsonSerializable(typeof(ExportPackage))]
+[JsonSerializable(typeof(EncryptedPackage))]
 internal sealed partial class StoreJson : JsonSerializerContext;
 
 internal static class StoreFile

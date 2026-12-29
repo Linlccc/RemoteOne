@@ -3,27 +3,57 @@ using System.Text.Json;
 
 namespace RemoteOne.Core;
 
-/// <summary>导入和导出连接：微软远程桌面的 .rdp 文件，以及 RemoteOne 自己的 JSON 列表。两种都不含密码。</summary>
+/// <summary>导入和导出：微软远程桌面的 .rdp 文件，以及 RemoteOne 自己的 JSON 文件。</summary>
 public static class ConnectionFiles
 {
     public const int MaxFileSize = 1 << 20;
 
-    public static byte[] ToJson(IEnumerable<ConnectionProfile> profiles) =>
-        JsonSerializer.SerializeToUtf8Bytes([.. profiles.Select(p => p with { CredentialId = null })], StoreJson.Default.ListConnectionProfile);
-
-    /// <summary>按扩展名识别格式。内容不对时抛 <see cref="RemoteSessionException"/>。</summary>
-    public static List<ConnectionProfile> Read(string fileName, byte[] content)
+    /// <param name="filePassword">给出时整个文件加密。含有密码的内容必须加密。</param>
+    public static byte[] ToJson(ExportPackage package, string? filePassword = null)
     {
-        if (fileName.EndsWith(".rdp", StringComparison.OrdinalIgnoreCase)) return [ReadRdp(Path.GetFileNameWithoutExtension(fileName), content)];
+        if (package.Passwords is not null && string.IsNullOrEmpty(filePassword)) throw new ArgumentException("含有密码的文件必须加密", nameof(filePassword));
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(package, StoreJson.Default.ExportPackage);
+        return string.IsNullOrEmpty(filePassword)
+            ? json
+            : JsonSerializer.SerializeToUtf8Bytes(EncryptedPackage.Seal(json, filePassword), StoreJson.Default.EncryptedPackage);
+    }
+
+    /// <summary>
+    /// 按扩展名识别格式。内容不对时抛 <see cref="RemoteSessionException"/>，
+    /// 加密的文件缺少密码或密码不对时抛 <see cref="FilePasswordException"/>。
+    /// </summary>
+    public static ExportPackage Read(string fileName, byte[] content, string? filePassword = null)
+    {
+        if (fileName.EndsWith(".rdp", StringComparison.OrdinalIgnoreCase))
+            return new() { Connections = [ReadRdp(Path.GetFileNameWithoutExtension(fileName), content)] };
         try
         {
-            var profiles = JsonSerializer.Deserialize(content, StoreJson.Default.ListConnectionProfile) ?? [];
-            if (profiles.Any(p => p is null || string.IsNullOrWhiteSpace(p.Host) || p.Port is < 1 or > 65535 || !Enum.IsDefined(p.Protocol)))
-                throw new RemoteSessionException($"{fileName} 里有不完整的连接");
-            // 凭证留在原来的电脑上，这里没有；麦克风和文件要由这台电脑的用户自己打开
-            return [.. profiles.Select(p => p with { CredentialId = null, UseMicrophone = false, TransferFiles = false })];
+            var package = ReadJson(fileName, content, filePassword);
+            if (package.Version != 1) throw new RemoteSessionException($"{fileName} 由更新版本的 RemoteOne 导出，请先更新");
+            if (package.Connections is null || package.Credentials is null || package.Credentials.Contains(null!)
+                || package.Connections.Any(p => p is null || string.IsNullOrWhiteSpace(p.Host) || p.Port is < 1 or > 65535 || !Enum.IsDefined(p.Protocol)))
+                throw new RemoteSessionException($"{fileName} 里有不完整的内容");
+            // 麦克风和文件是这台电脑的隐私权限，要由用户自己打开
+            return package with { Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false })] };
         }
-        catch (JsonException e) { throw new RemoteSessionException($"{fileName} 不是 RemoteOne 导出的连接", e); }
+        catch (JsonException e) { throw new RemoteSessionException($"{fileName} 不是 RemoteOne 导出的文件", e); }
+    }
+
+    static ExportPackage ReadJson(string fileName, byte[] content, string? filePassword)
+    {
+        using var document = JsonDocument.Parse(content);
+        var root = document.RootElement;
+        // 早期版本直接导出连接的列表
+        if (root.ValueKind == JsonValueKind.Array) return new() { Connections = root.Deserialize(StoreJson.Default.ListConnectionProfile)! };
+        if (root.ValueKind != JsonValueKind.Object) throw new JsonException();
+        if (root.TryGetProperty(nameof(EncryptedPackage.EncryptedVersion), out _))
+        {
+            if (string.IsNullOrEmpty(filePassword)) throw new FilePasswordException(fileName, isWrong: false);
+            byte[] json = root.Deserialize(StoreJson.Default.EncryptedPackage)!.Open(filePassword) ?? throw new FilePasswordException(fileName, isWrong: true);
+            return JsonSerializer.Deserialize(json, StoreJson.Default.ExportPackage)!;
+        }
+        if (!root.TryGetProperty(nameof(ExportPackage.Connections), out _)) throw new JsonException();
+        return root.Deserialize(StoreJson.Default.ExportPackage)! with { Passwords = null }; // 明文里不该有密码
     }
 
     public static byte[] ToRdp(ConnectionProfile p)
