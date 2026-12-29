@@ -58,4 +58,15 @@ public sealed class InputAndStoreTests : IDisposable
         Assert.True(store.Load()[0].PlayAudio);
         Assert.False(store.Load()[0].SyncClipboard);
     }
+
+    [Fact]
+    public void Stores_sharing_a_file_do_not_break_each_other()
+    {
+        string path = Path.Combine(_directory, "shared.json");
+        Parallel.For(0, 64, i => new CertificateTrustStore(path).Trust($"host{i}:3389", $"fingerprint{i}"));
+
+        var store = new CertificateTrustStore(path);
+        Assert.All(Enumerable.Range(0, 64), i => Assert.Equal($"fingerprint{i}", store.Find($"host{i}:3389")));
+        Assert.Equal([path], Directory.GetFiles(_directory)); // 没有留下临时文件
+    }
 }

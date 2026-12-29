@@ -18,9 +18,17 @@ internal static class StoreFile
     public static void Write(string path, byte[] json)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        string temp = path + ".tmp";
-        File.WriteAllBytes(temp, json);
-        File.Move(temp, path, overwrite: true);
+        string temp = $"{path}.{Guid.NewGuid():N}.tmp"; // 同时开着两个 RemoteOne 时不会写到同一个临时文件
+        try
+        {
+            File.WriteAllBytes(temp, json);
+            File.Move(temp, path, overwrite: true);
+        }
+        catch
+        {
+            File.Delete(temp);
+            throw;
+        }
     }
 }
 
@@ -72,7 +80,7 @@ public sealed class CredentialStore(string path)
 /// <summary>用户确认过的服务器证书指纹（首次使用即信任，之后变化要重新确认）。</summary>
 public sealed class CertificateTrustStore(string path)
 {
-    readonly Lock _gate = new();
+    static readonly Lock _gate = new(); // 多个实例可能指向同一个文件
 
     public string? Find(string endpoint)
     {
