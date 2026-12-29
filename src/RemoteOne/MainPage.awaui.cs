@@ -1,8 +1,6 @@
 using AwAUI.Platform;
 using AwAUI.UI;
 using RemoteOne.Core;
-using RemoteOne.Core.Rdp;
-using RemoteOne.Core.Vnc;
 
 namespace RemoteOne;
 
@@ -15,14 +13,12 @@ public partial class MainPage
     readonly State<RemoteProtocol> _protocol = new(RemoteProtocol.Rdp);
     readonly State<string> _host = new(""), _port = new("3389"), _username = new(""), _password = new(""), _domain = new(""), _name = new("");
     readonly State<bool> _syncClipboard = new(true);
-    readonly State<string> _error = new(""), _status = new(""), _sessionTitle = new("");
-    readonly State<RemoteSession?> _session = new(null);
-    readonly State<CertificatePrompt?> _prompt = new(null);
+    readonly State<string> _error = new("");
+    readonly State<List<SessionTab>> _tabs = new([]);
+    readonly State<SessionTab?> _active = new(null);
 
     ProfileStore _store = null!;
     CertificateTrustStore _trust = null!;
-    CancellationTokenSource? _stop;
-    TaskCompletionSource<bool>? _promptAnswer;
 
     /// <summary>连接列表与已信任证书的存放目录。</summary>
     public string DataDirectory { get; set; } = "";
@@ -38,7 +34,10 @@ public partial class MainPage
         }
     }
 
-    protected override void OnUnmount() => Disconnect();
+    protected override void OnUnmount()
+    {
+        foreach (var tab in _tabs.Value) tab.Disconnect();
+    }
 
     // ---------------------------------------------------------------- 编辑
 
@@ -119,93 +118,65 @@ public partial class MainPage
 
     // ---------------------------------------------------------------- 会话
 
-    async void Connect()
+    (int Width, int Height) ScreenSize()
     {
-        if (_session.Value is not null || Root is not { Host.Dispatcher: { } dispatcher } root || ReadForm() is not { } profile) return;
+        var viewport = Root!.RootElement.GetBoundingClientRect();
+        return ((int)viewport.Width, (int)viewport.Height - ToolbarHeight);
+    }
+
+    void Connect()
+    {
+        if (Root is not { Host: { Dispatcher: { } dispatcher } host } || ReadForm() is not { } profile) return;
         if (profile.Protocol == RemoteProtocol.Rdp && (profile.Username.Length == 0 || _password.Value.Length == 0))
         {
             _error.Value = "RDP 需要用户名和密码";
             return;
         }
 
-        var credentials = new Credentials(profile.Username, _password.Value, profile.Domain);
-        RemoteSession session;
-        RdpClipboard? rdpClipboard = null;
-        if (profile.Protocol == RemoteProtocol.Vnc)
-        {
-            session = new VncSession(profile.Host, profile.Port, credentials, profile.SyncClipboard);
-        }
-        else
-        {
-            if (profile.SyncClipboard) rdpClipboard = RdpClipboard.TryCreate();
-            var viewport = root.RootElement.GetBoundingClientRect();
-            session = new RdpSession(profile.Host, profile.Port, credentials, (int)viewport.Width, (int)viewport.Height - ToolbarHeight,
-                _trust, prompt => AskAsync(dispatcher, prompt), rdpClipboard);
-        }
-        using var textSync = session.SyncsClipboardText ? new ClipboardTextSync(session, root.Host) : null;
-        session.EventRaised += e =>
-        {
-            if (e is SessionConnected) dispatcher.Post(() => _status.Value = "已连接");
-        };
-        using var clipboardPoll = rdpClipboard is null ? null
-            : new Timer(_ => dispatcher.Post(rdpClipboard.Poll), null, RdpClipboard.PollInterval, RdpClipboard.PollInterval);
-
-        using var stop = _stop = new CancellationTokenSource();
-        _sessionTitle.Value = profile.DisplayName;
-        _status.Value = "正在连接…";
-        _session.Value = session;
-        string error = "";
-        try { await session.RunAsync(stop.Token); }
-        catch (Exception e) { error = e.Message; } // async void：任何异常都要变成界面上的提示，否则进程会退出
-        dispatcher.Post(() =>
-        {
-            if (ReferenceEquals(_stop, stop)) _stop = null;
-            if (rdpClipboard is not null) _ = ReleaseAsync(rdpClipboard, root.Host);
-            AnswerPrompt(false);
-            _session.Value = null;
-            _password.Value = error.Length > 0 ? _password.Value : "";
-            _error.Value = error;
-        });
+        var tab = new SessionTab(profile, new Credentials(profile.Username, _password.Value, profile.Domain), host, dispatcher, _trust);
+        tab.Ended += Close;
+        NewProfile(); // 密码已交给标签；表单清空，留给下一条连接
+        _tabs.Value = [.. _tabs.Value, tab];
+        Activate(tab);
+        Reconnect(tab);
     }
 
-    /// <summary>macOS 后端释放时会清空它写入的内容；把从远端复制来的文字放回去，断开后还能粘贴。</summary>
-    static async Task ReleaseAsync(RdpClipboard rdpClipboard, UIHost host)
+    void Reconnect(SessionTab tab)
     {
-        var system = OperatingSystem.IsMacOS() ? host.Window.Clipboard : null;
-        string? text = system is null ? null : await system.GetTextAsync();
-        rdpClipboard.Dispose();
-        if (text is not null && await system!.GetTextAsync() is null) await system.SetTextAsync(text);
+        var (width, height) = ScreenSize();
+        tab.Connect(width, height);
     }
 
-    void Disconnect()
+    /// <summary>切换标签；null 表示回到连接列表，已有会话在后台继续。</summary>
+    void Activate(SessionTab? tab)
     {
-        AnswerPrompt(false);
-        _stop?.Cancel();
+        if (ReferenceEquals(_active.Value, tab)) return;
+        if (_active.Value is { } previous) previous.IsActive = false;
+        _active.Value = tab;
+        if (tab is not null) tab.IsActive = true;
     }
 
-    /// <summary>在网络线程上调用：把确认框切到界面线程，等用户回答。</summary>
-    Task<bool> AskAsync(AwAUI.Threading.IDispatcher dispatcher, CertificatePrompt prompt)
+    void Close(SessionTab tab)
     {
-        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        dispatcher.Post(() =>
-        {
-            if (_stop is null or { IsCancellationRequested: true }) { answer.SetResult(false); return; }
-            _promptAnswer = answer;
-            _prompt.Value = prompt;
-        });
-        return answer.Task;
+        int index = _tabs.Value.IndexOf(tab);
+        if (index < 0) return; // 用户已经关掉，这是会话随后的结束通知
+        List<SessionTab> rest = [.. _tabs.Value.Where(t => t != tab)];
+        if (ReferenceEquals(_active.Value, tab)) Activate(rest.Count > 0 ? rest[Math.Min(index, rest.Count - 1)] : null);
+        _tabs.Value = rest;
+        tab.Disconnect();
     }
 
-    void AnswerPrompt(bool trust)
+    /// <summary>连接失败后回到表单修改，密码一并带回去。</summary>
+    void EditFailed(SessionTab tab)
     {
-        _prompt.Value = null;
-        _promptAnswer?.TrySetResult(trust);
-        _promptAnswer = null;
+        Edit(tab.Profile, saved: _profiles.Value.Any(p => p.Id == tab.Profile.Id));
+        _password.Value = tab.Password;
+        Activate(null);
+        Close(tab);
     }
 
-    void SendCtrlAltDel()
+    static void SendCtrlAltDel(RemoteSession session)
     {
-        if (_session.Value is not { } session) return;
         (string Code, string Key)[] keys = [("ControlLeft", "Control"), ("AltLeft", "Alt"), ("Delete", "Delete")];
         foreach (var (code, key) in keys) session.SendKey(new(code, key, true));
         foreach (var (code, key) in keys.Reverse()) session.SendKey(new(code, key, false));

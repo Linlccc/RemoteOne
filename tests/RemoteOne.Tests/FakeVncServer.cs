@@ -9,19 +9,23 @@ using System.Text;
 
 namespace RemoteOne.Tests;
 
-/// <summary>只够测试用的 VNC 服务器：接受一个客户端，按脚本发送画面更新，并记录收到的输入。</summary>
+/// <summary>只够测试用的 VNC 服务器：默认接受一个客户端，按脚本发送画面更新，并记录收到的输入。</summary>
 sealed class FakeVncServer : IDisposable
 {
     readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     readonly MemoryStream _zlibOutput = new();
     readonly ZLibStream _zlib;
+    TcpClient? _current;
     readonly TaskCompletionSource<NetworkStream> _client = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public FakeVncServer()
     {
         _zlib = new ZLibStream(_zlibOutput, CompressionLevel.Fastest);
         _listener.Start();
-        Completion = Task.Run(ServeAsync);
+        Completion = Task.Run(async () =>
+        {
+            for (int i = 0; i == 0 || i < MaxClients; i++) await ServeAsync();
+        });
     }
 
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -32,6 +36,9 @@ sealed class FakeVncServer : IDisposable
     public int Width { get; init; } = 100;
     public int Height { get; init; } = 80;
     public Task Completion { get; }
+    public int MaxClients { get; init; } = 1;
+
+    public void DropClient() => _current!.Dispose();
 
     /// <summary>收到的按键（keysym，是否按下）与指针（按钮掩码，x，y）。</summary>
     public BlockingCollection<(uint Keysym, bool Down)> Keys { get; } = [];
@@ -45,6 +52,7 @@ sealed class FakeVncServer : IDisposable
     async Task ServeAsync()
     {
         using var client = await _listener.AcceptTcpClientAsync();
+        _current = client;
         var s = client.GetStream();
         await s.WriteAsync(Encoding.ASCII.GetBytes($"RFB {Version}\n"));
         string reply = Encoding.ASCII.GetString(await Read(s, 12));
@@ -80,7 +88,7 @@ sealed class FakeVncServer : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(init.AsSpan(20), 4);
         "test"u8.CopyTo(init.AsSpan(24));
         await s.WriteAsync(init);
-        _client.SetResult(s);
+        _client.TrySetResult(s);
 
         try
         {
@@ -111,7 +119,7 @@ sealed class FakeVncServer : IDisposable
                 }
             }
         }
-        catch (IOException) { }
+        catch (Exception e) when (e is IOException or ObjectDisposedException) { }
     }
 
     static async Task<byte[]> Read(Stream s, int n)

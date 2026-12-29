@@ -64,12 +64,16 @@ public sealed partial class RemoteScreen : Component
         _dispatcher = Root?.Host?.Dispatcher;
         Session.EventRaised += OnSessionEvent;
         _surface.Current?.Focus();
+        SetCursor(Session.Cursor);
         Present();
     }
 
     protected override void OnUnmount()
     {
         Session.EventRaised -= OnSessionEvent;
+        // 切到别的标签时会话还在继续，按住的键和鼠标按钮要在远端松开
+        _keys.ReleaseAll();
+        if (_pointer is { } pointer) ReleaseButtons(pointer);
         _dispatcher = null;
         _frame?.Dispose();
         _cursor?.Dispose();

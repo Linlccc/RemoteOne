@@ -111,7 +111,7 @@ public sealed class MainPageTests : IDisposable
     {
         Click(id);
         _window.TypeKey(PhysicalKey.End);
-        for (int i = 0; i < 8; i++) _window.TypeKey(PhysicalKey.Backspace);
+        for (int i = 0; i < 20; i++) _window.TypeKey(PhysicalKey.Backspace);
         _window.TypeText(text);
         Frames();
     }
@@ -205,17 +205,109 @@ public sealed class MainPageTests : IDisposable
         Assert.Empty(_errors);
     }
 
-    [Fact]
-    public void Failed_login_returns_to_the_form_with_the_reason()
+    void OpenVnc(int port, string password = "")
     {
-        using var server = new FakeVncServer { Security = 2, Password = "secret" };
         Click("protocol-vnc");
         Fill("host", "127.0.0.1");
-        Fill("port", server.Port.ToString());
-        Fill("password", "nope");
+        Fill("port", port.ToString());
+        if (password.Length > 0) Fill("password", password);
         Click("connect");
-        Until(() => Find("error") is not null, "错误提示");
+    }
+
+    static void Expect<T>(T expected, System.Collections.Concurrent.BlockingCollection<T> actual)
+    {
+        Assert.True(actual.TryTake(out var item, TimeSpan.FromSeconds(5)), $"没有收到 {expected}");
+        Assert.Equal(expected, item);
+    }
+
+    bool Shows(Color color) => _window.Framebuffer!.GetPixel(100, 400) == color;
+
+    [Fact]
+    public void Two_sessions_run_side_by_side()
+    {
+        using var red = new FakeVncServer { Width = 500, Height = 328 };
+        using var blue = new FakeVncServer { Width = 500, Height = 328 };
+        _platform.HeadlessClipboard.Text = "one";
+        OpenVnc(red.Port);
+        Until(() => red.UpdateRequests.Count > 0 && red.CutTexts.Count == 1, "第一个会话就绪");
+        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0xFF0000u));
+        Until(() => Shows(Color.FromRgb(255, 0, 0)), "第一个画面");
+        red.CutTexts.Take();
+
+        // 按着键切走：远端要收到抬起
+        _window.SendKey(new RawKeyEvent(RawKeyEventType.Down, PhysicalKey.KeyA, KeyModifiers.None, false, 0, _clock.Now, "a"));
+        Expect((0x61u, true), red.Keys);
+        Click("new-tab");
+        Expect((0x61u, false), red.Keys);
+        Assert.NotNull(Find("host"));
+
+        OpenVnc(blue.Port);
+        Until(() => blue.UpdateRequests.Count > 0 && blue.CutTexts.Count == 1, "第二个会话就绪");
+        _ = blue.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0x0000FFu));
+        Until(() => Shows(Color.FromRgb(0, 0, 255)), "第二个画面");
+        blue.CutTexts.Take();
+        Screenshot("tabs");
+
+        // 后台会话的更新不能画到当前标签上，切回去时要看得到
+        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0x00FF00u));
+        Frames();
+        Assert.True(Shows(Color.FromRgb(0, 0, 255)));
+        _window.TypeKey(PhysicalKey.KeyB);
+        Expect((0x62u, true), blue.Keys);
+        Assert.Empty(red.Keys);
+
+        // 新的剪贴板内容只发给当前标签，切过去时才发给另一个
+        _platform.HeadlessClipboard.Text = "two";
+        _window.SendActivated(true);
+        Until(() => blue.CutTexts.Count == 1, "当前标签收到剪贴板");
+        Assert.Empty(red.CutTexts);
+        Click("tab-0");
+        Until(() => Shows(Color.FromRgb(0, 255, 0)), "切回后显示后台期间的更新");
+        Until(() => red.CutTexts.Count == 1, "切换后收到剪贴板");
+        _window.TypeKey(PhysicalKey.KeyC);
+        Expect((0x63u, true), red.Keys);
+
+        // 关掉一个，另一个继续
+        Click("tab-close-0");
+        Until(() => Find("tab-1") is null && Shows(Color.FromRgb(0, 0, 255)), "剩下的标签");
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Null(Find("tab-0"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Failed_login_keeps_the_tab_and_can_be_edited()
+    {
+        using var server = new FakeVncServer { Security = 2, Password = "secret" };
+        OpenVnc(server.Port, "nope");
+        Until(() => Find("session-error") is not null, "错误提示");
         Screenshot("error");
+        Click("edit-failed");
+        Assert.Null(Find("tab-0"));
+
+        using var second = new FakeVncServer { Security = 2, Password = "nope" }; // 密码要原样带回表单
+        Fill("port", second.Port.ToString());
+        Click("connect");
+        Until(() => second.UpdateRequests.Count > 0, "用带回的密码连上");
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Dropped_session_can_reconnect()
+    {
+        using var server = new FakeVncServer { MaxClients = 2 };
+        OpenVnc(server.Port);
+        Until(() => server.UpdateRequests.Count > 0, "第一次连接");
+        server.UpdateRequests.Take();
+        server.DropClient();
+        Until(() => Find("reconnect") is not null, "断线提示");
+        Click("reconnect");
+        Until(() => server.UpdateRequests.Count > 0 && Find("disconnect") is not null, "重新连上");
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 

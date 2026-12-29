@@ -33,7 +33,14 @@ public abstract class RemoteSession(PixelOrder order)
 
     public event Action<SessionEvent>? EventRaised;
 
-    protected void Raise(SessionEvent e) => EventRaised?.Invoke(e);
+    /// <summary>远端当前的光标，供中途才开始显示画面的界面取用。</summary>
+    public CursorImage? Cursor { get; private set; }
+
+    protected void Raise(SessionEvent e)
+    {
+        if (e is CursorChanged cursor) Cursor = cursor.Image;
+        EventRaised?.Invoke(e);
+    }
 
     /// <summary>连接并一直运行到会话结束。正常断开时返回，失败时抛 <see cref="RemoteSessionException"/>。</summary>
     public async Task RunAsync(CancellationToken cancellationToken)
