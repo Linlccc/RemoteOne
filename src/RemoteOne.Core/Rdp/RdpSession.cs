@@ -18,6 +18,10 @@ public sealed class RdpSession(
 {
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
 
+    readonly DirectDvcEventQueue _displayEvents = DirectDvcEventQueue.New(64);
+    (uint ChannelId, ulong EndpointId, long MaxArea)? _displayChannel;
+    DisplayLayout? _wantedLayout;
+    DisplayLayout _appliedLayout = DisplayLayout.Create(width, height, scale: 1);
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
     readonly SemaphoreSlim _writeLock = new(1, 1);
     readonly Lock _stageLock = new(), _inputLock = new();
@@ -74,6 +78,7 @@ public sealed class RdpSession(
                 _image?.Dispose();
                 _stage = null;
                 _image = null;
+                _displayEvents.Dispose();
             }
             framed.GetInner().Item1.Dispose();
         }
@@ -84,7 +89,7 @@ public sealed class RdpSession(
     async Task<(ConnectionResult, Framed<SslStream>)> ConnectAsync(TcpClient client, CancellationToken ct)
     {
         var connector = ClientConnector.New(BuildConfig(), client.Client.LocalEndPoint!.ToString()!);
-        connector.WithDynamicChannelDisplayControl();
+        connector.WithDynamicChannelDirect(DisplayChannelConfig());
         if (clipboard is not null) connector.AttachStaticCliprdr(clipboard.BuildChannel());
         using var buffer = WriteBuf.New();
 
@@ -130,12 +135,19 @@ public sealed class RdpSession(
         }
     }
 
+    DirectDvcConfig DisplayChannelConfig()
+    {
+        var config = DirectDvcConfig.New(_displayEvents.Sink);
+        config.AddChannel(DisplayLayout.ChannelName);
+        return config;
+    }
+
     Config BuildConfig()
     {
         var builder = ConfigBuilder.New();
         builder.WithUsernameAndPassword(credentials.Username, credentials.Password);
         if (credentials.Domain.Length > 0) builder.Domain = credentials.Domain;
-        builder.SetDesktopSize((ushort)Math.Clamp(height, 200, 8192), (ushort)(Math.Clamp(width, 200, 8192) & ~1));
+        builder.SetDesktopSize((ushort)_appliedLayout.Height, (ushort)_appliedLayout.Width);
         builder.ClientName = "RemoteOne";
         builder.ClientDir = "C:\\";
         builder.PerformanceFlags = PerformanceFlags.NewDefault();
@@ -195,7 +207,11 @@ public sealed class RdpSession(
         {
             var (action, payload) = await framed.ReadPdu(ct);
             ActiveStageOutputIterator outputs;
-            lock (_stageLock) outputs = _stage!.Process(_image!, action, payload);
+            lock (_stageLock)
+            {
+                outputs = _stage!.Process(_image!, action, payload);
+                ReadDisplayEvents();
+            }
             using (outputs)
                 if (!await HandleOutputsAsync(outputs, framed, ct)) return;
         }
@@ -413,7 +429,7 @@ public sealed class RdpSession(
         Send(key.Down ? scancode.AsOperationKeyPressed() : scancode.AsOperationKeyReleased());
     }
 
-    public override void RequestResize(int width, int height)
+    public override void RequestResize(int width, int height, float scale)
     {
         // 拖动窗口时尺寸连续变化，停下来再发
         _resizeDelay?.Cancel();
@@ -421,20 +437,50 @@ public sealed class RdpSession(
         _ = Task.Run(async () =>
         {
             await Task.Delay(ResizeDelay, delay.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (delay.IsCancellationRequested || !_ready) return;
-            int w = Math.Clamp(width, 200, 8192) & ~1, h = Math.Clamp(height, 200, 8192);
-            if (w == Framebuffer.Width && h == Framebuffer.Height) return;
+            if (delay.IsCancellationRequested) return;
             lock (_stageLock)
             {
-                using var outputs = _stage?.EncodedResize((uint)w, (uint)h);
-                while (outputs is not null && !outputs.IsEmpty())
-                {
-                    using var output = outputs.Next()!;
-                    if (output.EnumType != ActiveStageOutputType.ResponseFrame) continue;
-                    using var frame = output.ResponseFrame;
-                    _outgoing.Writer.TryWrite(ToBytes(frame));
-                }
+                _wantedLayout = DisplayLayout.Create(width, height, scale);
+                ApplyLayout();
             }
         });
+    }
+
+    // ---------------------------------------------------------------- 显示控制通道，以下都在 _stageLock 内调用
+
+    void ReadDisplayEvents()
+    {
+        while (_displayEvents.NextEvent() is { } e)
+        {
+            using (e)
+            {
+                switch (e.Kind)
+                {
+                    case DirectDvcEventKind.Data:
+                        using (var data = e.TakeData())
+                            if (DisplayLayout.ReadMaxArea(ToBytes(data)) is { } maxArea) _displayChannel = (e.ChannelId, e.EndpointId, maxArea);
+                        ApplyLayout();
+                        break;
+                    case DirectDvcEventKind.Closed:
+                        _displayChannel = null;
+                        break;
+                }
+            }
+        }
+    }
+
+    /// <summary>把想要的尺寸发给服务器。服务器声明能力之前先记着；不支持这个通道的服务器保持连接时的尺寸。</summary>
+    void ApplyLayout()
+    {
+        if (_stage is null || _displayChannel is not var (channelId, endpointId, maxArea) || _wantedLayout is not { } wanted) return;
+        var layout = wanted.FitArea(maxArea);
+        if (layout == _appliedLayout) return;
+        try
+        {
+            using var frame = _stage.SendDirectDvcData(channelId, endpointId, layout.Encode());
+            _outgoing.Writer.TryWrite(ToBytes(frame));
+            _appliedLayout = layout;
+        }
+        catch (IronRdpException) { } // 通道刚好关闭，保持原尺寸即可
     }
 }

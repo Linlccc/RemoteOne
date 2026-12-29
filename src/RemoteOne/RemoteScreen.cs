@@ -39,7 +39,7 @@ public sealed partial class RemoteScreen : Component
         TabIndex = 0,
         AriaLabel = "远程桌面画面",
         Style = "flex:1;min-width:0;align-self:stretch;outline:none;cursor:" + (_cursorImage is null ? "default" : "none"),
-        OnContentBoxChanged = (box, _) => Session.RequestResize((int)box.Width, (int)box.Height),
+        OnContentBoxChanged = (box, scale) => Session.RequestResize((int)MathF.Round(box.Width * scale), (int)MathF.Round(box.Height * scale), scale),
         OnPointerDown = e =>
         {
             e.CurrentTarget?.SetPointerCapture(e.PointerId);
@@ -136,12 +136,19 @@ public sealed partial class RemoteScreen : Component
 
     void Repaint() => (_surface.Current as DrawingSurfaceElement)?.InvalidatePaint();
 
-    /// <summary>画面在内容盒里等比缩放并居中。</summary>
-    static Rect Fit(Rect box, Bitmap frame)
+    /// <summary>
+    /// 画面在内容盒里等比缩放并居中。协议要求宽度为偶数，画面可能比内容盒差一两个像素，
+    /// 这时按 1:1 显示并对齐到屏幕像素，避免为此整体插值变糊。
+    /// </summary>
+    static Rect Fit(Rect box, Bitmap frame, float deviceScale)
     {
         float scale = Math.Min(box.Width / frame.Width, box.Height / frame.Height);
+        bool exact = Math.Abs(box.Width * deviceScale - frame.Width) <= 2 && Math.Abs(box.Height * deviceScale - frame.Height) <= 2;
+        if (exact) scale = 1 / deviceScale;
         float w = frame.Width * scale, h = frame.Height * scale;
-        return new Rect(box.X + (box.Width - w) / 2, box.Y + (box.Height - h) / 2, w, h);
+        float x = box.X + (box.Width - w) / 2, y = box.Y + (box.Height - h) / 2;
+        if (exact) (x, y) = (MathF.Round(x * deviceScale) / deviceScale, MathF.Round(y * deviceScale) / deviceScale);
+        return new Rect(x, y, w, h);
     }
 
     void Paint(DrawingSurfacePaintContext context)
@@ -150,7 +157,7 @@ public sealed partial class RemoteScreen : Component
         dc.FillRect(context.ContentBox, Color.Black);
         if (_frame is null || context.ContentBox.Width <= 0 || context.ContentBox.Height <= 0) return;
 
-        var target = Fit(context.ContentBox, _frame);
+        var target = Fit(context.ContentBox, _frame, context.Scale);
         // 整数倍放大时用最近邻，文字边缘保持锐利
         float ratio = target.Width / _frame.Width * context.Scale;
         bool crisp = ratio >= 1 && Math.Abs(ratio - MathF.Round(ratio)) < 0.001f;
@@ -172,7 +179,7 @@ public sealed partial class RemoteScreen : Component
     (int X, int Y)? ToRemote(Point position)
     {
         if (_frame is null || _surface.Current is not { } element) return null;
-        var target = Fit(element.GetBoundingClientRect(), _frame);
+        var target = Fit(element.GetBoundingClientRect(), _frame, (float)(Root?.Host?.EffectiveRenderScale ?? 1));
         if (target.Width <= 0 || target.Height <= 0) return null;
         return ((int)Math.Clamp((position.X - target.X) * _frame.Width / target.Width, 0, _frame.Width - 1),
             (int)Math.Clamp((position.Y - target.Y) * _frame.Height / target.Height, 0, _frame.Height - 1));

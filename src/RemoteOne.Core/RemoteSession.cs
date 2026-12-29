@@ -68,8 +68,8 @@ public abstract class RemoteSession(PixelOrder order)
 
     public abstract void SendKey(KeyInput key);
 
-    /// <summary>请求远端改用新的桌面尺寸；协议不支持时忽略。</summary>
-    public virtual void RequestResize(int width, int height) { }
+    /// <summary>请求远端改用新的桌面尺寸（实际像素）和缩放比例（1 为 100%）；协议不支持时忽略。</summary>
+    public virtual void RequestResize(int width, int height, float scale) { }
 
     /// <summary>
     /// 剪贴板文本是否由界面层经 <see cref="SendClipboardText"/> 和 <see cref="ClipboardReceived"/> 同步。
