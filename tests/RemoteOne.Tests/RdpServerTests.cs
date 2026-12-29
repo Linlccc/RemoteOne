@@ -85,10 +85,10 @@ public sealed class RdpServerTests : IDisposable
     {
         readonly CancellationTokenSource _stop = new();
 
-        public Running(int port, string directory)
+        public Running(int port, string directory, string userSuffix = "")
         {
             var trust = new CertificateTrustStore(Path.Combine(directory, "certs.json"));
-            Session = new RdpSession("127.0.0.1", port, Login, 1024, 768, trust, _ => Task.FromResult(true), playAudio: true);
+            Session = new RdpSession("127.0.0.1", port, Login with { Username = Login.Username + userSuffix }, 1024, 768, trust, _ => Task.FromResult(true), playAudio: true);
             Completion = Session.RunAsync(_stop.Token);
         }
 
@@ -111,8 +111,6 @@ public sealed class RdpServerTests : IDisposable
                 await Task.Delay(50);
             }
         }
-
-        public Task Painted() => Until(f => f.Pixels.AsSpan().ContainsAnyExcept((byte)0, (byte)255), "收到画面");
 
         /// <summary>密码随连接发送，应直接登录到桌面。</summary>
         public Task Desktop() => Until(IsRed, "红色桌面");
@@ -160,8 +158,8 @@ public sealed class RdpServerTests : IDisposable
     {
         using var proxy = new Proxy();
         await using var first = new Running(proxy.Port, _directory);
-        await using var second = new Running(proxy.Port, _directory);
-        await Task.WhenAll(first.Painted(), second.Painted());
+        await using var second = new Running(proxy.Port, _directory, "2"); // 同一个账号再登录会顶掉前一个
+        await Task.WhenAll(first.Desktop(), second.Desktop());
         Assert.False(first.Completion.IsCompleted || second.Completion.IsCompleted);
     }
 }

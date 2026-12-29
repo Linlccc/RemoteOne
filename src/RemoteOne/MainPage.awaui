@@ -78,7 +78,7 @@
             <div class="sidebar">
                 <text class="brand">RemoteOne</text>
                 <div class="row">
-                    <Button id="nav-connections" class="grow" IsAccent="@(!_managing.Value)" @onclick="() => _managing.Value = false">连接</Button>
+                    <Button id="nav-connections" class="grow" IsAccent="@(!_managing.Value)" @onclick="() => _managing.Value = false">电脑</Button>
                     <Button id="nav-credentials" class="grow" IsAccent="@_managing.Value" @onclick="() => ShowCredentials(null)">凭证</Button>
                 </div>
                 @if (_managing.Value)

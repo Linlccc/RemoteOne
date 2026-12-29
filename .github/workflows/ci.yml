@@ -41,8 +41,10 @@ jobs:
           sudo apt-get install -yq --no-install-recommends xrdp xorgxrdp x11-xserver-utils
           password=$(openssl rand -hex 16)
           echo "::add-mask::$password"
-          sudo useradd --create-home --shell /bin/bash rdptest
-          echo "rdptest:$password" | sudo chpasswd
+          for user in rdptest rdptest2; do
+            sudo useradd --create-home --shell /bin/bash $user
+            echo "$user:$password" | sudo chpasswd
+          done
           printf '#!/bin/sh\nxsetroot -solid "#ff0000"\nexec sleep infinity\n' | sudo tee /etc/xrdp/startwm.sh
           sudo adduser xrdp ssl-cert
           sudo systemctl restart xrdp-sesman xrdp
