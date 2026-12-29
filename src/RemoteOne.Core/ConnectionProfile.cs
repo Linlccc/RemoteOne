@@ -12,6 +12,9 @@ public sealed record ConnectionProfile
     public int Port { get; init; }
     public string Username { get; init; } = "";
     public string Domain { get; init; } = "";
+
+    /// <summary>使用的 <see cref="SavedCredential"/>；null 表示每次询问密码。</summary>
+    public Guid? CredentialId { get; init; }
     public bool SyncClipboard { get; init; } = true;
 
     /// <summary>在本机播放远端的声音，只用于 RDP。</summary>

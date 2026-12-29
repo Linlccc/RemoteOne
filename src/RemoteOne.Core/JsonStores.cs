@@ -5,6 +5,7 @@ namespace RemoteOne.Core;
 
 [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
 [JsonSerializable(typeof(List<ConnectionProfile>))]
+[JsonSerializable(typeof(List<SavedCredential>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 internal sealed partial class StoreJson : JsonSerializerContext;
 
@@ -29,6 +30,18 @@ public sealed class ProfileStore(string path)
 
     public void Save(List<ConnectionProfile> profiles) =>
         StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(profiles, StoreJson.Default.ListConnectionProfile));
+}
+
+/// <summary>凭证里除密码以外的部分。</summary>
+public sealed class CredentialStore(string path)
+{
+    public List<SavedCredential> Load() =>
+        File.Exists(path)
+            ? JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.ListSavedCredential) ?? []
+            : [];
+
+    public void Save(List<SavedCredential> credentials) =>
+        StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(credentials, StoreJson.Default.ListSavedCredential));
 }
 
 /// <summary>用户确认过的服务器证书指纹（首次使用即信任，之后变化要重新确认）。</summary>

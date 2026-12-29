@@ -157,6 +157,7 @@ public sealed class RdpSession(
         // 同时声明 TLS 和 NLA：支持 NLA 的服务器仍会选 NLA，xrdp 只支持 TLS
         builder.EnableTls = true;
         builder.EnableCredssp = true;
+        builder.Autologon = true; // 没有 NLA 时也直接用填好的密码登录，不用在远端再输一遍
         builder.ClientName = "RemoteOne";
         builder.ClientDir = "C:\\";
         builder.PerformanceFlags = PerformanceFlags.NewDefault();

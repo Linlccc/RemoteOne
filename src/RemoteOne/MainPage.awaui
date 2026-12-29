@@ -77,23 +77,98 @@
         <div class="home">
             <div class="sidebar">
                 <text class="brand">RemoteOne</text>
+                <div class="row">
+                    <Button id="nav-connections" class="grow" IsAccent="@(!_managing.Value)" @onclick="() => _managing.Value = false">连接</Button>
+                    <Button id="nav-credentials" class="grow" IsAccent="@_managing.Value" @onclick="() => ShowCredentials(null)">凭证</Button>
+                </div>
+                @if (_managing.Value)
+                {
+                <Button id="new-credential" @onclick="() => EditCredential(null)">新建凭证</Button>
+                <div class="profiles">
+                    @for (int i = 0; i < _credentials.Value.Count; i++)
+                    {
+                        var item = _credentials.Value[i];
+                        <AwAUI.UI.Button @key="item.Id" id="@($"credential-{i}")" class="@(item.Id == _credentialEditing.Value ? "profile selected" : "profile")" @onclick="() => EditCredential(item)">
+                            <text class="profile-name">@item.DisplayName</text>
+                            <text class="muted">@($"{(item.Account.Length > 0 ? item.Account : "只有密码")} · {UseCount(item.Id)} 个连接在用")</text>
+                        </AwAUI.UI.Button>
+                    }
+                    @if (_credentials.Value.Count == 0)
+                    {
+                        <text class="muted">还没有保存的凭证</text>
+                    }
+                </div>
+                }
+                else
+                {
                 <Button id="new-profile" @onclick="NewProfile">新建连接</Button>
                 <div class="profiles">
-                    @foreach (var item in _profiles.Value)
+                    @for (int i = 0; i < _profiles.Value.Count; i++)
                     {
-                        <AwAUI.UI.Button @key="item.Id" class="@(item.Id == _editingId.Value ? "profile selected" : "profile")" @onclick="() => Edit(item)">
-                            <text class="profile-name">@item.DisplayName</text>
-                            <text class="muted">@($"{item.Protocol.ToString().ToUpperInvariant()} · {item.Host}:{item.Port}")</text>
-                        </AwAUI.UI.Button>
+                        var item = _profiles.Value[i];
+                        <div @key="item.Id" class="profile-row">
+                            <AwAUI.UI.Button id="@($"profile-{i}")" class="@(item.Id == _editingId.Value ? "profile selected" : "profile")" @onclick="() => Edit(item)">
+                                <text class="profile-name">@item.DisplayName</text>
+                                <text class="muted">@($"{item.Protocol.ToString().ToUpperInvariant()} · {item.Host}:{item.Port}")</text>
+                            </AwAUI.UI.Button>
+                            <Button id="@($"profile-connect-{i}")" aria-label="@($"连接 {item.DisplayName}")" @onclick="() => ConnectTo(item)">连接</Button>
+                        </div>
                     }
                     @if (_profiles.Value.Count == 0)
                     {
                         <text class="muted">还没有保存的连接</text>
                     }
                 </div>
+                }
             </div>
 
             <div class="editor">
+                @if (_managing.Value)
+                {
+                <div class="form">
+                    <text class="title">@(_credentialEditing.Value is null ? "新建凭证" : "修改凭证")</text>
+                    <text class="muted">一份凭证可以给多条连接使用，改一次密码，用它的连接都会生效。</text>
+                    <div class="field">
+                        <text class="label">名称（可选）</text>
+                        <input id="credential-name" class="input" @bind="_credentialName" @onsubmit="SaveCredential" />
+                    </div>
+                    <div class="field">
+                        <text class="label">用户名</text>
+                        <input id="credential-username" class="input" @bind="_credentialUsername" @onsubmit="SaveCredential" />
+                    </div>
+                    @if (_canSavePasswords.Value)
+                    {
+                        <div class="field">
+                            <text class="label">@(_credentialEditing.Value is null ? "密码" : "新密码（留空表示不修改）")</text>
+                            <input id="credential-password" class="input" type="password" @bind="_credentialPassword" @onsubmit="SaveCredential" />
+                        </div>
+                    }
+                    <div class="field">
+                        <text class="label">域（可选，只用于 RDP）</text>
+                        <input id="credential-domain" class="input" @bind="_credentialDomain" @onsubmit="SaveCredential" />
+                    </div>
+                    <text class="muted">@(_canSavePasswords.Value
+                        ? "密码保存在系统的安全存储里（macOS 钥匙串或 Windows 凭据管理器）。"
+                        : "这个系统没有可用的安全存储，所以不保存密码，连接时再填写。")</text>
+                    @if (_confirmDelete.Value)
+                    {
+                        <text id="credential-confirm" class="notice">@($"删除后无法恢复。有 {UseCount(_credentialEditing.Value)} 个连接在用它，这些连接会改为每次询问密码。")</text>
+                    }
+                    @if (_credentialError.Value.Length > 0)
+                    {
+                        <text id="credential-error" class="error">@_credentialError.Value</text>
+                    }
+                    <div class="row">
+                        <Button id="credential-save" IsAccent="true" @onclick="SaveCredential">保存</Button>
+                        @if (_credentialEditing.Value is not null)
+                        {
+                            <Button id="credential-delete" @onclick="DeleteCredential">@(_confirmDelete.Value ? "确认删除" : "删除")</Button>
+                        }
+                    </div>
+                </div>
+                }
+                else
+                {
                 <div class="form">
                     <text class="title">连接到远程电脑</text>
                     <div class="row">
@@ -110,20 +185,43 @@
                             <input id="port" class="input" @bind="_port" @onsubmit="Connect" />
                         </div>
                     </div>
+                    @if (_credentials.Value.Count > 0)
+                    {
+                        <div class="field">
+                            <text class="label">凭证</text>
+                            <div class="row">
+                                <ComboBox id="credential" class="grow" ItemsSource="@CredentialChoices" SelectedIndex="@CredentialIndex" SelectedIndexChanged="@(index => SelectCredential(index))" />
+                                @if (SelectedCredential is { } selected)
+                                {
+                                    <Button id="edit-credential" @onclick="() => ShowCredentials(selected)">修改凭证</Button>
+                                }
+                            </div>
+                        </div>
+                    }
+                    @if (SelectedCredential is null)
+                    {
                     <div class="field">
                         <text class="label">@(_protocol.Value == RemoteProtocol.Vnc ? "用户名（连接 Mac 时必填，其他 VNC 可留空）" : "用户名")</text>
                         <input id="username" class="input" @bind="_username" @onsubmit="Connect" />
                     </div>
+                    }
+                    @if (SelectedCredential is null || _askPassword.Value)
+                    {
                     <div class="field">
-                        <text class="label">密码（不会保存）</text>
+                        <text class="label">密码</text>
                         <input id="password" class="input" type="password" @bind="_password" @onsubmit="Connect" />
                     </div>
-                    @if (_protocol.Value == RemoteProtocol.Rdp)
+                    }
+                    @if (SelectedCredential is null && _protocol.Value == RemoteProtocol.Rdp)
                     {
                         <div class="field">
                             <text class="label">域（可选）</text>
                             <input id="domain" class="input" @bind="_domain" @onsubmit="Connect" />
                         </div>
+                    }
+                    @if (SelectedCredential is null && _canSavePasswords.Value)
+                    {
+                        <CheckBox id="remember" IsChecked="@_remember.Value" IsCheckedChanged="@(on => _remember.Value = on == true)">保存用户名和密码，下次直接连接</CheckBox>
                     }
                     <div class="field">
                         <text class="label">显示名称（可选）</text>
@@ -151,6 +249,7 @@
                         }
                     </div>
                 </div>
+                }
             </div>
         </div>
     }
@@ -177,6 +276,8 @@
     .sidebar { display: flex; flex-direction: column; gap: 14px; width: 260px; flex-shrink: 0; padding: 20px 14px; background-color: #ffffff; border-right: 1px solid #dfe2e7; }
     .brand { font-size: 20px; font-weight: 700; }
     .profiles { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; }
+    .profile-row { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .profile-row .profile { flex: 1; min-width: 0; }
     .profile { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; padding: 9px 10px; border: none; border-radius: 6px; background-color: transparent; text-align: left; flex-shrink: 0; }
     .profile:hover { background-color: #f0f2f5; }
     .profile.selected { background-color: #e3edfb; }

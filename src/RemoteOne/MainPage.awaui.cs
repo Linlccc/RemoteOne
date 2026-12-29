@@ -19,6 +19,7 @@ public partial class MainPage
 
     ProfileStore _store = null!;
     CertificateTrustStore _trust = null!;
+    CredentialVault _vault = null!;
 
     /// <summary>连接列表与已信任证书的存放目录。</summary>
     public string DataDirectory { get; set; } = "";
@@ -27,10 +28,17 @@ public partial class MainPage
     {
         _store = new ProfileStore(Path.Combine(DataDirectory, "connections.json"));
         _trust = new CertificateTrustStore(Path.Combine(DataDirectory, "trusted-certificates.json"));
-        try { _profiles.Value = _store.Load(); }
+        _vault = new CredentialVault(Path.Combine(DataDirectory, "credentials.json"), Root!.Host!.Platform.SecureStorage);
+        _canSavePasswords.Value = _vault.CanSavePasswords;
+        try
+        {
+            _vault.Load();
+            _credentials.Value = _vault.Items;
+            _profiles.Value = _store.Load();
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            _error.Value = "读取连接列表失败：" + e.Message;
+            _error.Value = "读取保存的连接和凭证失败：" + e.Message;
         }
     }
 
@@ -56,7 +64,7 @@ public partial class MainPage
         _name.Value = profile.Name;
         _syncClipboard.Value = profile.SyncClipboard;
         _playAudio.Value = profile.PlayAudio;
-        _password.Value = "";
+        SelectCredential(profile.CredentialId);
         _error.Value = "";
     }
 
@@ -74,6 +82,8 @@ public partial class MainPage
         if (host.Length == 0) { _error.Value = "请填写主机名或 IP 地址"; return null; }
         if (!int.TryParse(_port.Value, out int port) || port is < 1 or > 65535) { _error.Value = "端口应是 1 到 65535 的数字"; return null; }
         _error.Value = "";
+        var credential = SelectedCredential;
+        string username = credential?.Username ?? _username.Value.Trim(), domain = credential?.Domain ?? _domain.Value.Trim();
         return new ConnectionProfile
         {
             Id = _editingId.Value ?? Guid.NewGuid(),
@@ -81,21 +91,29 @@ public partial class MainPage
             Protocol = _protocol.Value,
             Host = host,
             Port = port,
-            Username = _username.Value.Trim(),
-            Domain = _protocol.Value == RemoteProtocol.Rdp ? _domain.Value.Trim() : "",
+            Username = username,
+            Domain = _protocol.Value == RemoteProtocol.Rdp ? domain : "",
+            CredentialId = credential?.Id,
             SyncClipboard = _syncClipboard.Value,
             PlayAudio = _playAudio.Value,
         };
     }
 
-    void Save()
+    async void Save()
     {
         if (ReadForm() is not { } profile) return;
+        try { profile = await RememberAsync(profile); }
+        catch (Exception e) { _error.Value = "保存密码失败：" + e.Message; return; }
+        if (Store(profile)) Edit(profile);
+    }
+
+    bool Store(ConnectionProfile profile)
+    {
         List<ConnectionProfile> next = [.. _profiles.Value];
         int index = next.FindIndex(p => p.Id == profile.Id);
         if (index >= 0) next[index] = profile;
         else next.Add(profile);
-        if (Store(next)) _editingId.Value = profile.Id;
+        return Store(next);
     }
 
     void Delete()
@@ -126,22 +144,61 @@ public partial class MainPage
         return ((int)viewport.Width, (int)viewport.Height - ToolbarHeight);
     }
 
-    void Connect()
+    void ConnectTo(ConnectionProfile profile)
+    {
+        Edit(profile);
+        Connect();
+    }
+
+    async void Connect()
     {
         if (Root is not { Host: { Dispatcher: { } dispatcher } host } || ReadForm() is not { } profile) return;
-        if (profile.Protocol == RemoteProtocol.Rdp && (profile.Username.Length == 0 || _password.Value.Length == 0))
+        string password = _password.Value;
+        try
         {
-            _error.Value = "RDP 需要用户名和密码";
+            bool isRdp = profile.Protocol == RemoteProtocol.Rdp;
+            if (SelectedCredential is { } credential && !_askPassword.Value)
+            {
+                if (await _vault.GetPasswordAsync(credential.Id) is { } saved && (saved.Length > 0 || !isRdp)) password = saved;
+                else
+                {
+                    _askPassword.Value = true;
+                    _error.Value = $"没有读到“{credential.DisplayName}”的密码，请填写";
+                    return;
+                }
+            }
+            if (isRdp && (profile.Username.Length == 0 || password.Length == 0))
+            {
+                _error.Value = "RDP 需要用户名和密码";
+                return;
+            }
+            if (SelectedCredential is { } completed && _askPassword.Value) await _vault.SaveAsync(completed, password);
+            profile = await RememberAsync(profile);
+        }
+        catch (Exception e) // async void：钥匙串或文件出错都要变成提示，否则进程会退出
+        {
+            _error.Value = "读写凭证失败：" + e.Message;
             return;
         }
 
-        var tab = new SessionTab(profile, new Credentials(profile.Username, _password.Value, profile.Domain), host, dispatcher, _trust);
+        // 连接过的都留在列表里；没有选中已保存的连接时，同一台电脑和账户不重复添加
+        if (_editingId.Value is null && _profiles.Value.Find(p => IsSameTarget(p, profile)) is { } known)
+            profile = profile with { Id = known.Id, Name = profile.Name.Length > 0 ? profile.Name : known.Name };
+        Store(profile);
+        string error = _error.Value;
+
+        var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain), host, dispatcher, _trust);
         tab.Ended += Close;
         NewProfile(); // 密码已交给标签；表单清空，留给下一条连接
+        _error.Value = error;
         _tabs.Value = [.. _tabs.Value, tab];
         Activate(tab);
         Reconnect(tab);
     }
+
+    static bool IsSameTarget(ConnectionProfile a, ConnectionProfile b) =>
+        a.Protocol == b.Protocol && a.Port == b.Port && a.Username == b.Username && a.Domain == b.Domain
+        && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase);
 
     void Reconnect(SessionTab tab)
     {
@@ -172,7 +229,7 @@ public partial class MainPage
     void EditFailed(SessionTab tab)
     {
         Edit(tab.Profile, saved: _profiles.Value.Any(p => p.Id == tab.Profile.Id));
-        _password.Value = tab.Password;
+        if (tab.Profile.CredentialId is null) _password.Value = tab.Password;
         Activate(null);
         Close(tab);
     }

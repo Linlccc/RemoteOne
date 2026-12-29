@@ -112,19 +112,10 @@ public sealed class RdpServerTests : IDisposable
             }
         }
 
-        public Task Painted() => Until(f => f.Pixels.AsSpan().ContainsAnyExcept((byte)0, (byte)255), "登录界面");
+        public Task Painted() => Until(f => f.Pixels.AsSpan().ContainsAnyExcept((byte)0, (byte)255), "收到画面");
 
+        /// <summary>密码随连接发送，应直接登录到桌面。</summary>
         public Task Desktop() => Until(IsRed, "红色桌面");
-
-        /// <summary>用户名和密码已随连接带到 xrdp 的登录框，按回车登录。</summary>
-        public async Task LogIn()
-        {
-            await Painted();
-            await Task.Delay(1000);
-            Session.SendKey(new("Enter", "Enter", true));
-            Session.SendKey(new("Enter", "Enter", false));
-            await Desktop();
-        }
 
         public async ValueTask DisposeAsync()
         {
@@ -144,7 +135,7 @@ public sealed class RdpServerTests : IDisposable
     {
         using var proxy = new Proxy();
         await using var running = new Running(proxy.Port, _directory);
-        await running.LogIn();
+        await running.Desktop();
         Assert.Equal((1024, 768), running.Read(f => (f.Width, f.Height)));
         running.Session.RequestResize(1280, 800, 1);
         await running.Until(f => (f.Width, f.Height) == (1280, 800) && IsRed(f), "改成 1280×800");
@@ -156,12 +147,12 @@ public sealed class RdpServerTests : IDisposable
         using var proxy = new Proxy();
         await using (var first = new Running(proxy.Port, _directory))
         {
-            await first.LogIn();
+            await first.Desktop();
             proxy.Drop();
             await Assert.ThrowsAsync<RemoteSessionException>(() => first.Completion.WaitAsync(TimeSpan.FromSeconds(10)));
         }
         await using var second = new Running(proxy.Port, _directory);
-        await second.LogIn();
+        await second.Desktop();
     }
 
     [ServerFact]
