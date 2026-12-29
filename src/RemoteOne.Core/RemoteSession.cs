@@ -13,9 +13,10 @@ public sealed record SessionConnected(string DesktopName);
 public sealed record FrameUpdated;
 /// <summary><paramref name="Image"/> 为 null 表示用本地默认光标。</summary>
 public sealed record CursorChanged(CursorImage? Image);
+public sealed record ClipboardReceived(string Text);
 
 /// <summary>会话事件，在网络线程上触发。</summary>
-public union SessionEvent(SessionConnected, FrameUpdated, CursorChanged);
+public union SessionEvent(SessionConnected, FrameUpdated, CursorChanged, ClipboardReceived);
 
 [Flags]
 public enum RemoteButtons { None = 0, Left = 1, Right = 2, Middle = 4, X1 = 8, X2 = 16 }
@@ -62,6 +63,15 @@ public abstract class RemoteSession(PixelOrder order)
 
     /// <summary>请求远端改用新的桌面尺寸；协议不支持时忽略。</summary>
     public virtual void RequestResize(int width, int height) { }
+
+    /// <summary>
+    /// 剪贴板文本是否由界面层经 <see cref="SendClipboardText"/> 和 <see cref="ClipboardReceived"/> 同步。
+    /// RDP 直接对接系统剪贴板，不走这里。
+    /// </summary>
+    public virtual bool SyncsClipboardText => false;
+
+    /// <summary>把本地剪贴板文本交给远端。</summary>
+    public virtual void SendClipboardText(string text) { }
 
     protected static async Task<System.Net.Sockets.TcpClient> ConnectTcpAsync(string host, int port, CancellationToken cancellationToken)
     {

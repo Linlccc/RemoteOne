@@ -7,17 +7,22 @@ using System.Threading.Channels;
 namespace RemoteOne.Core.Vnc;
 
 /// <summary>VNC（RFB 3.3 / 3.7 / 3.8，RFC 6143）客户端。</summary>
-public sealed class VncSession(string host, int port, Credentials credentials) : RemoteSession(PixelOrder.Bgra)
+public sealed class VncSession(string host, int port, Credentials credentials, bool syncClipboard = true) : RemoteSession(PixelOrder.Bgra)
 {
-    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingCursor = -239, EncodingDesktopSize = -223;
+    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingCursor = -239, EncodingDesktopSize = -223,
+        EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE);
     const byte SecurityNone = 1, SecurityVnc = 2, SecurityApple = 30;
-    const int MaxMessage = 64 << 20, MaxText = 1 << 20;
+    const int MaxMessage = 64 << 20, MaxText = 1 << 20, MaxClipboard = 8 << 20;
     const int WheelNotch = 120;
 
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
     readonly byte[] _small = new byte[16];
     Stream _stream = Stream.Null;
     volatile bool _ready;
+    static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
+    readonly Lock _clipboardGate = new();
+    uint _serverClipboard; // 服务器声明的扩展剪贴板能力，0 表示不支持
+    string? _clipboardText;
     byte _buttons;
     int _wheelX, _wheelY;
 
@@ -102,7 +107,8 @@ public sealed class VncSession(string host, int port, Credentials credentials) :
             16, 8, 0,                         // R、G、B 位移，内存中即 B G R X
             0, 0, 0,
         }, ct);
-        int[] encodings = [EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize];
+        int[] encodings = [EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize,
+            .. syncClipboard ? [EncodingExtendedClipboard] : Array.Empty<int>()];
         var set = new byte[4 + encodings.Length * 4];
         set[0] = 2;
         BinaryPrimitives.WriteUInt16BigEndian(set.AsSpan(2), (ushort)encodings.Length);
@@ -160,9 +166,9 @@ public sealed class VncSession(string host, int port, Credentials credentials) :
                     break;
                 case 2: // Bell
                     break;
-                case 3: // ServerCutText：暂不同步剪贴板
+                case 3:
                     await ReadSmallAsync(3, ct);
-                    await SkipAsync(await ReadUInt32Async(ct), ct);
+                    await ReadCutTextAsync((int)await ReadUInt32Async(ct), ct);
                     break;
                 default:
                     throw new RemoteSessionException($"收到未知的 VNC 消息（类型 {type}）");
@@ -269,6 +275,58 @@ public sealed class VncSession(string host, int port, Credentials credentials) :
         Raise(new CursorChanged(new CursorImage(w, h, hotX, hotY, pixels)));
     }
 
+    /// <summary>负的长度表示扩展剪贴板消息。</summary>
+    async Task ReadCutTextAsync(int signedLength, CancellationToken ct)
+    {
+        long length = Math.Abs((long)signedLength);
+        if (!syncClipboard || length > MaxClipboard)
+        {
+            await SkipAsync(length, ct);
+            return;
+        }
+        byte[] body = await ReadAsync((int)length, ct);
+        if (signedLength >= 0)
+        {
+            Raise(new ClipboardReceived(DecodeLegacy(body)));
+            return;
+        }
+        if (body.Length < 4) return;
+
+        uint flags = BinaryPrimitives.ReadUInt32BigEndian(body);
+        bool text = (flags & ExtendedClipboard.Text) != 0;
+        if ((flags & ExtendedClipboard.Caps) != 0)
+        {
+            string? pending;
+            lock (_clipboardGate) (_serverClipboard, pending) = (text ? flags : 0, _clipboardText);
+            SendCutText(ExtendedClipboard.ClientCaps(), extended: true);
+            if (pending is not null) SendClipboardText(pending); // 知道对方支持扩展之前交来的文本，现在按扩展方式再发
+        }
+        else if ((flags & ExtendedClipboard.Notify) != 0)
+        {
+            if (text) SendCutText(ExtendedClipboard.Header(ExtendedClipboard.Request | ExtendedClipboard.Text), extended: true);
+        }
+        else if ((flags & ExtendedClipboard.Provide) != 0)
+        {
+            if (text && ExtendedClipboard.ReadProvidedText(body, MaxClipboard) is { } received) Raise(new ClipboardReceived(received));
+        }
+        else if ((flags & (ExtendedClipboard.Request | ExtendedClipboard.Peek)) != 0)
+        {
+            string? current;
+            lock (_clipboardGate) current = _clipboardText;
+            if ((flags & ExtendedClipboard.Peek) != 0)
+                SendCutText(ExtendedClipboard.Header(ExtendedClipboard.Notify | (current is null ? 0 : ExtendedClipboard.Text)), extended: true);
+            else if (text && current is not null)
+                SendCutText(ExtendedClipboard.ProvideText(current), extended: true);
+        }
+    }
+
+    /// <summary>规范要求 Latin-1，但不少服务器直接发 UTF-8；能按 UTF-8 严格解码的就当 UTF-8。</summary>
+    static string DecodeLegacy(byte[] data)
+    {
+        try { return StrictUtf8.GetString(data); }
+        catch (DecoderFallbackException) { return Encoding.Latin1.GetString(data); }
+    }
+
     void CheckBounds(PixelRegion r)
     {
         if (r.X + r.Width > Framebuffer.Width || r.Y + r.Height > Framebuffer.Height)
@@ -338,6 +396,31 @@ public sealed class VncSession(string host, int port, Credentials credentials) :
         m[0] = 4;
         m[1] = key.Down ? (byte)1 : (byte)0;
         BinaryPrimitives.WriteUInt32BigEndian(m.AsSpan(4), keysym);
+        Send(m);
+    }
+
+    public override bool SyncsClipboardText => syncClipboard;
+
+    /// <summary>对方不支持扩展剪贴板时只能发 Latin-1，含其他文字（如中文）的内容会被忽略。</summary>
+    public override void SendClipboardText(string text)
+    {
+        if (!syncClipboard || text.Length > MaxClipboard / 4) return; // UTF-8 最多每个字符 3 字节，再加换行转换
+        uint server;
+        lock (_clipboardGate) (_clipboardText, server) = (text, _serverClipboard);
+        if ((server & ExtendedClipboard.Notify) != 0)
+            SendCutText(ExtendedClipboard.Header(ExtendedClipboard.Notify | ExtendedClipboard.Text), extended: true);
+        else if (server != 0)
+            SendCutText(ExtendedClipboard.ProvideText(text), extended: true);
+        else if (text.All(c => c <= 0xff))
+            SendCutText(Encoding.Latin1.GetBytes(text.ReplaceLineEndings("\n")), extended: false);
+    }
+
+    void SendCutText(byte[] body, bool extended)
+    {
+        var m = new byte[8 + body.Length];
+        m[0] = 6;
+        BinaryPrimitives.WriteInt32BigEndian(m.AsSpan(4), extended ? -body.Length : body.Length);
+        body.CopyTo(m, 8);
         Send(m);
     }
 

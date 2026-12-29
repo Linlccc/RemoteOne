@@ -12,6 +12,7 @@ public sealed record ConnectionProfile
     public int Port { get; init; }
     public string Username { get; init; } = "";
     public string Domain { get; init; } = "";
+    public bool SyncClipboard { get; init; } = true;
 
     public string DisplayName => Name.Length > 0 ? Name : Host;
 

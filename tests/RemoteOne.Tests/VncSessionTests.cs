@@ -17,10 +17,10 @@ public sealed class VncSessionTests : IDisposable
         readonly System.Threading.Channels.Channel<SessionEvent> _events = System.Threading.Channels.Channel.CreateUnbounded<SessionEvent>();
         readonly CancellationTokenSource _stop;
 
-        public Running(FakeVncServer server, CancellationTokenSource stop, string user = "", string password = "")
+        public Running(FakeVncServer server, CancellationTokenSource stop, string user = "", string password = "", bool syncClipboard = true)
         {
             _stop = stop;
-            Session = new VncSession("127.0.0.1", server.Port, new(user, password));
+            Session = new VncSession("127.0.0.1", server.Port, new(user, password), syncClipboard);
             Session.EventRaised += e => _events.Writer.TryWrite(e);
             Task = Session.RunAsync(stop.Token);
         }

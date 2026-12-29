@@ -14,9 +14,9 @@ namespace RemoteOne.Core.Rdp;
 /// </summary>
 public sealed class RdpSession(
     string host, int port, Credentials credentials, int width, int height,
-    CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirmCertificate) : RemoteSession(PixelOrder.Rgba)
+    CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirmCertificate, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
 {
-    static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400);
+    static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
 
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
     readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -51,7 +51,7 @@ public sealed class RdpSession(
         using var closeOnCancel = ct.Register(client.Dispose);
         var (result, framed) = await ConnectAsync(client, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task writer = Task.CompletedTask;
+        Task writer = Task.CompletedTask, clipboardPump = Task.CompletedTask;
         try
         {
             ResetImage(result.DesktopSize);
@@ -59,6 +59,7 @@ public sealed class RdpSession(
             _ready = true;
             Raise(new SessionConnected(host));
             writer = WriteLoopAsync(framed, stop.Token);
+            if (clipboard is not null) clipboardPump = ClipboardLoopAsync(clipboard, stop.Token);
             var reader = ReadLoopAsync(framed, stop.Token);
             await await Task.WhenAny(reader, writer);
         }
@@ -66,7 +67,7 @@ public sealed class RdpSession(
         {
             _ready = false;
             await stop.CancelAsync();
-            await writer.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(writer, clipboardPump).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             lock (_stageLock)
             {
                 _stage?.Dispose();
@@ -84,6 +85,7 @@ public sealed class RdpSession(
     {
         var connector = ClientConnector.New(BuildConfig(), client.Client.LocalEndPoint!.ToString()!);
         connector.WithDynamicChannelDisplayControl();
+        if (clipboard is not null) connector.AttachStaticCliprdr(clipboard.BuildChannel());
         using var buffer = WriteBuf.New();
 
         SslStream tls;
@@ -298,6 +300,47 @@ public sealed class RdpSession(
         var bytes = new byte[(int)data.Size];
         data.Fill(bytes);
         return bytes;
+    }
+
+    // ---------------------------------------------------------------- 剪贴板
+
+    async Task ClipboardLoopAsync(RdpClipboard source, CancellationToken ct)
+    {
+        var timeouts = new PeriodicTimer(ClipboardTimeoutInterval);
+        using (timeouts)
+        {
+            var tick = timeouts.WaitForNextTickAsync(ct).AsTask();
+            var next = source.Messages.WaitToReadAsync(ct).AsTask();
+            while (true)
+            {
+                await await Task.WhenAny(tick, next);
+                if (tick.IsCompleted)
+                {
+                    Submit(stage => stage.DriveClipboardTimeouts());
+                    tick = timeouts.WaitForNextTickAsync(ct).AsTask();
+                }
+                if (next.IsCompleted)
+                {
+                    while (source.Messages.TryRead(out var message))
+                        using (message)
+                            Submit(stage => stage.SubmitClipboardMessage(message));
+                    next = source.Messages.WaitToReadAsync(ct).AsTask();
+                }
+            }
+        }
+
+        void Submit(Func<ActiveStage, VecU8> encode)
+        {
+            try
+            {
+                lock (_stageLock)
+                {
+                    using var frame = encode(_stage!);
+                    if (frame.Size > 0) _outgoing.Writer.TryWrite(ToBytes(frame));
+                }
+            }
+            catch (IronRdpException) { } // 只是这一次复制或粘贴失败（例如服务器禁用了剪贴板），会话继续
+        }
     }
 
     // ---------------------------------------------------------------- 发送

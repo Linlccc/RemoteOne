@@ -14,6 +14,7 @@ public partial class MainPage
     readonly State<Guid?> _editingId = new(null);
     readonly State<RemoteProtocol> _protocol = new(RemoteProtocol.Rdp);
     readonly State<string> _host = new(""), _port = new("3389"), _username = new(""), _password = new(""), _domain = new(""), _name = new("");
+    readonly State<bool> _syncClipboard = new(true);
     readonly State<string> _error = new(""), _status = new(""), _sessionTitle = new("");
     readonly State<RemoteSession?> _session = new(null);
     readonly State<CertificatePrompt?> _prompt = new(null);
@@ -54,6 +55,7 @@ public partial class MainPage
         _username.Value = profile.Username;
         _domain.Value = profile.Domain;
         _name.Value = profile.Name;
+        _syncClipboard.Value = profile.SyncClipboard;
         _password.Value = "";
         _error.Value = "";
     }
@@ -81,6 +83,7 @@ public partial class MainPage
             Port = port,
             Username = _username.Value.Trim(),
             Domain = _protocol.Value == RemoteProtocol.Rdp ? _domain.Value.Trim() : "",
+            SyncClipboard = _syncClipboard.Value,
         };
     }
 
@@ -127,20 +130,25 @@ public partial class MainPage
 
         var credentials = new Credentials(profile.Username, _password.Value, profile.Domain);
         RemoteSession session;
+        RdpClipboard? rdpClipboard = null;
         if (profile.Protocol == RemoteProtocol.Vnc)
         {
-            session = new VncSession(profile.Host, profile.Port, credentials);
+            session = new VncSession(profile.Host, profile.Port, credentials, profile.SyncClipboard);
         }
         else
         {
+            if (profile.SyncClipboard) rdpClipboard = RdpClipboard.TryCreate();
             var viewport = root.RootElement.GetBoundingClientRect();
             session = new RdpSession(profile.Host, profile.Port, credentials, (int)viewport.Width, (int)viewport.Height - ToolbarHeight,
-                _trust, prompt => AskAsync(dispatcher, prompt));
+                _trust, prompt => AskAsync(dispatcher, prompt), rdpClipboard);
         }
+        using var textSync = session.SyncsClipboardText ? new ClipboardTextSync(session, root.Host) : null;
         session.EventRaised += e =>
         {
             if (e is SessionConnected) dispatcher.Post(() => _status.Value = "已连接");
         };
+        using var clipboardPoll = rdpClipboard is null ? null
+            : new Timer(_ => dispatcher.Post(rdpClipboard.Poll), null, RdpClipboard.PollInterval, RdpClipboard.PollInterval);
 
         using var stop = _stop = new CancellationTokenSource();
         _sessionTitle.Value = profile.DisplayName;
@@ -152,11 +160,21 @@ public partial class MainPage
         dispatcher.Post(() =>
         {
             if (ReferenceEquals(_stop, stop)) _stop = null;
+            if (rdpClipboard is not null) _ = ReleaseAsync(rdpClipboard, root.Host);
             AnswerPrompt(false);
             _session.Value = null;
             _password.Value = error.Length > 0 ? _password.Value : "";
             _error.Value = error;
         });
+    }
+
+    /// <summary>macOS 后端释放时会清空它写入的内容；把从远端复制来的文字放回去，断开后还能粘贴。</summary>
+    static async Task ReleaseAsync(RdpClipboard rdpClipboard, UIHost host)
+    {
+        var system = OperatingSystem.IsMacOS() ? host.Window.Clipboard : null;
+        string? text = system is null ? null : await system.GetTextAsync();
+        rdpClipboard.Dispose();
+        if (text is not null && await system!.GetTextAsync() is null) await system.SetTextAsync(text);
     }
 
     void Disconnect()

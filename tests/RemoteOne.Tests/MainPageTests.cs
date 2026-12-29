@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using AwAUI;
 using AwAUI.Graphics;
 using AwAUI.Headless;
@@ -154,6 +155,53 @@ public sealed class MainPageTests : IDisposable
         Click("disconnect");
         Until(() => Find("connect") is not null, "返回主页");
         Assert.Null(Find("error"));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Syncs_clipboard_text_both_ways()
+    {
+        using var server = new FakeVncServer();
+        _platform.HeadlessClipboard.Text = "before";
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Click("connect");
+        Until(() => server.CutTexts.Count > 0, "连接后发送本地剪贴板");
+        Assert.Equal("before", Encoding.Latin1.GetString(server.CutTexts.Take().Body));
+
+        _ = server.SendCutTextAsync("from remote"u8.ToArray());
+        Until(() => _platform.HeadlessClipboard.Text == "from remote", "收到远端剪贴板");
+        _window.SendActivated(true); // 刚收到的内容不能再发回去
+        _platform.HeadlessClipboard.Text = "copied elsewhere";
+        _window.SendActivated(true);
+        Until(() => server.CutTexts.Count > 0, "切回窗口后发送新内容");
+        Assert.Equal("copied elsewhere", Encoding.Latin1.GetString(server.CutTexts.Take().Body));
+        Click("disconnect");
+        Until(() => Find("connect") is not null, "返回主页");
+        Assert.Empty(server.CutTexts);
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Clipboard_sync_can_be_turned_off()
+    {
+        using var server = new FakeVncServer();
+        _platform.HeadlessClipboard.Text = "private";
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Click("sync-clipboard");
+        Screenshot("sync-off");
+        Click("connect");
+        Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
+        _window.SendActivated(true);
+        Frames();
+        _window.TypeKey(PhysicalKey.KeyA); // 按键到达时，之前若有剪贴板消息也一定到了
+        Assert.True(server.Keys.TryTake(out _, TimeSpan.FromSeconds(5)));
+        Assert.Empty(server.CutTexts);
+        Click("disconnect"); // xUnit 会等 async void 的连接过程结束，不断开就一直等下去
+        Until(() => Find("connect") is not null, "返回主页");
         Assert.Empty(_errors);
     }
 

@@ -38,6 +38,10 @@ sealed class FakeVncServer : IDisposable
     public BlockingCollection<(int Mask, int X, int Y)> Pointers { get; } = [];
     public BlockingCollection<bool> UpdateRequests { get; } = [];
 
+    /// <summary>收到的剪贴板消息；扩展格式时 Extended 为 true，内容以 4 字节标志开头。</summary>
+    public BlockingCollection<(bool Extended, byte[] Body)> CutTexts { get; } = [];
+    public BlockingCollection<int[]> Encodings { get; } = [];
+
     async Task ServeAsync()
     {
         using var client = await _listener.AcceptTcpClientAsync();
@@ -87,7 +91,8 @@ sealed class FakeVncServer : IDisposable
                     case 0: await Read(s, 19); break;
                     case 2:
                         int n = BinaryPrimitives.ReadUInt16BigEndian((await Read(s, 3)).AsSpan(1));
-                        await Read(s, n * 4);
+                        byte[] list = await Read(s, n * 4);
+                        Encodings.Add([.. Enumerable.Range(0, n).Select(i => BinaryPrimitives.ReadInt32BigEndian(list.AsSpan(i * 4)))]);
                         break;
                     case 3: UpdateRequests.Add((await Read(s, 9))[0] == 1); break;
                     case 4:
@@ -97,6 +102,10 @@ sealed class FakeVncServer : IDisposable
                     case 5:
                         byte[] p = await Read(s, 5);
                         Pointers.Add((p[0], BinaryPrimitives.ReadUInt16BigEndian(p.AsSpan(1)), BinaryPrimitives.ReadUInt16BigEndian(p.AsSpan(3))));
+                        break;
+                    case 6:
+                        int length = BinaryPrimitives.ReadInt32BigEndian((await Read(s, 7)).AsSpan(3));
+                        CutTexts.Add((length < 0, await Read(s, Math.Abs(length))));
                         break;
                     case var other: throw new InvalidDataException($"客户端消息 {other}");
                 }
@@ -191,6 +200,15 @@ sealed class FakeVncServer : IDisposable
         var s = await _client.Task;
         await s.WriteAsync(new byte[] { 0, 0, (byte)(rects.Length >> 8), (byte)rects.Length });
         foreach (byte[] r in rects) await s.WriteAsync(r);
+    }
+
+    public async Task SendCutTextAsync(byte[] body, bool extended = false)
+    {
+        var m = new byte[8 + body.Length];
+        m[0] = 3;
+        BinaryPrimitives.WriteInt32BigEndian(m.AsSpan(4), extended ? -body.Length : body.Length);
+        body.CopyTo(m, 8);
+        await (await _client.Task).WriteAsync(m);
     }
 
     public void Dispose()
