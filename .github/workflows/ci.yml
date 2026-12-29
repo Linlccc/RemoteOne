@@ -24,3 +24,34 @@ jobs:
           global-json-file: global.json
       - run: dotnet build RemoteOne.slnx -c Release
       - run: dotnet test RemoteOne.slnx -c Release --no-build --blame-hang --blame-hang-timeout 60s --blame-hang-dump-type none
+
+  rdp-server:
+    # 用临时账号登录真实的 RDP 服务（xrdp），桌面涂成红色供测试辨认
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: 启动 xrdp
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends xrdp xorgxrdp x11-xserver-utils
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          sudo useradd --create-home --shell /bin/bash rdptest
+          echo "rdptest:$password" | sudo chpasswd
+          printf '#!/bin/sh\nxsetroot -solid "#ff0000"\nexec sleep infinity\n' | sudo tee /etc/xrdp/startwm.sh
+          sudo adduser xrdp ssl-cert
+          sudo systemctl restart xrdp-sesman xrdp
+          {
+            echo "REMOTEONE_RDP_SERVER=127.0.0.1:3389"
+            echo "REMOTEONE_RDP_USER=rdptest"
+            echo "REMOTEONE_RDP_PASSWORD=$password"
+          } >> "$GITHUB_ENV"
+      - run: dotnet test tests/RemoteOne.Tests -c Release --filter RdpServerTests --blame-hang --blame-hang-timeout 90s --blame-hang-dump-type none
+      - name: xrdp 日志
+        if: failure()
+        run: sudo tail -n 150 /var/log/xrdp.log /var/log/xrdp-sesman.log
