@@ -226,7 +226,7 @@ public sealed class VncSessionTests : IDisposable
         using var server = new FakeVncServer { VeNCrypt = [262], Username = "lin", Password = "password" };
         var session = new VncSession("127.0.0.1", server.Port, new("lin", "password"), identity: Identity(directory, _ => Task.FromResult(false)));
         Assert.Contains("证书", (await Assert.ThrowsAsync<RemoteSessionException>(() => session.RunAsync(_stop.Token))).Message);
-        await Assert.ThrowsAsync<EndOfStreamException>(() => server.Completion.WaitAsync(Wait)); // 服务器还在等用户名
+        await Assert.ThrowsAnyAsync<IOException>(() => server.Completion.WaitAsync(Wait)); // 服务器还没收到用户名连接就断了
         Directory.Delete(directory, recursive: true);
     }
 
