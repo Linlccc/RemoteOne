@@ -130,6 +130,7 @@ public sealed class SshSessionTests : IDisposable
         while (session.TryRead(out byte[] chunk)) { size += chunk.Length; _output.Append(Encoding.ASCII.GetString(chunk)); if (size > 4 << 20) break; }
         await Until(session, run, "done2\r\n");
         var numbers = _output.ToString().Split("\r\n")
+            .Select(l => l.TrimEnd('\r')) // 输出被堵住时，macOS 的终端驱动会多发一个 \r
             .Select(l => l[(l.LastIndexOf('\r') + 1)..]) // 新版 bash 会在第一行输出前关闭括号粘贴
             .Where(l => int.TryParse(l, out _)).Select(int.Parse).ToList();
         Assert.Equal(Enumerable.Range(1, 900_000), numbers);
