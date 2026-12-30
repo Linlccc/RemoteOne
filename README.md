@@ -1,3 +1,5 @@
+<img src="packaging/logo.svg" width="128" alt="RemoteOne 的标志">
+
 # RemoteOne
 
 简洁的跨平台远程桌面客户端，支持 RDP 和 VNC，被控端无需安装额外软件。基于 C# 15、.NET 11 和 [AwAUI](https://github.com/AwAUI/AwAUI)。
