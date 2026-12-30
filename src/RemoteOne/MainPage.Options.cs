@@ -25,7 +25,9 @@ public sealed partial class MainPage
         _requireEncryption = new(false), _viewOnly = new(false), _commandAsControl = new(false), _autoReconnect = new(true);
     readonly State<string> _kerberosKdc = new(""), _macAddress = new(""), _message = new("");
     readonly State<(int Width, int Height)> _desktopSize = new((0, 0));
-    RemoteScreen? _screen;
+    readonly State<List<string>> _knownKeys = new([]);
+    readonly State<bool> _needsPassphrase = new(false);
+    Action? _focusScreen;
     readonly State<bool> _moreOptions = new(false), _showKeys = new(false);
 
     void EditOptions(ConnectionProfile profile)
@@ -46,7 +48,7 @@ public sealed partial class MainPage
 
     ConnectionProfile ReadOptions(ConnectionProfile profile)
     {
-        bool rdp = profile.Protocol == RemoteProtocol.Rdp;
+        bool rdp = profile.Protocol == RemoteProtocol.Rdp, vnc = profile.Protocol == RemoteProtocol.Vnc;
         return profile with
         {
             TransferFiles = rdp && _transferFiles.Value,
@@ -55,14 +57,17 @@ public sealed partial class MainPage
             KerberosKdc = rdp ? _kerberosKdc.Value.Trim() : "",
             DesktopWidth = rdp ? _desktopSize.Value.Width : 0,
             DesktopHeight = rdp ? _desktopSize.Value.Height : 0,
-            ResizeRemote = !rdp && _resizeRemote.Value,
-            RequireEncryption = !rdp && _requireEncryption.Value,
-            ViewOnly = _viewOnly.Value,
+            ResizeRemote = vnc && _resizeRemote.Value,
+            RequireEncryption = vnc && _requireEncryption.Value,
+            ViewOnly = (rdp || vnc) && _viewOnly.Value,
             CommandAsControl = _commandAsControl.Value,
             AutoReconnect = _autoReconnect.Value,
             MacAddress = _macAddress.Value.Trim(),
         };
     }
+
+    string PasswordLabel => _protocol.Value == RemoteProtocol.Ssh && (SelectedCredential?.KeyFile ?? _keyFile.Value.Trim()).Length > 0
+        ? "密钥口令（没有可留空）" : "密码";
 
     /// <summary>常用尺寸；当前连接用了别的（例如从 .rdp 导入）时也列出来。</summary>
     List<(int Width, int Height)> DesktopSizes =>
@@ -71,11 +76,11 @@ public sealed partial class MainPage
     List<string> DesktopSizeNames => [.. DesktopSizes.Select(s => s.Width == 0 ? "跟随窗口" : $"{s.Width} × {s.Height}")];
 
     /// <summary>发送后把焦点还给画面，用户可以接着打字（例如 Win+R 之后）。</summary>
-    void SendKeys(RemoteSession session, (string Code, string Key)[] keys)
+    void SendKeys(DesktopSession session, (string Code, string Key)[] keys)
     {
         foreach (var (code, key) in keys) session.SendKey(new(code, key, true));
         foreach (var (code, key) in keys.Reverse()) session.SendKey(new(code, key, false));
-        _screen?.Focus();
+        _focusScreen?.Invoke();
     }
 
     async void Wake()
@@ -95,17 +100,21 @@ public sealed partial class MainPage
         get
         {
             if (!int.TryParse(_port.Value, out int port)) return false;
-            try { return _trust.Find(CertificateTrustStore.Endpoint(_host.Value.Trim(), port)) is not null; }
+            try { return _trust.Find(TrustedEndpoint(port)) is not null; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return false; }
         }
     }
+
+    string TrustedEndpoint(int port) => _protocol.Value == RemoteProtocol.Ssh
+        ? CertificateTrustStore.SshEndpoint(_host.Value.Trim(), port)
+        : CertificateTrustStore.Endpoint(_host.Value.Trim(), port);
 
     void ForgetCertificate()
     {
         try
         {
-            _trust.Remove(CertificateTrustStore.Endpoint(_host.Value.Trim(), int.Parse(_port.Value)));
-            (_error.Value, _message.Value) = ("", "已清除，下次连接会重新确认证书");
+            _trust.Remove(TrustedEndpoint(int.Parse(_port.Value)));
+            (_error.Value, _message.Value) = ("", _protocol.Value == RemoteProtocol.Ssh ? "已清除，下次连接会重新确认指纹" : "已清除，下次连接会重新确认证书");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _error.Value = "清除失败：" + e.Message; }
     }

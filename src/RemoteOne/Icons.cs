@@ -10,6 +10,7 @@ internal static class Icons
         // 和 packaging/logo.svg 同一个样子，按 32 格画，显示成 32 像素时直边正好对齐像素，不发虚
         Logo = SvgDocument.Parse("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7.2' fill='#1769D2'/><rect x='6' y='7' width='20' height='14' rx='2.5' fill='#FFFFFF'/><path d='M12.4 12.8L16 10V19' fill='none' stroke='#1769D2' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/><path d='M14 19H18V21H14Z' fill='#1769D2'/><path d='M14 21H18V25H14Z' fill='#FFFFFF'/><rect x='10' y='24' width='12' height='2' rx='0.6' fill='#FFFFFF'/></svg>"),
         Monitor = Outline("<rect x='2' y='4' width='20' height='13' rx='2'/><path d='M8 21h8M12 17v4'/>"),
+        Command = Outline("<rect x='2' y='4' width='20' height='16' rx='2'/><path d='M6 9l3 3-3 3M12 15h5'/>"),
         Keyboard = Outline("<rect x='2' y='5' width='20' height='14' rx='2'/><path d='M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15h6'/>"),
         StarFilled = SvgDocument.Parse("<svg xmlns='http://www.w3.org/2000/svg' viewBox='2 1.5 20 20' fill='currentColor'><path d='M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z'/></svg>");
 

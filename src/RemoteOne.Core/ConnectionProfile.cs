@@ -1,6 +1,6 @@
 namespace RemoteOne.Core;
 
-public enum RemoteProtocol { Rdp, Vnc }
+public enum RemoteProtocol { Rdp, Vnc, Ssh }
 
 /// <summary>一条保存的连接。密码不在这里，也不会写入磁盘。</summary>
 public sealed record ConnectionProfile
@@ -21,6 +21,9 @@ public sealed record ConnectionProfile
 
     /// <summary>使用的 <see cref="SavedCredential"/>；null 表示每次询问密码。</summary>
     public Guid? CredentialId { get; init; }
+
+    /// <summary>SSH 私钥文件的位置，可以用 ~ 开头；空表示用密码登录。使用凭证时以凭证里的为准。</summary>
+    public string KeyFile { get; init; } = "";
     public bool SyncClipboard { get; init; } = true;
 
     /// <summary>在本机播放远端的声音，只用于 RDP。</summary>
@@ -62,5 +65,10 @@ public sealed record ConnectionProfile
 
     public string DisplayName => Name.Length > 0 ? Name : Host;
 
-    public static int DefaultPort(RemoteProtocol protocol) => protocol == RemoteProtocol.Rdp ? 3389 : 5900;
+    public static int DefaultPort(RemoteProtocol protocol) => protocol switch
+    {
+        RemoteProtocol.Rdp => 3389,
+        RemoteProtocol.Vnc => 5900,
+        _ => 22,
+    };
 }

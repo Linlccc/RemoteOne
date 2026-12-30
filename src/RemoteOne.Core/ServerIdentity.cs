@@ -46,4 +46,16 @@ public sealed class ServerIdentity(CertificateTrustStore trustStore, Func<Certif
         }
         return (tls, certificate.GetPublicKey());
     }
+
+    /// <summary>信任过的 SSH 服务器指纹，没有连过时为 null。</summary>
+    internal string? FindHostKey(string host, int port) => trustStore.Find(CertificateTrustStore.SshEndpoint(host, port));
+
+    /// <summary>由用户确认 SSH 服务器的密钥并记住；用户拒绝时抛 <see cref="RemoteSessionException"/>。</summary>
+    internal async Task ConfirmHostKeyAsync(string host, int port, string keyType, string fingerprint)
+    {
+        bool changed = FindHostKey(host, port) is not null;
+        if (!await confirm(new(CertificateTrustStore.Endpoint(host, port), keyType, fingerprint, changed, IsHostKey: true)))
+            throw new RemoteSessionException("未信任服务器的指纹，已取消连接");
+        trustStore.Trust(CertificateTrustStore.SshEndpoint(host, port), fingerprint);
+    }
 }

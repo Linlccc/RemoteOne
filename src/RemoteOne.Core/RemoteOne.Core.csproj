@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Devolutions.IronRdp" Version="2026.12.10" />
+    <PackageReference Include="SSH.NET" Version="2026.0.1" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="RemoteOne.Tests" />

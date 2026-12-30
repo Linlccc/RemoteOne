@@ -12,7 +12,7 @@ namespace RemoteOne.Core.Rdp;
 /// </summary>
 public sealed class RdpSession(
     ConnectionProfile profile, Credentials credentials, int width, int height,
-    ServerIdentity identity, RdpClipboard? clipboard = null) : RemoteSession(PixelOrder.Rgba)
+    ServerIdentity identity, RdpClipboard? clipboard = null) : DesktopSession(PixelOrder.Rgba)
 {
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
 
