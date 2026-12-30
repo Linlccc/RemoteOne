@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RemoteOne
+Comment=Remote desktop client for RDP and VNC
+Comment[zh_CN]=支持 RDP 和 VNC 的远程桌面客户端
+Exec=remoteone
+Icon=remoteone
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=RDP;VNC;remote;desktop;
+StartupWMClass=RemoteOne

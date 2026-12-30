@@ -12,7 +12,22 @@
 
 Windows 家庭版不能作为 RDP 被控端。
 
-## 运行
+## 安装
+
+| 系统 | 文件 | 怎么装 |
+|---|---|---|
+| macOS 14 起 | `RemoteOne-版本-macos-arm64.dmg`（Apple 芯片）或 `-x64.dmg`（Intel） | 打开后把 RemoteOne 拖进“应用程序” |
+| Windows 10 1809 起 | `RemoteOne-版本-windows-x64.exe` 或 `-arm64.exe` | 双击安装，只装给当前用户，不需要管理员权限 |
+| Debian 12、Ubuntu 22.04 起 | `RemoteOne-版本-linux-x64.deb` 或 `-arm64.deb` | `sudo apt install ./文件名.deb` |
+
+安装包自带 .NET，不用另外安装。
+
+安装包没有用苹果或微软的开发者证书签名，从网上下载后第一次打开会被系统拦下：
+
+- macOS：先打开一次，再到“系统设置 → 隐私与安全性”点“仍要打开”。
+- Windows：在 SmartScreen 提示里点“更多信息 → 仍要运行”。
+
+## 从源码运行
 
 需要 .NET SDK 11。Linux 上还需要 ALSA（`libasound.so.2`，桌面发行版通常自带），缺少时 RDP 无法使用。
 
@@ -20,6 +35,18 @@ Windows 家庭版不能作为 RDP 被控端。
 dotnet run --project src/RemoteOne
 dotnet test RemoteOne.slnx
 ```
+
+## 打包
+
+在对应的系统上运行，结果在 `artifacts/`。版本号在 `Directory.Build.props`。
+
+```sh
+packaging/macos/build.sh arm64     # 或 x64
+packaging/linux/build.sh x64       # 或 arm64
+packaging/windows/build.ps1 x64    # 或 arm64，需要 Inno Setup 6
+```
+
+每个 PR 也会在 CI 上打出全部安装包，并实际安装、启动一次。
 
 ## 结构
 

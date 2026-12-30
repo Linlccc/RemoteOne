@@ -788,7 +788,7 @@ public sealed class MainPageTests : IDisposable
         Assert.False(File.Exists(path));
         Fill("file-password-again", "long enough");
         Click("export-confirm");
-        Until(() => Find("message") is not null, "导出完成");
+        Until(() => Find("export-confirm") is null, "导出完成"); // 上一次导出的提示还在，不能靠它判断
         Assert.DoesNotContain("hunter2", Read("export.json"));
 
         // 像换了一台电脑：删掉连接和凭证再导入
@@ -943,5 +943,12 @@ public sealed class MainPageTests : IDisposable
         Click("nav-credentials");
         Screenshot("dark-credentials-empty");
         Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Metal_still_has_the_method_we_replace()
+    {
+        // 系统更新后改了名字的话，Intel Mac 上会重新开始崩溃
+        if (OperatingSystem.IsMacOS()) Assert.True(MacGraphics.DisablePipelineCache());
     }
 }
