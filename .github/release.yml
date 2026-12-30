@@ -1,0 +1,5 @@
+# 自动生成更新内容时，不列出带这个标签的 PR
+changelog:
+  exclude:
+    labels:
+      - skip-changelog

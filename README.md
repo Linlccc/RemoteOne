@@ -60,6 +60,8 @@ git push origin v0.2.0
 
 CI 会打包并检查六种安装包，全部通过后自动发布到 GitHub Releases；有一个失败就不发布。发布说明的固定部分在 `packaging/release-notes.md`，更新内容按合并的 PR 自动生成。
 
+只和开发有关的 PR（如 CI、改版本号）打上 `skip-changelog` 标签，就不会写进更新内容。标签要在推送版本标签之前打好。
+
 ## 结构
 
 - `src/RemoteOne.Core`：会话、协议和存储，不依赖界面框架。
