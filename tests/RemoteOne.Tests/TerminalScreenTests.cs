@@ -12,6 +12,7 @@ using RemoteOne.Core;
 namespace RemoteOne.Tests;
 
 /// <summary>用假会话检查终端发出的按键，三个系统上都运行。</summary>
+[Collection("界面")] // 一个进程里同时只能有一个 Application
 public sealed class TerminalScreenTests : IDisposable
 {
     sealed class FakeSession : TerminalSession

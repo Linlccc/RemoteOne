@@ -14,6 +14,7 @@ using RemoteOne.Core;
 namespace RemoteOne.Tests;
 
 /// <summary>在无窗口后端上运行真实界面，从填表一直走到收到画面和发出输入。</summary>
+[Collection("界面")] // 一个进程里同时只能有一个 Application
 public sealed class MainPageTests : IDisposable
 {
     readonly string _directory = Directory.CreateTempSubdirectory("remoteone").FullName;
