@@ -34,17 +34,11 @@ func png(_ size: Int, inset: CGFloat) -> Data {
     context.strokePath()
     context.restoreGState()
 
-    // 支架用弧线接到底座
-    let foot = max(bottom + 1, at(384)), footBottom = max(foot + 1, at(420)), baseHalf = (92 * scale).rounded(), curve = min(28 * scale, foot - bottom)
-    fill(CGRect(x: middle - baseHalf, y: foot, width: baseHalf * 2, height: footBottom - foot), radius: 18 * scale, white)
-    context.move(to: CGPoint(x: middle - half, y: bottom))
-    context.addLine(to: CGPoint(x: middle - half, y: foot - curve))
-    if size >= 48 { context.addQuadCurve(to: CGPoint(x: middle - half - curve, y: foot), control: CGPoint(x: middle - half, y: foot)) }
-    else { context.addLine(to: CGPoint(x: middle - half, y: foot)) }
-    context.addLine(to: CGPoint(x: middle + half + (size >= 48 ? curve : 0), y: foot))
-    if size >= 48 { context.addQuadCurve(to: CGPoint(x: middle + half, y: foot - curve), control: CGPoint(x: middle + half, y: foot)) }
-    context.addLine(to: CGPoint(x: middle + half, y: bottom))
-    context.setFillColor(white); context.fillPath()
+    // 支架和底座都是直角，像 1 自带的那一横
+    let foot = max(bottom + 1, at(384)), footBottom = max(foot + 1, at(420)), baseHalf = (92 * scale).rounded()
+    context.setFillColor(white)
+    context.fill([CGRect(x: middle - half, y: bottom, width: thickness, height: foot - bottom),
+                  CGRect(x: middle - baseHalf, y: foot, width: baseHalf * 2, height: footBottom - foot)])
     return rep.representation(using: .png, properties: [:])!
 }
 

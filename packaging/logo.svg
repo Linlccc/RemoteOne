@@ -3,5 +3,5 @@
   <rect x="96" y="112" width="320" height="224" rx="40" fill="#FFFFFF"/>
   <path d="M198 203 L256 158 V312" fill="none" stroke="#1769D2" stroke-width="48" stroke-linecap="round" stroke-linejoin="round"/>
   <path d="M232 312 H280 V336 H232 Z" fill="#1769D2"/>
-  <path d="M232 336 H280 V356 Q280 384 308 384 H330 A18 18 0 0 1 330 420 H182 A18 18 0 0 1 182 384 H204 Q232 384 232 356 Z" fill="#FFFFFF"/>
+  <path d="M232 336 H280 V384 H348 V420 H164 V384 H232 Z" fill="#FFFFFF"/>
 </svg>
