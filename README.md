@@ -46,7 +46,17 @@ packaging/linux/build.sh x64       # 或 arm64，在 Ubuntu 22.04 上运行，�
 packaging/windows/build.ps1 x64    # 或 arm64，需要 Inno Setup 6 和 Visual Studio 的 C++ 桌面开发组件
 ```
 
-每个 PR 也会在 CI 上打出全部安装包，并实际安装、启动一次。
+改动影响打包的 PR 会在 CI 上打出全部安装包，并实际安装、启动一次。其他改动可以在 Actions 里手动运行“安装包”。
+
+发布新版本：先把 `Directory.Build.props` 里的版本号改好并合并到 `master`，等 CI 通过，再推送同名标签：
+
+```sh
+git fetch origin
+git tag v0.2.0 origin/master
+git push origin v0.2.0
+```
+
+CI 会打包并检查六种安装包，全部通过后自动发布到 GitHub Releases；有一个失败就不发布。发布说明的固定部分在 `packaging/release-notes.md`，更新内容按合并的 PR 自动生成。
 
 ## 结构
 

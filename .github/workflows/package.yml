@@ -1,10 +1,16 @@
 name: 安装包
 
-# 只生成并检查安装包，作为构建产物保存，不发布
+# 推送版本标签（如 v0.2.0）时打包、检查并发布；影响打包的 PR 和手动运行时只打包和检查
 on:
   push:
-    branches: [master]
+    tags: ['v*']
   pull_request:
+    paths:
+      - packaging/**
+      - '**.csproj'
+      - Directory.Build.props
+      - global.json
+      - .github/workflows/package.yml
   workflow_dispatch:
 
 permissions:
@@ -12,10 +18,32 @@ permissions:
 
 concurrency:
   group: package-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  version:
+    # 标签写错时马上停下，不白打包
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: read
+        name: 核对版本号
+        run: |
+          version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::标签 $GITHUB_REF_NAME 和 Directory.Build.props 里的版本号 $version 不一致"; exit 1; }
+            git merge-base --is-ancestor HEAD origin/master || { echo "::error::标签指向的提交不在 master 上"; exit 1; }
+          fi
+
   package:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -85,3 +113,59 @@ jobs:
         with:
           name: 截图-${{ matrix.system }}-${{ matrix.arch }}
           path: artifacts/*.png
+
+  checksums:
+    # 六个安装包都通过才会走到这里
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: RemoteOne-*
+          path: files
+          merge-multiple: true
+      - name: 核对文件并生成校验值和发布说明
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir release
+          sed "s/VERSION/$VERSION/g" packaging/release-notes.md > release/notes.md
+          cd files
+          for name in macos-arm64.dmg macos-x64.dmg windows-arm64.exe windows-x64.exe linux-arm64.deb linux-x64.deb; do
+            sha256sum "RemoteOne-$VERSION-$name"
+          done | tee ../release/SHA256SUMS.txt
+          test "$(wc -l < ../release/SHA256SUMS.txt)" -eq 6
+      - uses: actions/upload-artifact@v6
+        with:
+          name: 发布说明和校验值
+          path: release/
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [version, checksums]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: RemoteOne-*
+          path: files
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: 发布说明和校验值
+          path: release
+      # gh 会先建草稿，文件全部传完才公开
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cp release/SHA256SUMS.txt files/
+          (cd files && sha256sum -c SHA256SUMS.txt)
+          gh release create "v$VERSION" files/* --verify-tag --title "RemoteOne $VERSION" --notes-file release/notes.md --generate-notes
