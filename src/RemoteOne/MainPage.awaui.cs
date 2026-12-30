@@ -40,12 +40,11 @@ public partial class MainPage
     {
         _store = new ProfileStore(Path.Combine(DataDirectory, "connections.json"));
         _trust = new CertificateTrustStore(Path.Combine(DataDirectory, "trusted-certificates.json"));
-        _vault = new CredentialVault(Path.Combine(DataDirectory, "credentials.json"), Root!.Host!.Platform.SecureStorage);
+        _vault = new CredentialVault(DataDirectory);
         _viewSettings = new ViewSettingsStore(Path.Combine(DataDirectory, "view.json"));
         _collapsed.Value = _viewSettings.Load().CollapsedGroups;
-        Root.Host.WindowStateChanged += OnWindowStateChanged;
+        Root!.Host!.WindowStateChanged += OnWindowStateChanged;
         if (OperatingSystem.IsMacOS()) _appearance = MacAppearance.Follow(Root.Host);
-        _canSavePasswords.Value = _vault.CanSavePasswords;
         try
         {
             _vault.Load();
@@ -162,10 +161,10 @@ public partial class MainPage
         });
     }
 
-    async void Save()
+    void Save()
     {
         if (ReadForm() is not { } profile) return;
-        try { profile = await RememberAsync(profile); }
+        try { profile = Remember(profile); }
         catch (Exception e) { _error.Value = "保存密码失败：" + e.Message; return; }
         if (!Store(profile)) return;
         if (!Matches(profile)) _search.Value = ""; // 刚保存的要看得到
@@ -224,7 +223,7 @@ public partial class MainPage
         else Connect();
     }
 
-    async void Connect()
+    void Connect()
     {
         if (Root is not { Host: { Dispatcher: { } dispatcher } host }) return;
         if (ReadForm() is not { } profile) { _panel.Value = Panel.Edit; return; } // 地址之类的内容不对，要在完整表单里改
@@ -234,7 +233,7 @@ public partial class MainPage
             bool isRdp = profile.Protocol == RemoteProtocol.Rdp;
             if (SelectedCredential is { } credential && !_askPassword.Value)
             {
-                if (await _vault.GetPasswordAsync(credential.Id) is { } saved && (saved.Length > 0 || !isRdp)) password = saved;
+                if (_vault.GetPassword(credential.Id) is { } saved && (saved.Length > 0 || !isRdp)) password = saved;
                 else
                 {
                     _askPassword.Value = true;
@@ -248,10 +247,10 @@ public partial class MainPage
                 _error.Value = "RDP 需要用户名和密码";
                 return;
             }
-            if (SelectedCredential is { } completed && _askPassword.Value) await _vault.SaveAsync(completed, password);
-            profile = await RememberAsync(profile);
+            if (SelectedCredential is { } completed && _askPassword.Value) _vault.Save(completed, password);
+            profile = Remember(profile);
         }
-        catch (Exception e) // async void：钥匙串或文件出错都要变成提示，否则进程会退出
+        catch (Exception e) // 文件出错要变成提示，否则进程会退出
         {
             _error.Value = "读写凭证失败：" + e.Message;
             if (_panel.Value == Panel.None) _panel.Value = Panel.Password;

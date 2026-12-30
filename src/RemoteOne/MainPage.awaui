@@ -298,7 +298,7 @@
                         <div class="checks">
                             <CheckBox id="export-connections" IsChecked="@_exportConnections.Value" IsCheckedChanged="@(on => _exportConnections.Value = on == true)">@($"连接（{_profiles.Value.Count} 个）")</CheckBox>
                             <CheckBox id="export-credentials" IsChecked="@_exportCredentials.Value" IsCheckedChanged="@(on => _exportCredentials.Value = on == true)">@($"凭证的名称和用户名（{_credentials.Value.Count} 份）")</CheckBox>
-                            @if (_exportCredentials.Value && _canSavePasswords.Value)
+                            @if (_exportCredentials.Value)
                             {
                                 <CheckBox id="export-passwords" IsChecked="@_exportPasswords.Value" IsCheckedChanged="@(on => SetExportPasswords(on == true))">凭证的密码</CheckBox>
                             }
@@ -381,20 +381,15 @@
                                 <text class="label">用户名</text>
                                 <input id="credential-username" class="input" @bind="_credentialUsername" @onsubmit="SaveCredential" />
                             </div>
-                            @if (_canSavePasswords.Value)
-                            {
-                                <div class="field">
-                                    <text class="label">@(_credentialEditing.Value is null ? "密码" : "新密码（留空表示不修改）")</text>
-                                    <input id="credential-password" class="input" type="password" @bind="_credentialPassword" @onsubmit="SaveCredential" />
-                                </div>
-                            }
+                            <div class="field">
+                                <text class="label">@(_credentialEditing.Value is null ? "密码" : "新密码（留空表示不修改）")</text>
+                                <input id="credential-password" class="input" type="password" @bind="_credentialPassword" @onsubmit="SaveCredential" />
+                            </div>
                             <div class="field">
                                 <text class="label">域（可选，只用于 RDP）</text>
                                 <input id="credential-domain" class="input" @bind="_credentialDomain" @onsubmit="SaveCredential" />
                             </div>
-                            <text class="muted">@(_canSavePasswords.Value
-                                ? "密码保存在系统的安全存储里（macOS 钥匙串或 Windows 凭据管理器）。"
-                                : "这个系统没有可用的安全存储，所以不保存密码，连接时再填写。")</text>
+                            <text class="muted">密码加密后保存在本机的 RemoteOne 数据目录里。</text>
                         </div>
                         <div class="drawer-foot">
                             @if (_confirmDelete.Value)
@@ -441,7 +436,7 @@
                             <text class="label">密码</text>
                             <input id="password" class="input" type="password" @bind="_password" @onsubmit="Connect" />
                         </div>
-                        @if (SelectedCredential is null && _canSavePasswords.Value)
+                        @if (SelectedCredential is null)
                         {
                             <CheckBox id="remember" IsChecked="@_remember.Value" IsCheckedChanged="@(on => _remember.Value = on == true)">保存用户名和密码，下次直接连接</CheckBox>
                         }
@@ -516,7 +511,7 @@
                                     <input id="domain" class="input" @bind="_domain" @onsubmit="Connect" />
                                 </div>
                             }
-                            @if (SelectedCredential is null && _canSavePasswords.Value)
+                            @if (SelectedCredential is null)
                             {
                                 <CheckBox id="remember" IsChecked="@_remember.Value" IsCheckedChanged="@(on => _remember.Value = on == true)">保存用户名和密码，下次直接连接</CheckBox>
                             }

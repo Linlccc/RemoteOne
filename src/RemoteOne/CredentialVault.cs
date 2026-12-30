@@ -1,29 +1,23 @@
-using AwAUI.Platform;
 using RemoteOne.Core;
 
 namespace RemoteOne;
 
-/// <summary>保存的凭证：账户信息写在 JSON 文件里，密码交给 macOS 钥匙串或 Windows 凭据管理器。</summary>
-internal sealed class CredentialVault(string path, SecureStorage secrets)
+/// <summary>保存的凭证：账户信息和密码分别写在数据目录的不同文件里。</summary>
+internal sealed class CredentialVault(string directory)
 {
-    readonly CredentialStore _store = new(path);
-
-    /// <summary>框架在 Linux 上退回到明文文件，这种情况不保存密码，每次连接时询问。</summary>
-    public bool CanSavePasswords { get; } = secrets.IsSupported && secrets is not UserIsolatedFileSecureStorage;
+    readonly CredentialStore _store = new(Path.Combine(directory, "credentials.json"));
+    readonly PasswordStore _passwords = new(Path.Combine(directory, "passwords.json"), Path.Combine(directory, "passwords.key"));
 
     public List<SavedCredential> Items { get; private set; } = [];
 
-    static string Key(Guid id) => $"credential/{id:N}";
-
     public void Load() => Items = _store.Load();
 
-    /// <summary>读不到时返回 null：没有保存过，或用户拒绝了钥匙串访问。</summary>
-    public async Task<string?> GetPasswordAsync(Guid id) => CanSavePasswords ? await secrets.GetAsync(Key(id)) : null;
+    public string? GetPassword(Guid id) => _passwords.Get(id);
 
     /// <param name="password">null 表示不改动已保存的密码。</param>
-    public async Task SaveAsync(SavedCredential credential, string? password)
+    public void Save(SavedCredential credential, string? password)
     {
-        if (password is not null && CanSavePasswords) await secrets.SetAsync(Key(credential.Id), password);
+        if (password is not null) _passwords.Set(credential.Id, password);
         List<SavedCredential> next = [.. Items];
         int index = next.FindIndex(c => c.Id == credential.Id);
         if (index >= 0) next[index] = credential;
@@ -32,9 +26,9 @@ internal sealed class CredentialVault(string path, SecureStorage secrets)
         Items = next;
     }
 
-    public async Task DeleteAsync(Guid id)
+    public void Delete(Guid id)
     {
-        if (CanSavePasswords) await secrets.RemoveAsync(Key(id));
+        _passwords.Remove(id);
         List<SavedCredential> next = [.. Items.Where(c => c.Id != id)];
         _store.Save(next);
         Items = next;

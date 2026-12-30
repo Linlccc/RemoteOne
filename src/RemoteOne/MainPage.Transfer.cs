@@ -18,7 +18,7 @@ public sealed partial class MainPage
     /// <summary>选中的文件里有加密的，等用户填写密码。</summary>
     List<(string Name, byte[] Content)> _waiting = [];
 
-    bool ExportsPasswords => _exportCredentials.Value && _exportPasswords.Value && _canSavePasswords.Value;
+    bool ExportsPasswords => _exportCredentials.Value && _exportPasswords.Value;
 
     void OpenTransfer(Transfer transfer)
     {
@@ -72,7 +72,7 @@ public sealed partial class MainPage
             {
                 Connections = _exportConnections.Value ? _profiles.Value : [],
                 Credentials = _exportCredentials.Value ? _credentials.Value : [],
-                Passwords = withPasswords ? await ReadPasswordsAsync() : null,
+                Passwords = withPasswords ? ReadPasswords() : null,
             };
             int missing = withPasswords ? package.Credentials.Count - package.Passwords!.Count : 0;
             string note = (withPasswords ? "，含密码" : "，不含密码") + (encrypt ? "，已加密" : withPasswords ? "，没有加密，请妥善保管" : "")
@@ -82,11 +82,11 @@ public sealed partial class MainPage
         catch (Exception e) { _transferError.Value = "导出失败：" + e.Message; }
     }
 
-    async Task<Dictionary<Guid, string>> ReadPasswordsAsync()
+    Dictionary<Guid, string> ReadPasswords()
     {
         Dictionary<Guid, string> passwords = [];
         foreach (var credential in _credentials.Value)
-            if (await _vault.GetPasswordAsync(credential.Id) is { } password) passwords[credential.Id] = password;
+            if (_vault.GetPassword(credential.Id) is { } password) passwords[credential.Id] = password;
         return passwords;
     }
 
@@ -144,15 +144,15 @@ public sealed partial class MainPage
                 }
                 files.Add((file.Name, content.ToArray()));
             }
-            if (files.Count > 0) await ImportAsync(files);
+            if (files.Count > 0) Import(files);
         }
         catch (Exception e) { (_error.Value, _message.Value) = ("导入失败：" + e.Message, ""); }
     }
 
-    async void ImportEncrypted()
+    void ImportEncrypted()
     {
         if (_filePassword.Value.Length == 0) { _transferError.Value = "请填写文件密码"; return; }
-        try { await ImportAsync(_waiting, _filePassword.Value); }
+        try { Import(_waiting, _filePassword.Value); }
         catch (Exception e) { _transferError.Value = "导入失败：" + e.Message; }
     }
 
@@ -160,7 +160,7 @@ public sealed partial class MainPage
     /// 全部读懂才写入。本机已有的不覆盖，只补上缺的凭证和密码。
     /// 连接只按 Id 关联凭证：如果按用户名匹配，别人给的文件就能让保存的密码发到他指定的地址。
     /// </summary>
-    internal async Task ImportAsync(List<(string Name, byte[] Content)> files, string? filePassword = null)
+    internal void Import(List<(string Name, byte[] Content)> files, string? filePassword = null)
     {
         List<ExportPackage> packages;
         try { packages = [.. files.Select(f => ConnectionFiles.Read(f.Name, f.Content, filePassword))]; }
@@ -176,18 +176,16 @@ public sealed partial class MainPage
         }
 
         int newCredentials = 0;
-        bool passwordsLeftOut = false;
         foreach (var package in packages)
             foreach (var credential in package.Credentials)
             {
                 string? password = package.Passwords?.GetValueOrDefault(credential.Id);
-                passwordsLeftOut |= password is not null && !_vault.CanSavePasswords;
                 if (_vault.Items.Find(c => c.Id == credential.Id) is not { } known)
                 {
-                    await _vault.SaveAsync(credential, password);
+                    _vault.Save(credential, password);
                     newCredentials++;
                 }
-                else if (password is not null && await _vault.GetPasswordAsync(known.Id) is null) await _vault.SaveAsync(known, password);
+                else if (password is not null && _vault.GetPassword(known.Id) is null) _vault.Save(known, password);
             }
         _credentials.Value = _vault.Items;
 
@@ -213,7 +211,6 @@ public sealed partial class MainPage
         CloseTransfer();
         (_error.Value, _message.Value) = ("", $"导入了 {added} 个连接、{newCredentials} 份凭证"
             + (linked > 0 ? $"，给 {linked} 个已有的连接关联了凭证" : "")
-            + (skipped > 0 ? $"，跳过 {skipped} 个已有的连接" : "")
-            + (passwordsLeftOut ? "。这个系统不能安全地保存密码，连接时再填写" : ""));
+            + (skipped > 0 ? $"，跳过 {skipped} 个已有的连接" : ""));
     }
 }

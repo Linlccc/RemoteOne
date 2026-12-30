@@ -7,7 +7,6 @@ namespace RemoteOne;
 public sealed partial class MainPage
 {
     readonly State<List<SavedCredential>> _credentials = new([]);
-    readonly State<bool> _canSavePasswords = new(false);
 
     // 连接表单
     readonly State<Guid?> _credentialId = new(null);
@@ -35,7 +34,7 @@ public sealed partial class MainPage
     }
 
     /// <summary>勾选了“保存为凭证”时，把表单里的账户和密码存成新凭证并让连接使用它。</summary>
-    async Task<ConnectionProfile> RememberAsync(ConnectionProfile profile)
+    ConnectionProfile Remember(ConnectionProfile profile)
     {
         if (!_remember.Value || profile.CredentialId is not null) return profile;
         var credential = new SavedCredential
@@ -44,7 +43,7 @@ public sealed partial class MainPage
             Username = profile.Username,
             Domain = profile.Domain,
         };
-        await _vault.SaveAsync(credential, _password.Value.Length > 0 ? _password.Value : null);
+        _vault.Save(credential, _password.Value.Length > 0 ? _password.Value : null);
         _credentials.Value = _vault.Items;
         return profile with { CredentialId = credential.Id };
     }
@@ -86,7 +85,7 @@ public sealed partial class MainPage
 
     int UseCount(Guid? id) => _profiles.Value.Count(p => p.CredentialId is not null && p.CredentialId == id);
 
-    async void SaveCredential()
+    void SaveCredential()
     {
         string password = _credentialPassword.Value;
         bool isNew = _credentialEditing.Value is null;
@@ -102,18 +101,18 @@ public sealed partial class MainPage
             _credentialError.Value = "请填写用户名或密码";
             return;
         }
-        try { await _vault.SaveAsync(credential, password.Length > 0 ? password : null); }
+        try { _vault.Save(credential, password.Length > 0 ? password : null); }
         catch (Exception e) { _credentialError.Value = "保存失败：" + e.Message; return; }
         _credentials.Value = _vault.Items;
         CloseCredential();
     }
 
     /// <summary>第一次点只要求确认。删除后，用它的连接改为每次询问密码。</summary>
-    async void DeleteCredential()
+    void DeleteCredential()
     {
         if (_credentialEditing.Value is not { } id) return;
         if (!_confirmDelete.Value) { _confirmDelete.Value = true; return; }
-        try { await _vault.DeleteAsync(id); }
+        try { _vault.Delete(id); }
         catch (Exception e) { _credentialError.Value = "删除失败：" + e.Message; return; }
         _credentials.Value = _vault.Items;
         if (UseCount(id) > 0) Store([.. _profiles.Value.Select(p => p.CredentialId == id ? p with { CredentialId = null } : p)]);
