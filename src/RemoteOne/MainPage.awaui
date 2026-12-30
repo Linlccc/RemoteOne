@@ -133,7 +133,7 @@
         <div class="home">
             <div class="sidebar">
                 <div class="brand">
-                    <div class="logo"><Icon Document="@Icons.Monitor" Size="17px" /></div>
+                    <Icon Document="@Icons.Logo" Size="32px" />
                     <text class="brand-name">RemoteOne</text>
                 </div>
                 <AwAUI.UI.Button id="nav-connections" class="@(_managing.Value ? "nav" : "nav selected")" @onclick="ShowConnections">
@@ -682,7 +682,6 @@
 
     .sidebar { display: flex; flex-direction: column; gap: 4px; width: 196px; flex-shrink: 0; box-sizing: border-box; padding: 18px 10px; border-right: 1px solid var(--aw-border); }
     .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 16px 8px; }
-    .logo { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 8px; background-color: var(--aw-accent); color: var(--aw-accent-text); }
     .brand-name { font-size: 16px; font-weight: 700; }
     .nav { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 10px; border: none; border-radius: 6px; background-color: transparent; color: var(--aw-text); font-size: 14px; text-align: left; }
     .nav:hover { background-color: var(--aw-control-pressed); }
