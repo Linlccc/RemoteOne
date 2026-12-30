@@ -33,7 +33,7 @@ public sealed partial class RemoteScreen : Component
     /// <param name="viewOnly">只显示画面，不发送鼠标和键盘。</param>
     /// <param name="commandAsControl">在 Mac 上把 Command 当作 Ctrl 发送。</param>
     /// <param name="mounted">画面真正显示时调用，把实例交给父组件。</param>
-    public RemoteScreen(RemoteSession session, bool viewOnly = false, bool commandAsControl = false, Action<RemoteScreen>? mounted = null)
+    public RemoteScreen(DesktopSession session, bool viewOnly = false, bool commandAsControl = false, Action<RemoteScreen>? mounted = null)
     {
         _mounted = mounted;
         Session = session;
@@ -49,7 +49,7 @@ public sealed partial class RemoteScreen : Component
         _ => key,
     };
 
-    public RemoteSession Session { get; }
+    public DesktopSession Session { get; }
 
     protected override Node Build() => new DrawingSurface(Paint)
     {

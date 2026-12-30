@@ -32,11 +32,19 @@ public static class ConnectionFiles
             if (package.Connections is null || package.Credentials is null || package.Credentials.Contains(null!)
                 || package.Connections.Any(p => p is null || string.IsNullOrWhiteSpace(p.Host) || p.Port is < 1 or > 65535 || !Enum.IsDefined(p.Protocol)))
                 throw new RemoteSessionException($"{fileName} 里有不完整的内容");
-            // 麦克风和文件是这台电脑的隐私权限，要由用户自己打开
-            return package with { Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false })] };
+            return package with
+            {
+                // 麦克风和文件是这台电脑的隐私权限，要由用户自己打开
+                Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false, KeyFile = LocalPath(p.KeyFile) })],
+                Credentials = [.. package.Credentials.Select(c => c with { KeyFile = LocalPath(c.KeyFile) })],
+            };
         }
         catch (JsonException e) { throw new RemoteSessionException($"{fileName} 不是 RemoteOne 导出的文件", e); }
     }
+
+    /// <summary>别人给的文件不能让这台电脑去读网络上的“私钥”：Windows 读网络路径时会向对方登录。</summary>
+    static string LocalPath(string? path) =>
+        path is null || path.TrimStart() is ['\\' or '/', '\\' or '/', ..] ? "" : path;
 
     static ExportPackage ReadJson(string fileName, byte[] content, string? filePassword)
     {

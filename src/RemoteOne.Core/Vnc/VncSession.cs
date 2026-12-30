@@ -12,7 +12,7 @@ namespace RemoteOne.Core.Vnc;
 /// <param name="resizeRemote">让远端桌面跟随窗口改变尺寸。</param>
 public sealed class VncSession(
     string host, int port, Credentials credentials, bool syncClipboard = true,
-    ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false) : RemoteSession(PixelOrder.Bgra)
+    ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false) : DesktopSession(PixelOrder.Bgra)
 {
     const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
         EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE);

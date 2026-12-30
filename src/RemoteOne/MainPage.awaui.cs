@@ -2,6 +2,7 @@ using AwAUI.Controls.Primitives;
 using AwAUI.Platform;
 using AwAUI.UI;
 using RemoteOne.Core;
+using RemoteOne.Core.Ssh;
 
 namespace RemoteOne;
 
@@ -15,7 +16,7 @@ public partial class MainPage
     readonly State<List<ConnectionProfile>> _profiles = new([]);
     readonly State<Guid?> _editingId = new(null);
     readonly State<RemoteProtocol> _protocol = new(RemoteProtocol.Rdp);
-    readonly State<string> _host = new(""), _port = new("3389"), _username = new(""), _password = new(""), _domain = new(""), _name = new("");
+    readonly State<string> _host = new(""), _port = new("3389"), _username = new(""), _password = new(""), _domain = new(""), _name = new(""), _keyFile = new("");
     readonly State<bool> _syncClipboard = new(true), _playAudio = new(true);
     readonly State<string> _error = new("");
     readonly State<List<SessionTab>> _tabs = new([]);
@@ -32,6 +33,12 @@ public partial class MainPage
 
     /// <summary>连接列表与已信任证书的存放目录。</summary>
     public string DataDirectory { get; set; } = "";
+
+    /// <summary>在这里找可以直接选用的 SSH 密钥。</summary>
+    public string SshDirectory { get; set; } = SshKeyFile.DefaultDirectory;
+
+    /// <summary>当前标签的命令行内容，供测试查看。</summary>
+    internal Terminal? ActiveTerminal => _active.Value?.Terminal;
 
     /// <summary>让用户选择保存位置（参数是建议的文件名），取消时返回 null。为 null 时用框架自带的保存面板。</summary>
     public Func<string, Task<string?>>? PickSavePath { get; set; }
@@ -70,6 +77,18 @@ public partial class MainPage
     {
         NewProfile();
         _panel.Value = Panel.Edit;
+    }
+
+    /// <summary>选用找到的密钥，再点一次取消。</summary>
+    static void UseKey(State<string> target, string path) => target.Value = target.Value.Trim() == path ? "" : path;
+
+    async void PickKeyFile(State<string> target)
+    {
+        try
+        {
+            if (await Root!.Host!.Platform.Files.OpenFilesAsync(new FilePickerOptions { Title = "选择 SSH 私钥" }) is [{ Path: { Length: > 0 } path }, ..]) target.Value = path;
+        }
+        catch (Exception e) { (_managing.Value ? _credentialError : _error).Value = "选择文件失败：" + e.Message; } // async void：不能让程序退出
     }
 
     void OpenProfile(ConnectionProfile profile)
@@ -118,6 +137,8 @@ public partial class MainPage
         _username.Value = profile.Username;
         _domain.Value = profile.Domain;
         _name.Value = profile.Name;
+        _keyFile.Value = profile.KeyFile;
+        _knownKeys.Value = SshKeyFile.Find(SshDirectory);
         _group.Value = profile.Group;
         _syncClipboard.Value = profile.SyncClipboard;
         _playAudio.Value = profile.PlayAudio;
@@ -156,6 +177,7 @@ public partial class MainPage
             Username = username,
             Domain = _protocol.Value == RemoteProtocol.Rdp ? domain : "",
             CredentialId = credential?.Id,
+            KeyFile = _protocol.Value == RemoteProtocol.Ssh && credential is null ? _keyFile.Value.Trim() : "",
             SyncClipboard = _syncClipboard.Value,
             PlayAudio = _playAudio.Value,
         });
@@ -219,7 +241,13 @@ public partial class MainPage
             Close(tab); // 断开的重新连一次，用现在保存的内容
         }
         Edit(profile);
-        if (profile.CredentialId is null && (profile.Protocol == RemoteProtocol.Rdp || profile.Username.Length > 0)) _panel.Value = Panel.Password;
+        bool asks = profile.Protocol switch
+        {
+            RemoteProtocol.Rdp => true,
+            RemoteProtocol.Vnc => profile.Username.Length > 0,
+            _ => profile.KeyFile.Length == 0, // 用密钥时一般不用填什么，需要口令再问
+        };
+        if (profile.CredentialId is null && asks) _panel.Value = Panel.Password;
         else Connect();
     }
 
@@ -227,13 +255,20 @@ public partial class MainPage
     {
         if (Root is not { Host: { Dispatcher: { } dispatcher } host }) return;
         if (ReadForm() is not { } profile) { _panel.Value = Panel.Edit; return; } // 地址之类的内容不对，要在完整表单里改
-        string password = _password.Value;
+        string password = _password.Value, keyFile;
         try
         {
-            bool isRdp = profile.Protocol == RemoteProtocol.Rdp;
+            bool isRdp = profile.Protocol == RemoteProtocol.Rdp, isSsh = profile.Protocol == RemoteProtocol.Ssh;
+            keyFile = SelectedCredential?.KeyFile ?? profile.KeyFile;
+            if (keyFile.Length > 0 && !isSsh)
+            {
+                Refuse($"凭证“{SelectedCredential!.DisplayName}”用的是 SSH 密钥，不能用来登录 {profile.Protocol.ToString().ToUpperInvariant()}");
+                return;
+            }
             if (SelectedCredential is { } credential && !_askPassword.Value)
             {
                 if (_vault.GetPassword(credential.Id) is { } saved && (saved.Length > 0 || !isRdp)) password = saved;
+                else if (keyFile.Length > 0) password = ""; // 多数密钥没有口令，需要时下面会问
                 else
                 {
                     _askPassword.Value = true;
@@ -247,9 +282,31 @@ public partial class MainPage
                 _error.Value = "RDP 需要用户名和密码";
                 return;
             }
+            if (isSsh)
+            {
+                if (profile.Username.Length == 0)
+                {
+                    Refuse(SelectedCredential is null ? "SSH 需要用户名" : $"凭证“{SelectedCredential.DisplayName}”里没有用户名，SSH 需要填写");
+                    return;
+                }
+                if (keyFile.Length == 0 && password.Length == 0) { Refuse("请填写密码，或选择密钥文件"); return; }
+                // 有口令时在后台读，解开要花点时间；没有口令时在这里先看看要不要问
+                if (keyFile.Length > 0 && password.Length == 0)
+                {
+                    using var key = SshKeyFile.Open(keyFile, "");
+                    if (key is null)
+                    {
+                        _askPassword.Value = SelectedCredential is not null;
+                        _needsPassphrase.Value = true;
+                        Refuse("这个密钥需要口令");
+                        return;
+                    }
+                }
+            }
             if (SelectedCredential is { } completed && _askPassword.Value) _vault.Save(completed, password);
             profile = Remember(profile);
         }
+        catch (RemoteSessionException e) { Refuse(e.Message); return; } // 密钥文件有问题
         catch (Exception e) // 文件出错要变成提示，否则进程会退出
         {
             _error.Value = "读写凭证失败：" + e.Message;
@@ -269,13 +326,20 @@ public partial class MainPage
         Store(profile);
         string error = _error.Value;
 
-        var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain), host, dispatcher, _trust);
+        var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain, keyFile), host, dispatcher, _trust);
         tab.Ended += Close;
         ClosePanel(); // 密码已交给标签
         _error.Value = error;
         _tabs.Value = [.. _tabs.Value, tab];
         Activate(tab);
         Reconnect(tab);
+    }
+
+    /// <summary>还不能连接：留在打开着的面板里说明原因，没有面板时打开能修改的那个。</summary>
+    void Refuse(string error)
+    {
+        _error.Value = error;
+        if (_panel.Value == Panel.None) _panel.Value = _needsPassphrase.Value ? Panel.Password : Panel.Edit;
     }
 
     static bool IsSameTarget(ConnectionProfile a, ConnectionProfile b) =>
@@ -331,7 +395,7 @@ public partial class MainPage
     void ToggleBar()
     {
         _showBar.Value = !_showBar.Value;
-        _screen?.Focus();
+        _focusScreen?.Invoke();
     }
 
     void ToggleFullScreen()

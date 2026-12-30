@@ -81,7 +81,7 @@ public sealed class CredentialStore(string path)
         StoreFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(credentials, StoreJson.Default.ListSavedCredential));
 }
 
-/// <summary>用户确认过的服务器证书指纹（首次使用即信任，之后变化要重新确认）。</summary>
+/// <summary>用户确认过的服务器证书和 SSH 服务器密钥的指纹（首次使用即信任，之后变化要重新确认）。</summary>
 public sealed class CertificateTrustStore(string path)
 {
     static readonly Lock _gate = new(); // 多个实例可能指向同一个文件
@@ -112,6 +112,8 @@ public sealed class CertificateTrustStore(string path)
 
     /// <summary>证书记录的键。同一台电脑的不同端口是不同的服务，分开记录。</summary>
     public static string Endpoint(string host, int port) => $"{host.ToLowerInvariant()}:{port}";
+
+    public static string SshEndpoint(string host, int port) => "ssh://" + Endpoint(host, port);
 
     Dictionary<string, string> Load() =>
         File.Exists(path)

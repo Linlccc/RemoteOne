@@ -37,9 +37,9 @@
                         <text>只看</text>
                     </div>
                 }
-                else
+                else if (current is DesktopSession keys)
                 {
-                    <AwAUI.UI.Button id="ctrl-alt-del" class="bar-button" @onclick="() => SendKeys(current, SpecialKeys[0].Keys)">Ctrl+Alt+Del</AwAUI.UI.Button>
+                    <AwAUI.UI.Button id="ctrl-alt-del" class="bar-button" @onclick="() => SendKeys(keys, SpecialKeys[0].Keys)">Ctrl+Alt+Del</AwAUI.UI.Button>
                     <ToolTip Content="@("更多按键")" Side="@Side.Bottom">
                         <AwAUI.UI.Button id="more-keys" class="@(_showKeys.Value ? "icon-button on" : "icon-button")" aria-label="更多按键" @onclick="() => _showKeys.Value = !_showKeys.Value">
                             <Icon Document="@Icons.Keyboard" Size="18px" />
@@ -64,13 +64,20 @@
         <div class="screen">
             @if (active.Session is { } session)
             {
-                @(new RemoteScreen(session, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => _screen = screen) { Key = session })
-                @if (_showKeys.Value && !active.Profile.ViewOnly && (!IsImmersive || _showBar.Value))
+                @if (active.Terminal is { } terminal)
+                {
+                    @(new TerminalScreen(terminal, screen => _focusScreen = screen.Focus) { Key = session })
+                }
+                @if (session is DesktopSession desktop)
+                {
+                    @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => _focusScreen = screen.Focus) { Key = session })
+                }
+                @if (session is DesktopSession target && _showKeys.Value && !active.Profile.ViewOnly && (!IsImmersive || _showBar.Value))
                 {
                     <div class="@(IsImmersive ? "keys lowered" : "keys")">
                         @foreach (var special in SpecialKeys.Skip(1))
                         {
-                            <AwAUI.UI.Button @key="special.Id" id="@($"key-{special.Id}")" class="key" @onclick="() => SendKeys(session, special.Keys)">@special.Label</AwAUI.UI.Button>
+                            <AwAUI.UI.Button @key="special.Id" id="@($"key-{special.Id}")" class="key" @onclick="() => SendKeys(target, special.Keys)">@special.Label</AwAUI.UI.Button>
                         }
                     </div>
                 }
@@ -110,14 +117,17 @@
                     <div class="dialog">
                         <div class="dialog-head">
                             <div class="tile warn"><Icon Document="@Icons.Warning" Size="20px" /></div>
-                            <text class="dialog-title">@(prompt.Changed ? "服务器证书变了" : "无法验证服务器身份")</text>
+                            <text class="dialog-title">@(prompt.IsHostKey ? prompt.Changed ? "服务器的指纹变了" : "第一次连接这台服务器" : prompt.Changed ? "服务器证书变了" : "无法验证服务器身份")</text>
                         </div>
-                        <text>@(prompt.Changed
+                        <text>@(prompt.IsHostKey ? prompt.Changed
+                            ? "这台服务器的指纹和你上次信任的不同。可能是对方重装了系统，也可能有人在冒充它。确认之前不会登录。"
+                            : "请和服务器上的指纹核对，一致再继续。确认之前不会登录，以后指纹变化会再次提醒。"
+                            : prompt.Changed
                             ? "这台服务器的证书和你上次信任的不同。可能是对方重装系统或证书到期更换，也可能有人在冒充它。确认之前不会发送密码。"
                             : "这台服务器用的是自签名证书，第一次连接 Windows 电脑时很常见。确认之前不会发送密码。")</text>
                         <div class="certificate">
                             <text class="muted">@($"{prompt.Endpoint} · {prompt.Subject}")</text>
-                            <text class="fingerprint">@($"SHA-256 {prompt.Fingerprint}")</text>
+                            <text class="fingerprint">@(prompt.IsHostKey ? prompt.Fingerprint : $"SHA-256 {prompt.Fingerprint}")</text>
                         </div>
                         <div class="row end">
                             <Button id="cert-cancel" IsAccent="@prompt.Changed" @onclick="() => active.AnswerPrompt(false)">取消</Button>
@@ -187,7 +197,7 @@
                                     <div class="tile"><Icon Document="@Icons.Key" Size="18px" /></div>
                                     <div class="card-text">
                                         <text class="card-name">@item.DisplayName</text>
-                                        <text class="card-line">@(item.Account.Length > 0 ? item.Account : "只有密码")</text>
+                                        <text class="card-line">@((item.Account.Length > 0 ? item.Account : "只有密码") + (item.KeyFile.Length > 0 ? " · SSH 密钥" : ""))</text>
                                         <text class="card-line">@($"{UseCount(item.Id)} 个连接在用")</text>
                                     </div>
                                 </AwAUI.UI.Button>
@@ -242,7 +252,7 @@
                                     var open = TabOf(item);
                                     <div @key="item.Id" class="card">
                                         <AwAUI.UI.Button id="@($"profile-connect-{i}")" class="card-main" aria-label="@($"连接 {item.DisplayName}")" @onclick="() => ConnectTo(item)">
-                                            <div class="@(item.Protocol == RemoteProtocol.Rdp ? "tile" : "tile vnc")"><Icon Document="@Icons.Monitor" Size="20px" /></div>
+                                            <div class="@TileClass(item.Protocol)"><Icon Document="@(item.Protocol == RemoteProtocol.Ssh ? Icons.Command : Icons.Monitor)" Size="20px" /></div>
                                             <div class="card-text">
                                                 <text class="card-name with-actions">@item.DisplayName</text>
                                                 <text class="card-line">@AddressOf(item)</text>
@@ -278,7 +288,7 @@
                         <div class="empty">
                             <div class="empty-icon"><Icon Document="@Icons.Monitor" Size="28px" /></div>
                             <text class="empty-title">添加第一台电脑</text>
-                            <text class="muted">对方只需要打开系统自带的远程桌面或屏幕共享，不用安装软件。</text>
+                            <text class="muted">对方只需要打开系统自带的远程桌面、屏幕共享或 SSH，不用安装软件。</text>
                             <Button id="add-first" IsAccent="true" @onclick="AddProfile">添加电脑</Button>
                         </div>
                     }
@@ -382,14 +392,30 @@
                                 <input id="credential-username" class="input" @bind="_credentialUsername" @onsubmit="SaveCredential" />
                             </div>
                             <div class="field">
-                                <text class="label">@(_credentialEditing.Value is null ? "密码" : "新密码（留空表示不修改）")</text>
+                                <text class="label">@CredentialPasswordLabel</text>
                                 <input id="credential-password" class="input" type="password" @bind="_credentialPassword" @onsubmit="SaveCredential" />
                             </div>
                             <div class="field">
                                 <text class="label">域（可选，只用于 RDP）</text>
                                 <input id="credential-domain" class="input" @bind="_credentialDomain" @onsubmit="SaveCredential" />
                             </div>
-                            <text class="muted">密码加密后保存在本机的 RemoteOne 数据目录里。</text>
+                            <div class="field">
+                                <text class="label">SSH 密钥文件（可选，留空时用密码登录）</text>
+                                <div class="row">
+                                    <input id="credential-key-file" class="input grow" @bind="_credentialKeyFile" placeholder="~/.ssh/id_ed25519" @onsubmit="SaveCredential" />
+                                    <Button id="credential-pick-key" @onclick="() => PickKeyFile(_credentialKeyFile)">选择</Button>
+                                </div>
+                            </div>
+                            @if (_knownKeys.Value.Count > 0)
+                            {
+                                <div class="chips">
+                                    @foreach (var known in _knownKeys.Value)
+                                    {
+                                        <AwAUI.UI.Button @key="known" id="@($"credential-use-{known}")" class="@(known == _credentialKeyFile.Value.Trim() ? "chip selected" : "chip")" @onclick="() => UseKey(_credentialKeyFile, known)">@known</AwAUI.UI.Button>
+                                    }
+                                </div>
+                            }
+                            <text class="muted">密码加密后保存在本机的 RemoteOne 数据目录里。密钥只记文件位置，不会复制它的内容。</text>
                         </div>
                         <div class="drawer-foot">
                             @if (_confirmDelete.Value)
@@ -433,7 +459,7 @@
                             </div>
                         }
                         <div class="field">
-                            <text class="label">密码</text>
+                            <text class="label">@PasswordLabel</text>
                             <input id="password" class="input" type="password" @bind="_password" @onsubmit="Connect" />
                         </div>
                         @if (SelectedCredential is null)
@@ -464,7 +490,8 @@
                         <div class="drawer-body">
                             <div class="segments">
                                 <AwAUI.UI.Button id="protocol-rdp" class="@(_protocol.Value == RemoteProtocol.Rdp ? "segment on" : "segment")" @onclick="() => SetProtocol(RemoteProtocol.Rdp)">RDP（Windows）</AwAUI.UI.Button>
-                                <AwAUI.UI.Button id="protocol-vnc" class="@(_protocol.Value == RemoteProtocol.Vnc ? "segment on" : "segment")" @onclick="() => SetProtocol(RemoteProtocol.Vnc)">VNC（macOS / Linux）</AwAUI.UI.Button>
+                                <AwAUI.UI.Button id="protocol-vnc" class="@(_protocol.Value == RemoteProtocol.Vnc ? "segment on" : "segment")" @onclick="() => SetProtocol(RemoteProtocol.Vnc)">VNC（Mac / Linux）</AwAUI.UI.Button>
+                                <AwAUI.UI.Button id="protocol-ssh" class="@(_protocol.Value == RemoteProtocol.Ssh ? "segment on" : "segment")" @onclick="() => SetProtocol(RemoteProtocol.Ssh)">SSH（命令行）</AwAUI.UI.Button>
                             </div>
                             <div class="row top">
                                 <div class="field grow">
@@ -499,7 +526,7 @@
                                         </div>
                                     }
                                     <div class="field half">
-                                        <text class="label">密码</text>
+                                        <text class="label">@PasswordLabel</text>
                                         <input id="password" class="input" type="password" @bind="_password" @onsubmit="Connect" />
                                     </div>
                                 </div>
@@ -510,6 +537,25 @@
                                     <text class="label">域（可选）</text>
                                     <input id="domain" class="input" @bind="_domain" @onsubmit="Connect" />
                                 </div>
+                            }
+                            @if (SelectedCredential is null && _protocol.Value == RemoteProtocol.Ssh)
+                            {
+                                <div class="field">
+                                    <text class="label">SSH 密钥文件（可选，留空时用密码登录）</text>
+                                    <div class="row">
+                                        <input id="key-file" class="input grow" @bind="_keyFile" placeholder="~/.ssh/id_ed25519" @onsubmit="Connect" />
+                                        <Button id="pick-key" @onclick="() => PickKeyFile(_keyFile)">选择</Button>
+                                    </div>
+                                </div>
+                                @if (_knownKeys.Value.Count > 0)
+                                {
+                                    <div class="chips">
+                                        @foreach (var known in _knownKeys.Value)
+                                        {
+                                            <AwAUI.UI.Button @key="known" id="@($"use-{known}")" class="@(known == _keyFile.Value.Trim() ? "chip selected" : "chip")" @onclick="() => UseKey(_keyFile, known)">@known</AwAUI.UI.Button>
+                                        }
+                                    </div>
+                                }
                             }
                             @if (SelectedCredential is null)
                             {
@@ -537,14 +583,17 @@
                                 </div>
                             }
 
-                            <text class="section">使用时</text>
-                            <div class="checks">
-                            <CheckBox id="sync-clipboard" IsChecked="@_syncClipboard.Value" IsCheckedChanged="@(on => _syncClipboard.Value = on == true)">同步剪贴板</CheckBox>
-                            @if (_protocol.Value == RemoteProtocol.Rdp)
+                            @if (_protocol.Value != RemoteProtocol.Ssh)
                             {
-                                <CheckBox id="play-audio" IsChecked="@_playAudio.Value" IsCheckedChanged="@(on => _playAudio.Value = on == true)">在本机播放声音</CheckBox>
+                                <text class="section">使用时</text>
+                                <div class="checks">
+                                <CheckBox id="sync-clipboard" IsChecked="@_syncClipboard.Value" IsCheckedChanged="@(on => _syncClipboard.Value = on == true)">同步剪贴板</CheckBox>
+                                @if (_protocol.Value == RemoteProtocol.Rdp)
+                                {
+                                    <CheckBox id="play-audio" IsChecked="@_playAudio.Value" IsCheckedChanged="@(on => _playAudio.Value = on == true)">在本机播放声音</CheckBox>
+                                }
+                                </div>
                             }
-                            </div>
                             @if (_protocol.Value == RemoteProtocol.Vnc)
                             {
                                 <text class="notice">VNC 只有在服务器支持证书加密时才加密；其他情况请只在可信的局域网或 VPN 里使用。</text>
@@ -570,14 +619,17 @@
                                     <CheckBox id="use-microphone" IsChecked="@_useMicrophone.Value" IsCheckedChanged="@(on => _useMicrophone.Value = on == true)">把本机麦克风提供给远端</CheckBox>
                                     <CheckBox id="low-bandwidth" IsChecked="@_lowBandwidth.Value" IsCheckedChanged="@(on => _lowBandwidth.Value = on == true)">关闭远端壁纸和动画（网络较慢时）</CheckBox>
                                 }
-                                else
+                                else if (_protocol.Value == RemoteProtocol.Vnc)
                                 {
                                     <CheckBox id="require-encryption" IsChecked="@_requireEncryption.Value" IsCheckedChanged="@(on => _requireEncryption.Value = on == true)">必须加密，否则不连接</CheckBox>
                                     <CheckBox id="resize-remote" IsChecked="@_resizeRemote.Value" IsCheckedChanged="@(on => _resizeRemote.Value = on == true)">远端桌面跟随窗口改变尺寸</CheckBox>
                                 }
-                                <CheckBox id="view-only" IsChecked="@_viewOnly.Value" IsCheckedChanged="@(on => _viewOnly.Value = on == true)">只看，不操作</CheckBox>
+                                @if (_protocol.Value != RemoteProtocol.Ssh)
+                                {
+                                    <CheckBox id="view-only" IsChecked="@_viewOnly.Value" IsCheckedChanged="@(on => _viewOnly.Value = on == true)">只看，不操作</CheckBox>
+                                }
                                 <CheckBox id="auto-reconnect" IsChecked="@_autoReconnect.Value" IsCheckedChanged="@(on => _autoReconnect.Value = on == true)">网络中断后自动重连</CheckBox>
-                                @if (OperatingSystem.IsMacOS())
+                                @if (OperatingSystem.IsMacOS() && _protocol.Value != RemoteProtocol.Ssh)
                                 {
                                     <CheckBox id="command-as-control" IsChecked="@_commandAsControl.Value" IsCheckedChanged="@(on => _commandAsControl.Value = on == true)">把 Command 键当作 Ctrl</CheckBox>
                                 }
@@ -603,7 +655,7 @@
                                     }
                                     @if (HasTrustedCertificate)
                                     {
-                                        <Button id="forget-certificate" @onclick="ForgetCertificate">清除已信任的证书</Button>
+                                        <Button id="forget-certificate" @onclick="ForgetCertificate">@(_protocol.Value == RemoteProtocol.Ssh ? "清除已信任的指纹" : "清除已信任的证书")</Button>
                                     }
                                 </div>
                             }
@@ -704,6 +756,7 @@
     .card-main { display: flex; align-items: flex-start; gap: 12px; flex: 1; min-width: 0; padding: 14px; border: none; border-radius: 8px; background-color: transparent; color: var(--aw-text); text-align: left; }
     .tile { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 8px; background-color: rgba(0, 120, 212, 0.14); color: var(--aw-accent); }
     .tile.vnc { background-color: rgba(15, 140, 90, 0.16); color: var(--aw-success); }
+    .tile.ssh { background-color: rgba(120, 90, 200, 0.18); color: #8a6fd8; }
     .tile.warn { background-color: rgba(200, 120, 0, 0.16); color: var(--aw-warning); }
     .card-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
     .card-name { font-size: 14px; line-height: 20px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

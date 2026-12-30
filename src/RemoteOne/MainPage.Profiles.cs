@@ -56,6 +56,13 @@ public sealed partial class MainPage
         return p.Protocol.ToString().ToUpperInvariant() + (account.Length > 0 ? " · " + account : "");
     }
 
+    static string TileClass(RemoteProtocol protocol) => protocol switch
+    {
+        RemoteProtocol.Rdp => "tile",
+        RemoteProtocol.Vnc => "tile vnc",
+        _ => "tile ssh",
+    };
+
     SessionTab? TabOf(ConnectionProfile profile) => _tabs.Value.FindLast(t => t.Profile.Id == profile.Id);
 
     static string DotClass(SessionTab tab) =>

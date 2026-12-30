@@ -10,6 +10,7 @@
     <EmbeddedResource Include="../../packaging/icon.png" LogicalName="icon.png" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="AwAUI.Arc.Terminal" Version="0.3.11" />
     <PackageReference Include="AwAUI.Desktop.App" Version="0.3.32" />
     <PackageReference Include="AwAUI.Icons.Lucide" Version="0.3.32" />
     <PackageReference Include="AwAUI.Markup" Version="0.3.32" />

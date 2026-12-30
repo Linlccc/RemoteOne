@@ -28,7 +28,7 @@ public sealed class MainPageTests : IDisposable
 
     sealed class TestApp(string directory) : Application
     {
-        public MainPage Page { get; } = new() { DataDirectory = directory };
+        public MainPage Page { get; } = new() { DataDirectory = directory, SshDirectory = Path.Combine(directory, "ssh") };
         protected override Node CreateMainView() => Page;
     }
 
@@ -950,5 +950,93 @@ public sealed class MainPageTests : IDisposable
     {
         // 系统更新后改了名字的话，Intel Mac 上会重新开始崩溃
         if (OperatingSystem.IsMacOS()) Assert.True(MacGraphics.DisablePipelineCache());
+    }
+
+    // ---------------------------------------------------------------- SSH
+
+    string Lines() => string.Join('\n', _app.Page.ActiveTerminal!.Screen.CaptureFrame().Rows.Select(r => r.GetPlainText().TrimEnd()));
+
+    [SshdFact]
+    public void Ssh_connects_with_a_key_and_keeps_the_screen_when_switching_tabs()
+    {
+        using var server = new LocalSshd();
+        Click("new-profile");
+        Click("protocol-ssh");
+        Assert.Equal("22", ((InputElement)Find("port")!).Value);
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Click("connect");
+        Assert.Contains("用户名", TextOf(Find("error")!));
+        Fill("username", Environment.UserName);
+        Click("connect");
+        Assert.Contains("密钥文件", TextOf(Find("error")!)); // 密码和密钥都没有
+        Fill("key-file", server.PathOf("locked"));
+        Screenshot("ssh-form");
+        Click("connect");
+        Assert.Contains("口令", TextOf(Find("error")!));
+        Fill("password", LocalSshd.Passphrase);
+        ClickInForm("remember");
+        Click("connect");
+
+        Until(() => Find("cert-trust") is not null, "确认指纹");
+        Screenshot("ssh-fingerprint");
+        Click("cert-trust");
+        Until(() => Lines().Contains("ready>"), "提示符");
+        Assert.Null(Find("ctrl-alt-del"));
+        _window.TypeText("echo  a  'b  c' 中文"); // 确认指纹后不用再点终端
+        _window.TypeKey(PhysicalKey.Enter);
+        Until(() => Lines().Contains("\na b  c 中文"), "命令的输出");
+        Screenshot("ssh-terminal");
+
+        Click("new-tab");
+        Screenshot("ssh-home");
+        Click("tab-0");
+        Assert.Contains("a b  c 中文", Lines());
+        _window.TypeText("exit");
+        _window.TypeKey(PhysicalKey.Enter);
+        Until(() => Find("tab-0") is null, "退出后标签关闭");
+
+        // 口令已经存进凭证，指纹也记住了，点一下直接连上
+        Click("profile-connect-1");
+        Until(() => _app.Page.ActiveTerminal is not null && Lines().Contains("ready>"), "再次连接");
+        Assert.DoesNotContain(LocalSshd.Passphrase, File.ReadAllText(Path.Combine(_directory, "passwords.json")) + File.ReadAllText(Path.Combine(_directory, "credentials.json")));
+        Disconnect();
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void A_key_credential_is_never_used_to_log_in_to_a_desktop()
+    {
+        using var server = new FakeVncServer();
+        Click("nav-credentials");
+        Click("new-credential");
+        Fill("credential-name", "key");
+        Fill("credential-username", "someone");
+        Fill("credential-key-file", "~/.ssh/id_test");
+        Fill("credential-password", "passphrase");
+        Screenshot("ssh-credential");
+        Click("credential-save");
+        Click("nav-connections");
+        var credential = new CredentialStore(Path.Combine(_directory, "credentials.json")).Load().Single();
+        _app.Page.Import([("a.json", ConnectionFiles.ToJson(new() { Connections = [new() { Protocol = RemoteProtocol.Vnc, Host = "127.0.0.1", Port = server.Port, CredentialId = credential.Id }] }))]);
+        Frames();
+        Click("profile-connect-1");
+        Assert.Contains("SSH 密钥", TextOf(Find("error")!));
+        Assert.Equal(0, server.Connections);
+    }
+
+    [Fact]
+    public void Keys_found_on_this_computer_can_be_picked()
+    {
+        string ssh = Directory.CreateDirectory(Path.Combine(_directory, "ssh")).FullName;
+        File.WriteAllText(Path.Combine(ssh, "id_a"), "");
+        File.WriteAllText(Path.Combine(ssh, "id_a.pub"), "");
+        Click("new-profile");
+        Click("protocol-ssh");
+        string path = Core.Ssh.SshKeyFile.Find(ssh).Single();
+        Click("use-" + path);
+        Assert.Equal(path, ((InputElement)Find("key-file")!).Value);
+        Click("use-" + path);
+        Assert.Equal("", ((InputElement)Find("key-file")!).Value);
     }
 }

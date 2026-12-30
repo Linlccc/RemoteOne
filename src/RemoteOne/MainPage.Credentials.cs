@@ -1,5 +1,6 @@
 using AwAUI.UI;
 using RemoteOne.Core;
+using RemoteOne.Core.Ssh;
 
 namespace RemoteOne;
 
@@ -15,7 +16,7 @@ public sealed partial class MainPage
     // 凭证页
     readonly State<bool> _managing = new(false), _credentialOpen = new(false), _confirmDelete = new(false);
     readonly State<Guid?> _credentialEditing = new(null);
-    readonly State<string> _credentialName = new(""), _credentialUsername = new(""), _credentialPassword = new(""), _credentialDomain = new("");
+    readonly State<string> _credentialName = new(""), _credentialUsername = new(""), _credentialPassword = new(""), _credentialDomain = new(""), _credentialKeyFile = new("");
     readonly State<string> _credentialError = new("");
 
     SavedCredential? SelectedCredential => _credentials.Value.Find(c => c.Id == _credentialId.Value);
@@ -30,7 +31,7 @@ public sealed partial class MainPage
     {
         _credentialId.Value = id;
         _password.Value = "";
-        _remember.Value = _askPassword.Value = false;
+        _remember.Value = _askPassword.Value = _needsPassphrase.Value = false;
     }
 
     /// <summary>勾选了“保存为凭证”时，把表单里的账户和密码存成新凭证并让连接使用它。</summary>
@@ -42,10 +43,11 @@ public sealed partial class MainPage
             Name = profile.Username.Length > 0 ? $"{profile.Username}@{profile.Host}" : profile.Host,
             Username = profile.Username,
             Domain = profile.Domain,
+            KeyFile = profile.KeyFile,
         };
         _vault.Save(credential, _password.Value.Length > 0 ? _password.Value : null);
         _credentials.Value = _vault.Items;
-        return profile with { CredentialId = credential.Id };
+        return profile with { CredentialId = credential.Id, KeyFile = "" };
     }
 
     // ---------------------------------------------------------------- 凭证页
@@ -79,9 +81,19 @@ public sealed partial class MainPage
         _credentialName.Value = credential?.Name ?? "";
         _credentialUsername.Value = credential?.Username ?? "";
         _credentialDomain.Value = credential?.Domain ?? "";
+        _credentialKeyFile.Value = credential?.KeyFile ?? "";
+        _knownKeys.Value = SshKeyFile.Find(SshDirectory);
         _credentialPassword.Value = _credentialError.Value = "";
         _confirmDelete.Value = false;
     }
+
+    string CredentialPasswordLabel => (_credentialKeyFile.Value.Trim().Length > 0, _credentialEditing.Value is null) switch
+    {
+        (false, true) => "密码",
+        (false, false) => "新密码（留空表示不修改）",
+        (true, true) => "密钥口令（没有可留空）",
+        (true, false) => "新的密钥口令（留空表示不修改）",
+    };
 
     int UseCount(Guid? id) => _profiles.Value.Count(p => p.CredentialId is not null && p.CredentialId == id);
 
@@ -95,6 +107,7 @@ public sealed partial class MainPage
             Name = _credentialName.Value.Trim(),
             Username = _credentialUsername.Value.Trim(),
             Domain = _credentialDomain.Value.Trim(),
+            KeyFile = _credentialKeyFile.Value.Trim(),
         };
         if (credential.Username.Length == 0 && password.Length == 0 && isNew)
         {

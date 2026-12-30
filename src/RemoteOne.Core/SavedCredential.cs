@@ -8,6 +8,9 @@ public sealed record SavedCredential
     public string Username { get; init; } = "";
     public string Domain { get; init; } = "";
 
+    /// <summary>SSH 私钥文件的位置，可以用 ~ 开头。只记位置，不保存私钥的内容；填写时密码是私钥的口令。</summary>
+    public string KeyFile { get; init; } = "";
+
     public string Account => Domain.Length > 0 ? $"{Domain}\\{Username}" : Username;
     public string DisplayName => Name.Length > 0 ? Name : Account.Length > 0 ? Account : "未命名凭证";
 }

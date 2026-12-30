@@ -93,3 +93,31 @@ jobs:
       - name: TigerVNC 日志
         if: failure()
         run: tail -n 100 "$RUNNER_TEMP"/vnc9.log "$RUNNER_TEMP"/vnc10.log
+
+  ssh-server:
+    # 真实的 OpenSSH：密钥登录用当前用户，由测试自己启动；密码登录要用临时账号，两种问密码的方式各开一个
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: 启动 sshd
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends openssh-server
+          sudo mkdir -p /run/sshd
+          password=$(openssl rand -hex 16)
+          echo "::add-mask::$password"
+          sudo useradd --create-home --shell /bin/bash sshtest
+          echo "sshtest:$password" | sudo chpasswd
+          sudo ssh-keygen -A
+          start() { sudo /usr/sbin/sshd -f /dev/null -E /var/log/sshd-test.log -o ListenAddress=127.0.0.1 -o PidFile=none -o UsePAM=yes "$@"; }
+          start -p 2201 -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no
+          start -p 2202 -o PasswordAuthentication=no -o KbdInteractiveAuthentication=yes
+          echo "REMOTEONE_SSH_PASSWORD=$password" >> "$GITHUB_ENV"
+      - run: dotnet test tests/RemoteOne.Tests -c Release --filter FullyQualifiedName~Ssh --blame-hang --blame-hang-timeout 90s --blame-hang-dump-type none
+      - name: sshd 日志
+        if: failure()
+        run: sudo tail -n 150 /var/log/sshd-test.log

@@ -11,14 +11,14 @@ namespace RemoteOne;
 /// </summary>
 internal sealed class ClipboardTextSync : IDisposable
 {
-    readonly RemoteSession _session;
+    readonly DesktopSession _session;
     readonly UIHost _host;
     readonly IDispatcher _dispatcher;
     readonly Func<bool> _isActive;
     string? _last; // 两端已经一致的文本，避免把刚收到的内容又发回去
     bool _connected, _disposed;
 
-    public ClipboardTextSync(RemoteSession session, UIHost host, IDispatcher dispatcher, Func<bool> isActive)
+    public ClipboardTextSync(DesktopSession session, UIHost host, IDispatcher dispatcher, Func<bool> isActive)
     {
         (_session, _host, _dispatcher, _isActive) = (session, host, dispatcher, isActive);
         session.EventRaised += OnEvent;

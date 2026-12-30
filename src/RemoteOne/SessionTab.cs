@@ -2,6 +2,7 @@ using AwAUI.Threading;
 using AwAUI.UI;
 using RemoteOne.Core;
 using RemoteOne.Core.Rdp;
+using RemoteOne.Core.Ssh;
 using RemoteOne.Core.Vnc;
 
 namespace RemoteOne;
@@ -33,6 +34,10 @@ internal sealed class SessionTab(
 
     /// <summary>运行中的会话；连接失败或断开后为 null，原因在 <see cref="Error"/>。</summary>
     public RemoteSession? Session => _session.Value;
+
+    /// <summary>命令行会话的屏幕内容；其他协议为 null。</summary>
+    public Terminal? Terminal { get; private set; }
+
     public CertificatePrompt? Prompt => _prompt.Value;
     public string Error => _error.Value;
 
@@ -103,13 +108,18 @@ internal sealed class SessionTab(
             session = new VncSession(profile.Host, profile.Port, credentials, syncClipboard,
                 identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly);
         }
+        else if (profile.Protocol == RemoteProtocol.Ssh)
+        {
+            session = new SshSession(profile.Host, profile.Port, credentials, identity);
+        }
         else
         {
             if (syncClipboard) rdpClipboard = RdpClipboard.TryCreate(profile.TransferFiles);
             session = new RdpSession(profile, credentials, _width, _height, identity, rdpClipboard);
         }
 
-        var textSync = _textSync = session.SyncsClipboardText ? new ClipboardTextSync(session, host, dispatcher, () => _isActive) : null;
+        var terminal = Terminal = session is TerminalSession commands ? new Terminal(commands, dispatcher) : null;
+        var textSync = _textSync = session is DesktopSession { SyncsClipboardText: true } desktop ? new ClipboardTextSync(desktop, host, dispatcher, () => _isActive) : null;
         long? connectedAt = null;
         session.EventRaised += e =>
         {
@@ -138,6 +148,8 @@ internal sealed class SessionTab(
             AnswerPrompt(false);
             (_stop, _textSync) = (null, null);
             _session.Value = null;
+            Terminal = null;
+            terminal?.Dispose();
             _error.Value = failure?.Message ?? "";
             var connectedFor = connectedAt is { } since ? TimeSpan.FromMilliseconds(Environment.TickCount64 - since) : TimeSpan.Zero;
             bool retrying = !stop.IsCancellationRequested && ScheduleRetry(failure, connectedFor);
