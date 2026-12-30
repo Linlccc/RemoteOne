@@ -24,8 +24,8 @@ jobs:
           - { system: macos, arch: x64, os: macos-26-intel }
           - { system: windows, arch: x64, os: windows-latest }
           - { system: windows, arch: arm64, os: windows-11-arm }
-          - { system: linux, arch: x64, os: ubuntu-latest }
-          - { system: linux, arch: arm64, os: ubuntu-24.04-arm }
+          - { system: linux, arch: x64, os: ubuntu-22.04 }
+          - { system: linux, arch: arm64, os: ubuntu-22.04-arm }
     name: ${{ matrix.system }}-${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -63,7 +63,7 @@ jobs:
         run: |
           for image in debian:12 debian:13 ubuntu:22.04 ubuntu:24.04; do
             docker run --rm -v "$PWD/artifacts:/packages:ro" $image \
-              sh -c 'apt-get update -qq && apt-get install -yqq --simulate /packages/*.deb > /dev/null' > "$RUNNER_TEMP/${image/:/-}.log" 2>&1 &
+              sh -c 'apt-get update -qq && apt-get install -yqq --no-install-recommends /packages/*.deb > /dev/null && ldd /usr/lib/remoteone/RemoteOne /usr/lib/remoteone/*.so > /tmp/ldd 2>&1; cat /tmp/ldd; test -s /tmp/ldd && ! grep "not found" /tmp/ldd' > "$RUNNER_TEMP/${image/:/-}.log" 2>&1 &
             pids[$!]=$image
           done
           for pid in "${!pids[@]}"; do

@@ -7,6 +7,7 @@ namespace RemoteOne.Core;
 [JsonSerializable(typeof(List<ConnectionProfile>))]
 [JsonSerializable(typeof(List<SavedCredential>))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
+[JsonSerializable(typeof(Dictionary<Guid, byte[]>))]
 [JsonSerializable(typeof(ViewSettings))]
 [JsonSerializable(typeof(ExportPackage))]
 [JsonSerializable(typeof(EncryptedPackage))]
@@ -15,13 +16,16 @@ internal sealed partial class StoreJson : JsonSerializerContext;
 internal static class StoreFile
 {
     /// <summary>先写临时文件再替换，避免中途退出留下半个文件。</summary>
-    public static void Write(string path, byte[] json)
+    /// <param name="ownerOnly">在 macOS 和 Linux 上只允许当前用户读写。Windows 的用户目录本来就是这样。</param>
+    public static void Write(string path, byte[] content, bool ownerOnly = false)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temp = $"{path}.{Guid.NewGuid():N}.tmp"; // 同时开着两个 RemoteOne 时不会写到同一个临时文件
         try
         {
-            File.WriteAllBytes(temp, json);
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (ownerOnly && !OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(temp, options)) stream.Write(content);
             File.Move(temp, path, overwrite: true);
         }
         catch

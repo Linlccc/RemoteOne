@@ -20,7 +20,7 @@ Windows 家庭版不能作为 RDP 被控端。
 | Windows 10 1809 起 | `RemoteOne-版本-windows-x64.exe` 或 `-arm64.exe` | 双击安装，只装给当前用户，不需要管理员权限 |
 | Debian 12、Ubuntu 22.04 起 | `RemoteOne-版本-linux-x64.deb` 或 `-arm64.deb` | `sudo apt install ./文件名.deb` |
 
-安装包自带 .NET，不用另外安装。
+安装包用 NativeAOT 编译成机器码，不需要安装 .NET。
 
 安装包没有用苹果或微软的开发者证书签名，从网上下载后第一次打开会被系统拦下：
 
@@ -42,8 +42,8 @@ dotnet test RemoteOne.slnx
 
 ```sh
 packaging/macos/build.sh arm64     # 或 x64
-packaging/linux/build.sh x64       # 或 arm64
-packaging/windows/build.ps1 x64    # 或 arm64，需要 Inno Setup 6
+packaging/linux/build.sh x64       # 或 arm64，在 Ubuntu 22.04 上运行，需要 clang 和 zlib1g-dev
+packaging/windows/build.ps1 x64    # 或 arm64，需要 Inno Setup 6 和 Visual Studio 的 C++ 桌面开发组件
 ```
 
 每个 PR 也会在 CI 上打出全部安装包，并实际安装、启动一次。
@@ -84,13 +84,13 @@ packaging/windows/build.ps1 x64    # 或 arm64，需要 Inno Setup 6
 
 ## 数据存放位置
 
-| 系统 | 目录 | 密码 |
-|---|---|---|
-| macOS | `~/Library/Application Support/RemoteOne` | 钥匙串 |
-| Windows | `%APPDATA%\RemoteOne` | 凭据管理器 |
-| Linux | `~/.config/RemoteOne` | 不保存 |
+| 系统 | 目录 |
+|---|---|
+| macOS | `~/Library/Application Support/RemoteOne` |
+| Windows | `%APPDATA%\RemoteOne` |
+| Linux | `~/.config/RemoteOne` |
 
-目录里有 `connections.json`（连接）、`credentials.json`（凭证的名称和用户名）、`trusted-certificates.json`（信任过的证书指纹）和 `view.json`（分组的折叠状态），都不含密码。
+目录里有 `connections.json`（连接）、`credentials.json`（凭证的名称和用户名）、`trusted-certificates.json`（信任过的证书指纹）和 `view.json`（分组的折叠状态），都不含密码。密码加密后在 `passwords.json`，密钥在 `passwords.key`；缺了任何一个，密码都要重新填写。
 
 ## 其他选项
 
@@ -115,7 +115,7 @@ RDP 默认在本机播放远端的声音，可以在每个连接里关掉。麦�
 
 ## 安全
 
-- 密码默认只留在内存里，标签关闭后不再保留。选择保存时，密码存进 macOS 钥匙串或 Windows 凭据管理器，不写进 RemoteOne 自己的文件。Linux 上不保存密码，每次连接时填写。
+- 密码默认只留在内存里，标签关闭后不再保留。选择保存时，密码用 AES-256-GCM 加密后写进数据目录，三个系统都一样，不使用系统的密码库。密钥也在这个目录里，所以能读取整个目录的人或程序可以解出密码；不要把它分享或同步给别人。在 macOS 和 Linux 上，这两个文件只允许当前用户读取。
 - RDP 服务器的证书无法验证时会先让你确认指纹，确认前不发送密码；以后证书变化会再次提醒。
 - VNC 服务器提供证书加密时会自动使用，证书的确认方式和 RDP 相同；否则画面、按键和剪贴板都不加密，只应在可信局域网或 VPN 里使用。打开“必须加密”后，不能加密就不连接。TigerVNC 默认的匿名 TLS 不能防冒充，也不受 .NET 支持，按不加密处理。
 

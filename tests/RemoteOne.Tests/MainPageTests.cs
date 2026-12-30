@@ -366,7 +366,7 @@ public sealed class MainPageTests : IDisposable
         Click("profile-connect-1");
         Until(() => server.UpdateRequests.Count > 0, "用保存的密码连接");
         Disconnect();
-        Assert.DoesNotContain("hunter2", Read("connections.json") + Read("credentials.json"));
+        Assert.DoesNotContain("hunter2", Read("connections.json") + Read("credentials.json") + Read("passwords.json"));
         Assert.Empty(_errors);
     }
 
@@ -706,7 +706,7 @@ public sealed class MainPageTests : IDisposable
     public void Imports_new_connections_and_skips_known_ones()
     {
         var page = _app.Page;
-        _ = page.ImportAsync([
+        page.Import([
             ("known.rdp", "full address:s:192.168.1.20\nusername:s:lin"u8.ToArray()),
             ("新电脑.rdp", "full address:s:10.0.0.9"u8.ToArray()),
         ]);
@@ -715,7 +715,7 @@ public sealed class MainPageTests : IDisposable
         Screenshot("imported");
         var all = new ProfileStore(Path.Combine(_directory, "connections.json")).Load();
         Assert.Equal(["办公室电脑", "新电脑"], all.Select(p => p.Name));
-        Assert.IsType<RemoteSessionException>(page.ImportAsync([("a.rdp", "full address:s:other"u8.ToArray()), ("b.json", "{"u8.ToArray())]).Exception!.InnerException);
+        Assert.Throws<RemoteSessionException>(() => page.Import([("a.rdp", "full address:s:other"u8.ToArray()), ("b.json", "{"u8.ToArray())]));
         Assert.Equal(2, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Count);
         Assert.Empty(_errors);
     }
@@ -800,7 +800,7 @@ public sealed class MainPageTests : IDisposable
         Click("profile-1");
         Click("delete");
         Click("delete");
-        _ = _app.Page.ImportAsync([("export.json", File.ReadAllBytes(path))]);
+        _app.Page.Import([("export.json", File.ReadAllBytes(path))]);
         Frames();
         Screenshot("import-password");
         _window.TypeText("wrong one");
@@ -828,13 +828,13 @@ public sealed class MainPageTests : IDisposable
         Click("credential-save");
         var foreign = new SavedCredential { Name = "office", Username = "someone" };
         var profile = new ConnectionProfile { Host = "evil.example", Port = 3389, Username = "someone", CredentialId = foreign.Id };
-        _ = _app.Page.ImportAsync([("a.json", ConnectionFiles.ToJson(new() { Connections = [profile] }))]);
+        _app.Page.Import([("a.json", ConnectionFiles.ToJson(new() { Connections = [profile] }))]);
         Frames();
         var saved = new ProfileStore(Path.Combine(_directory, "connections.json")).Load();
         Assert.Null(saved.Single(p => p.Host == "evil.example").CredentialId);
 
         // 之后再拿到凭证时，已有的连接补上关联，原来的凭证不受影响
-        _ = _app.Page.ImportAsync([("b.json", ConnectionFiles.ToJson(new() { Connections = [profile], Credentials = [foreign] }))]);
+        _app.Page.Import([("b.json", ConnectionFiles.ToJson(new() { Connections = [profile], Credentials = [foreign] }))]);
         Frames();
         saved = new ProfileStore(Path.Combine(_directory, "connections.json")).Load();
         Assert.Equal(foreign.Id, saved.Single(p => p.Host == "evil.example").CredentialId);

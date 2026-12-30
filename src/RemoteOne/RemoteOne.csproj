@@ -1,15 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <PublishAot>true</PublishAot>
     <ApplicationIcon>../../packaging/windows/icon.ico</ApplicationIcon>
     <Product>RemoteOne</Product>
     <AssemblyTitle>RemoteOne</AssemblyTitle>
-  </PropertyGroup>
-  <!-- 指定系统发布时：自带 .NET，合成一个文件，不用另装运行时 -->
-  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
-    <SelfContained>true</SelfContained>
-    <PublishSingleFile>true</PublishSingleFile>
-    <DebugType>embedded</DebugType>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../../packaging/icon.png" LogicalName="icon.png" />

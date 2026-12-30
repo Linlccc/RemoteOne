@@ -69,4 +69,42 @@ public sealed class InputAndStoreTests : IDisposable
         Assert.All(Enumerable.Range(0, 64), i => Assert.Equal($"fingerprint{i}", store.Find($"host{i}:3389")));
         Assert.Equal([path], Directory.GetFiles(_directory)); // 没有留下临时文件
     }
+
+    [Fact]
+    public void Passwords_are_encrypted_on_disk()
+    {
+        string path = Path.Combine(_directory, "passwords.json"), keyPath = Path.Combine(_directory, "passwords.key");
+        Guid first = Guid.NewGuid(), second = Guid.NewGuid();
+        var store = new PasswordStore(path, keyPath);
+        Assert.Null(store.Get(first));
+        store.Set(first, "密码 hunter2");
+        store.Set(second, "");
+
+        var reopened = new PasswordStore(path, keyPath);
+        Assert.Equal("密码 hunter2", reopened.Get(first));
+        Assert.Equal("", reopened.Get(second));
+        Assert.DoesNotContain("hunter2", File.ReadAllText(path));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(keyPath));
+        }
+
+        // 密文挪给另一份凭证用不了
+        string text = File.ReadAllText(path);
+        File.WriteAllText(path, text.Replace(first.ToString(), Guid.Empty.ToString()));
+        Assert.Null(store.Get(Guid.Empty));
+        File.WriteAllText(path, text);
+
+        store.Remove(second);
+        Assert.Null(store.Get(second));
+
+        // 密钥丢了就当没有保存过，重新填写后恢复正常
+        File.Delete(keyPath);
+        Assert.Null(store.Get(first));
+        store.Set(first, "new");
+        Assert.Equal("new", store.Get(first));
+        File.WriteAllText(path, "{");
+        Assert.Null(store.Get(first));
+    }
 }
