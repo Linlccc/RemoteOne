@@ -746,7 +746,8 @@ public sealed class MainPageTests : IDisposable
         Fill("host", "10.0.0.15");
         ClickInForm("more-options");
         ClickInForm("export-rdp");
-        Until(() => File.Exists(Path.Combine(_directory, "10.0.0.15.rdp")), "导出 .rdp");
+        Until(() => Find("message") is { } message && TextOf(message).Contains("10.0.0.15.rdp"), "导出 .rdp"); // 文件写完才会提示
+        Assert.True(File.Exists(Path.Combine(_directory, "10.0.0.15.rdp")));
         Assert.Equal("10.0.0.15.rdp", suggested);
         Assert.Empty(_errors);
     }
