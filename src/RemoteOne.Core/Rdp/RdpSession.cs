@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading.Channels;
 using Devolutions.IronRdp;
 using IronPixelFormat = Devolutions.IronRdp.PixelFormat;
@@ -14,10 +15,14 @@ public sealed class RdpSession(
     ConnectionProfile profile, Credentials credentials, int width, int height,
     ServerIdentity identity, RdpClipboard? clipboard = null) : DesktopSession(PixelOrder.Rgba)
 {
+    const string ServerDisconnected = "disconnect provider ultimatum";
+    const string EndedByServer = "initiated by an administrative tool on the server";
+    const int MaxRedirections = 5;
+
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
 
     readonly bool _fixedSize = profile is { DesktopWidth: > 0, DesktopHeight: > 0 };
-    readonly DirectDvcEventQueue _displayEvents = DirectDvcEventQueue.New(64);
+    DirectDvcEventQueue _channelEvents = null!; // 每次连接新建
     (uint ChannelId, ulong EndpointId, long MaxArea)? _displayChannel;
     DisplayLayout? _wantedLayout;
     DisplayLayout _appliedLayout = profile is { DesktopWidth: > 0, DesktopHeight: > 0 }
@@ -35,16 +40,55 @@ public sealed class RdpSession(
     DecodedImage? _image;
     RemoteButtons _buttons;
     CancellationTokenSource? _resizeDelay;
+    bool _connected, _wantsGraphics; // 服务器只肯用图形管线传画面时才用它
+    GraphicsPipeline? _graphics;
+    readonly List<byte[]> _graphicsReplies = [];
+    (uint ChannelId, ulong EndpointId) _graphicsChannel;
+
+    /// <summary>服务器让我们重新连接时给的信息：GNOME 的“远程登录”在登录前后由不同的进程接待。</summary>
+    sealed record Redirection(byte[] Token, Credentials Credentials);
+
+    sealed class RedirectedException(Redirection target) : Exception
+    {
+        public Redirection Target => target;
+    }
 
     protected override async Task RunCoreAsync(CancellationToken cancellationToken)
     {
-        try { await RunSessionAsync(cancellationToken); }
+        try
+        {
+            Redirection? redirection = null;
+            for (int redirections = 0; ;)
+            {
+                try
+                {
+                    await RunSessionAsync(redirection, cancellationToken);
+                    return;
+                }
+                catch (IronRdpException e) when (!_wantsGraphics && !_connected && e.Message.Contains(ServerDisconnected))
+                {
+                    // GNOME 的远程桌面在客户端没有声明图形管线时直接断开，不说原因。声明后再连一次
+                    _wantsGraphics = true;
+                }
+                catch (RedirectedException e) when (++redirections <= MaxRedirections) { redirection = e.Target; }
+            }
+        }
+        catch (RedirectedException e) { throw new RemoteSessionException("服务器一直要求重新连接，已停止", e); }
+        catch (IronRdpException e) when (e.Message.Contains(EndedByServer))
+        {
+            // GNOME 在客户端连上之后才申请共享桌面，锁屏时会被拒绝；中途锁屏也会断开
+            throw new RemoteSessionException(_wantsGraphics
+                ? "对方拒绝共享桌面。GNOME 桌面（如 Ubuntu）锁屏时不能远程连接，请先在那台电脑上解锁屏幕" : "对方的管理员断开了这次连接", e);
+        }
+        catch (IronRdpException e) when (e.Message.Contains(ServerDisconnected))
+        {
+            throw new RemoteSessionException("服务器断开了连接，没有说明原因", e);
+        }
         catch (IronRdpException e)
         {
             throw new RemoteSessionException(e.Inner?.Kind is IronRdpErrorKind.CredsspError or IronRdpErrorKind.AccessDenied
                 ? "登录失败，请检查用户名、密码和域" : "RDP 错误：" + e.Message, e);
         }
-        catch (ServerRedirectionException e) { throw new RemoteSessionException("服务器要求重定向到另一台主机，暂不支持", e); }
         catch (IronRdpLibException e)
         {
             // IronRDP 把对端断开也包成自己的异常
@@ -52,11 +96,18 @@ public sealed class RdpSession(
         }
     }
 
-    async Task RunSessionAsync(CancellationToken ct)
+    async Task RunSessionAsync(Redirection? redirection, CancellationToken ct)
     {
+        // 重新连接时不能留着上一次的状态
+        _channelEvents = DirectDvcEventQueue.New(64);
+        _graphics = _wantsGraphics ? new(Framebuffer) : null;
+        _graphicsReplies.Clear();
+        (_displayChannel, _clipboardChannel, _clipboardStarted) = (null, null, false);
+        while (_outgoing.Reader.TryRead(out _)) { }
+
         using var client = await ConnectTcpAsync(profile.Host, profile.Port, ct);
         using var closeOnCancel = ct.Register(client.Dispose);
-        var (result, framed) = await ConnectAsync(client, ct);
+        var (result, framed) = await ConnectAsync(client, redirection, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task writer = Task.CompletedTask, clipboardPump = Task.CompletedTask;
         try
@@ -64,7 +115,7 @@ public sealed class RdpSession(
             ResetImage(result.DesktopSize);
             _userChannel = result.UserChannelId;
             _stage = ActiveStage.New(result);
-            _ready = true;
+            _ready = _connected = true;
             Raise(new SessionConnected(profile.Host));
             writer = WriteLoopAsync(framed, stop.Token);
             if (clipboard is not null) clipboardPump = ClipboardLoopAsync(clipboard, stop.Token);
@@ -82,7 +133,7 @@ public sealed class RdpSession(
                 _image?.Dispose();
                 _stage = null;
                 _image = null;
-                _displayEvents.Dispose();
+                _channelEvents.Dispose();
             }
             framed.GetInner().Item1.Dispose();
         }
@@ -90,9 +141,10 @@ public sealed class RdpSession(
 
     // ---------------------------------------------------------------- 连接
 
-    async Task<(ConnectionResult, Framed<SslStream>)> ConnectAsync(TcpClient client, CancellationToken ct)
+    async Task<(ConnectionResult, Framed<SslStream>)> ConnectAsync(TcpClient client, Redirection? redirection, CancellationToken ct)
     {
-        var connector = ClientConnector.New(BuildConfig(), client.Client.LocalEndPoint!.ToString()!);
+        var login = redirection?.Credentials ?? credentials;
+        var connector = ClientConnector.New(BuildConfig(login), client.Client.LocalEndPoint!.ToString()!);
         connector.WithDynamicChannelDirect(DisplayChannelConfig());
         if (clipboard is not null) connector.AttachStaticCliprdr(clipboard.BuildChannel());
         if (profile.PlayAudio || profile.UseMicrophone)
@@ -109,8 +161,14 @@ public sealed class RdpSession(
             try
             {
                 var plain = new Framed<NetworkStream>(client.GetStream());
+                bool first = true;
                 while (!connector.ShouldPerformSecurityUpgrade())
-                    await Connection.SingleSequenceStep(connector, buffer, plain, timeout.Token);
+                {
+                    if (await StepAsync(connector, buffer, plain, timeout.Token) is not { } message) continue;
+                    if (first && redirection is not null) message = ConnectRequest.WithRoutingToken(message, redirection.Token);
+                    first = false;
+                    await plain.Write(message);
+                }
             }
             catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
             {
@@ -123,29 +181,58 @@ public sealed class RdpSession(
         var framed = new Framed<SslStream>(tls);
         if (connector.ShouldPerformCredssp()) await AuthenticateAsync(connector, framed, publicKey, buffer, ct);
 
+        bool declared = _graphics is null;
         while (!connector.DynState.IsTerminal())
-            await Connection.SingleSequenceStep(connector, buffer, framed, ct);
+        {
+            if (await StepAsync(connector, buffer, framed, ct) is not { } message) continue;
+            if (!declared) declared = ConnectRequest.AddGraphicsPipeline(message);
+            await framed.Write(message);
+        }
         using var state = connector.ConsumeAndCastToClientConnectorState();
         return state.EnumType switch
         {
             ClientConnectorStateType.Connected => (state.GetConnectedResult(), framed),
-            ClientConnectorStateType.Redirected => throw new RemoteSessionException("服务器要求重定向到另一台主机，暂不支持"),
+            ClientConnectorStateType.Redirected => throw Redirect(state.GetRedirectedResult()),
             _ => throw new RemoteSessionException("RDP 连接失败"),
         };
     }
 
+    /// <summary>和 <c>Connection.SingleSequenceStep</c> 一样走一步，但要发的报文交给调用方。</summary>
+    static async Task<byte[]?> StepAsync<T>(ClientConnector connector, WriteBuf buffer, Framed<T> framed, CancellationToken ct) where T : Stream
+    {
+        buffer.Clear();
+        var written = connector.NextPduHint() is { } hint
+            ? connector.Step(await framed.ReadByHint(hint, ct), buffer)
+            : connector.StepNoInput(buffer);
+        if (written.WrittenType == WrittenType.Nothing) return null;
+        var message = new byte[written.Size.Get()];
+        buffer.ReadIntoBuf(message);
+        return message;
+    }
+
+    /// <summary>只接受“回到同一台服务器”的重定向：带着标记重新连，用它给的一次性账号登录。</summary>
+    static Exception Redirect(ServerRedirection redirection)
+    {
+        using VecU8 token = redirection.LoadBalanceInfo, secret = redirection.Password;
+        if (token.Size == 0 || redirection.GetUsername() is not { Length: > 0 } user || redirection.GetTargetNetAddress().Length > 0 || redirection.GetTargetFqdn().Length > 0)
+            return new RemoteSessionException("服务器要求重定向到另一台主机，暂不支持");
+        string password = Encoding.Unicode.GetString(ToBytes(secret)).TrimEnd('\0');
+        return new RedirectedException(new(ToBytes(token), new Credentials(user, password, redirection.GetDomain())));
+    }
+
     DirectDvcConfig DisplayChannelConfig()
     {
-        var config = DirectDvcConfig.New(_displayEvents.Sink);
+        var config = DirectDvcConfig.New(_channelEvents.Sink);
         config.AddChannel(DisplayLayout.ChannelName);
+        if (_graphics is not null) config.AddChannel(GraphicsPipeline.ChannelName);
         return config;
     }
 
-    Config BuildConfig()
+    Config BuildConfig(Credentials login)
     {
         var builder = ConfigBuilder.New();
-        builder.WithUsernameAndPassword(credentials.Username, credentials.Password);
-        if (credentials.Domain.Length > 0) builder.Domain = credentials.Domain;
+        builder.WithUsernameAndPassword(login.Username, login.Password);
+        if (login.Domain.Length > 0) builder.Domain = login.Domain;
         builder.SetDesktopSize((ushort)_appliedLayout.Height, (ushort)_appliedLayout.Width);
         // 同时声明 TLS 和 NLA：支持 NLA 的服务器仍会选 NLA，xrdp 只支持 TLS
         builder.EnableTls = true;
@@ -214,14 +301,17 @@ public sealed class RdpSession(
         {
             var (action, payload) = await framed.ReadPdu(ct);
             ActiveStageOutputIterator outputs;
+            bool painted;
             _clipboardChannel ??= ClipboardHandshake.ChannelOf(payload);
             lock (_stageLock)
             {
                 outputs = _stage!.Process(_image!, action, payload);
-                ReadDisplayEvents();
+                painted = ReadChannelEvents();
             }
+            if (painted) Raise(new FrameUpdated());
             using (outputs)
                 if (!await HandleOutputsAsync(outputs, framed, ct)) return;
+            SendGraphicsReplies();
         }
     }
 
@@ -238,6 +328,10 @@ public sealed class RdpSession(
                 case ActiveStageOutputType.ResponseFrame:
                     using (var frame = output.ResponseFrame) _outgoing.Writer.TryWrite(ToBytes(frame));
                     break;
+                case ActiveStageOutputType.ServerRedirection:
+                    throw Redirect(output.ServerRedirection);
+                case ActiveStageOutputType.GraphicsUpdate when _graphics is { IsActive: true }:
+                    break; // 画面由图形管线负责，尺寸也可能不一样
                 case ActiveStageOutputType.GraphicsUpdate:
                     CopyFromImage(output.GraphicsUpdate);
                     painted = true;
@@ -475,14 +569,21 @@ public sealed class RdpSession(
         });
     }
 
-    // ---------------------------------------------------------------- 显示控制通道，以下都在 _stageLock 内调用
+    // ---------------------------------------------------------------- 动态通道，以下都在 _stageLock 内调用
 
-    void ReadDisplayEvents()
+    /// <summary>返回画面有没有变化。</summary>
+    bool ReadChannelEvents()
     {
-        while (_displayEvents.NextEvent() is { } e)
+        bool painted = false;
+        while (_channelEvents.NextEvent() is { } e)
         {
             using (e)
             {
+                if (e.ChannelName == GraphicsPipeline.ChannelName)
+                {
+                    painted |= ReadGraphics(e);
+                    continue;
+                }
                 switch (e.Kind)
                 {
                     case DirectDvcEventKind.Data:
@@ -496,6 +597,30 @@ public sealed class RdpSession(
                 }
             }
         }
+        return painted;
+    }
+
+    bool ReadGraphics(DirectDvcEvent e)
+    {
+        _graphicsChannel = (e.ChannelId, e.EndpointId);
+        bool painted = false;
+        if (e.Kind == DirectDvcEventKind.Opened) _graphicsReplies.Add(GraphicsPipeline.Hello());
+        else if (e.Kind == DirectDvcEventKind.Data)
+            using (var data = e.TakeData()) painted = _graphics!.Process(ToBytes(data), _graphicsReplies);
+        return painted;
+    }
+
+    /// <summary>要在这次收到的内容都答复之后再发：通道刚打开时，服务器先收到确认才会接受上面的消息。</summary>
+    void SendGraphicsReplies()
+    {
+        if (_graphicsReplies.Count == 0) return;
+        lock (_stageLock)
+            foreach (byte[] reply in _graphicsReplies)
+            {
+                using var frame = _stage!.SendDirectDvcData(_graphicsChannel.ChannelId, _graphicsChannel.EndpointId, reply);
+                _outgoing.Writer.TryWrite(ToBytes(frame));
+            }
+        _graphicsReplies.Clear();
     }
 
     /// <summary>把想要的尺寸发给服务器。服务器声明能力之前先记着；不支持这个通道的服务器保持连接时的尺寸。</summary>

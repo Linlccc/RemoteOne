@@ -67,7 +67,7 @@ CI 会打包并检查六种安装包，全部通过后自动发布到 GitHub Rel
 
 - `src/RemoteOne.Core`：会话、协议和存储，不依赖界面框架。
   - `Vnc/`：自己实现的 RFB 客户端。认证支持无密码、VNC 密码、Apple 账户，以及 VeNCrypt 的证书加密（X509 系列）；编码支持 ZRLE、CopyRect、Raw。
-  - `Rdp/`：基于 [IronRDP](https://github.com/Devolutions/IronRDP)，支持 NLA（NTLM，或填写域控制器后用 Kerberos）登录；对方不支持 NLA 时（如 xrdp）用 TLS。
+  - `Rdp/`：基于 [IronRDP](https://github.com/Devolutions/IronRDP)，支持 NLA（NTLM，或填写域控制器后用 Kerberos）登录；对方不支持 NLA 时（如 xrdp）用 TLS。GNOME 自带的远程桌面（Ubuntu、Fedora 等）只用图形管线传画面，IronRDP 的 .NET 接口没有提供，由 `GraphicsPipeline` 自己处理。
   - `Ssh/`：基于 [SSH.NET](https://github.com/sshnet/SSH.NET)。
 - `src/RemoteOne`：AwAUI 界面，终端用 AwAUI.Arc.Terminal。
 - `tests/RemoteOne.Tests`：用假服务器测试协议，并在无窗口后端上测试界面。系统里有 `sshd` 时会临时启动一个，用真实连接测试 SSH 的登录、跳板机、ssh-agent、端口转发和文件传输。
