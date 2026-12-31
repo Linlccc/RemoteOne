@@ -43,6 +43,7 @@ public sealed class RdpSession(
     bool _connected, _wantsGraphics; // 服务器只肯用图形管线传画面时才用它
     GraphicsPipeline? _graphics;
     readonly List<byte[]> _graphicsReplies = [];
+    (uint ChannelId, ulong EndpointId) _graphicsChannel;
 
     /// <summary>服务器让我们重新连接时给的信息：GNOME 的“远程登录”在登录前后由不同的进程接待。</summary>
     sealed record Redirection(byte[] Token, Credentials Credentials);
@@ -100,6 +101,7 @@ public sealed class RdpSession(
         // 重新连接时不能留着上一次的状态
         _channelEvents = DirectDvcEventQueue.New(64);
         _graphics = _wantsGraphics ? new(Framebuffer) : null;
+        _graphicsReplies.Clear();
         (_displayChannel, _clipboardChannel, _clipboardStarted) = (null, null, false);
         while (_outgoing.Reader.TryRead(out _)) { }
 
@@ -309,6 +311,7 @@ public sealed class RdpSession(
             if (painted) Raise(new FrameUpdated());
             using (outputs)
                 if (!await HandleOutputsAsync(outputs, framed, ct)) return;
+            SendGraphicsReplies();
         }
     }
 
@@ -599,17 +602,25 @@ public sealed class RdpSession(
 
     bool ReadGraphics(DirectDvcEvent e)
     {
+        _graphicsChannel = (e.ChannelId, e.EndpointId);
         bool painted = false;
         if (e.Kind == DirectDvcEventKind.Opened) _graphicsReplies.Add(GraphicsPipeline.Hello());
         else if (e.Kind == DirectDvcEventKind.Data)
             using (var data = e.TakeData()) painted = _graphics!.Process(ToBytes(data), _graphicsReplies);
-        foreach (byte[] reply in _graphicsReplies)
-        {
-            using var frame = _stage!.SendDirectDvcData(e.ChannelId, e.EndpointId, reply);
-            _outgoing.Writer.TryWrite(ToBytes(frame));
-        }
-        _graphicsReplies.Clear();
         return painted;
+    }
+
+    /// <summary>要在这次收到的内容都答复之后再发：通道刚打开时，服务器先收到确认才会接受上面的消息。</summary>
+    void SendGraphicsReplies()
+    {
+        if (_graphicsReplies.Count == 0) return;
+        lock (_stageLock)
+            foreach (byte[] reply in _graphicsReplies)
+            {
+                using var frame = _stage!.SendDirectDvcData(_graphicsChannel.ChannelId, _graphicsChannel.EndpointId, reply);
+                _outgoing.Writer.TryWrite(ToBytes(frame));
+            }
+        _graphicsReplies.Clear();
     }
 
     /// <summary>把想要的尺寸发给服务器。服务器声明能力之前先记着；不支持这个通道的服务器保持连接时的尺寸。</summary>
