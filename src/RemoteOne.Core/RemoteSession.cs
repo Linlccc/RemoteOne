@@ -36,7 +36,7 @@ public readonly record struct KeyInput(string Code, string Key, bool Down);
 /// <summary>一次远程会话。画面类的协议见 <see cref="DesktopSession"/>，命令行见 <see cref="TerminalSession"/>。</summary>
 public abstract class RemoteSession
 {
-    protected static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
+    protected internal static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
 
     public event Action<SessionEvent>? EventRaised;
 

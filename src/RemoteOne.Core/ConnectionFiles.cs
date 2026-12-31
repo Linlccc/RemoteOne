@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using RemoteOne.Core.Ssh;
 
 namespace RemoteOne.Core;
 
@@ -35,7 +36,7 @@ public static class ConnectionFiles
             return package with
             {
                 // 麦克风和文件是这台电脑的隐私权限，要由用户自己打开
-                Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false, KeyFile = LocalPath(p.KeyFile) })],
+                Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false, KeyFile = LocalPath(p.KeyFile), Forwards = SafeForwards(p.Forwards) })],
                 Credentials = [.. package.Credentials.Select(c => c with { KeyFile = LocalPath(c.KeyFile) })],
             };
         }
@@ -43,8 +44,16 @@ public static class ConnectionFiles
     }
 
     /// <summary>别人给的文件不能让这台电脑去读网络上的“私钥”：Windows 读网络路径时会向对方登录。</summary>
-    static string LocalPath(string? path) =>
-        path is null || path.TrimStart() is ['\\' or '/', '\\' or '/', ..] ? "" : path;
+    static string LocalPath(string? path)
+    {
+        if (path is null) return "";
+        string file = SshAgent.IsAgent(path) && path.Length > SshAgent.KeyFile.Length ? path[(SshAgent.KeyFile.Length + 1)..] : path;
+        return file.TrimStart() is ['\\' or '/', '\\' or '/', ..] ? "" : path;
+    }
+
+    /// <summary>转发到本机的那种会让服务器访问这台电脑的网络，和文件权限一样要由用户自己打开。</summary>
+    static List<PortForward> SafeForwards(List<PortForward>? forwards) =>
+        [.. (forwards ?? []).Where(f => f is { IsValid: true, Kind: not PortForwardKind.Remote })];
 
     static ExportPackage ReadJson(string fileName, byte[] content, string? filePassword)
     {

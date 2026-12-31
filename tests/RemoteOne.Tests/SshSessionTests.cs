@@ -14,8 +14,11 @@ public sealed class SshSessionTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
+    static SshTarget Target(LocalSshd server, string key = "ed25519", string passphrase = "") =>
+        new("127.0.0.1", server.Port, new(Environment.UserName, passphrase, KeyFile: server.PathOf(key)));
+
     SshSession Create(LocalSshd server, string key = "ed25519", string passphrase = "", bool accept = true) =>
-        new("127.0.0.1", server.Port, new(Environment.UserName, passphrase, KeyFile: server.PathOf(key)),
+        new(Target(server, key, passphrase),
             new(Trust, prompt => { _prompts.Add(prompt); return Task.FromResult(accept); }));
 
     async Task Until(SshSession session, Task run, string text)
@@ -96,7 +99,7 @@ public sealed class SshSessionTests : IDisposable
     public async Task A_password_is_refused_with_a_hint_when_only_keys_are_allowed()
     {
         using var server = new LocalSshd();
-        var session = new SshSession("127.0.0.1", server.Port, new(Environment.UserName, "secret"), new(Trust, _ => Task.FromResult(true)));
+        var session = new SshSession(new("127.0.0.1", server.Port, new(Environment.UserName, "secret")), new(Trust, _ => Task.FromResult(true)));
         var error = await Assert.ThrowsAsync<RemoteSessionException>(() => session.RunAsync(default));
         Assert.Contains("请改用密钥", error.Message);
     }
@@ -145,7 +148,7 @@ public sealed class SshSessionTests : IDisposable
         closed.Start();
         int port = ((System.Net.IPEndPoint)closed.LocalEndpoint).Port;
         closed.Stop();
-        var session = new SshSession("127.0.0.1", port, new("someone", "secret"), new(Trust, _ => Task.FromResult(true)));
+        var session = new SshSession(new("127.0.0.1", port, new("someone", "secret")), new(Trust, _ => Task.FromResult(true)));
         Assert.True((await Assert.ThrowsAsync<RemoteSessionException>(() => session.RunAsync(default))).IsNetworkFailure);
     }
 

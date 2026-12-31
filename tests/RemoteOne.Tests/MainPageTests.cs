@@ -15,7 +15,7 @@ namespace RemoteOne.Tests;
 
 /// <summary>在无窗口后端上运行真实界面，从填表一直走到收到画面和发出输入。</summary>
 [Collection("界面")] // 一个进程里同时只能有一个 Application
-public sealed class MainPageTests : IDisposable
+public sealed partial class MainPageTests : IDisposable
 {
     readonly string _directory = Directory.CreateTempSubdirectory("remoteone").FullName;
     readonly HeadlessPlatform _platform = new() { DefaultScale = 1 };
@@ -68,12 +68,12 @@ public sealed class MainPageTests : IDisposable
         }
     }
 
-    void Until(Func<bool> condition, string what)
+    void Until(Func<bool> condition, string what, int seconds = 5)
     {
         var watch = Stopwatch.StartNew();
         while (!condition())
         {
-            if (watch.Elapsed > TimeSpan.FromSeconds(5))
+            if (watch.Elapsed > TimeSpan.FromSeconds(seconds))
             {
                 Screenshot("timeout");
                 Assert.Fail($"等待超时：{what}\n{string.Join('\n', _errors)}");
@@ -699,7 +699,7 @@ public sealed class MainPageTests : IDisposable
         Assert.True(saved is { TransferFiles: true, UseMicrophone: true, LowBandwidth: true, ViewOnly: true, AutoReconnect: false, MacAddress: "AA:BB:CC:DD:EE:FF" });
         Click("profile-1");
         Click("save"); // 重新打开再保存，选项不变
-        Assert.Equal(saved, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc"));
+        Assert.Equivalent(saved, new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc"), strict: true);
         Assert.Empty(_errors);
     }
 

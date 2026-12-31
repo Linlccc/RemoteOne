@@ -49,7 +49,9 @@ public partial class MainPage
         _trust = new CertificateTrustStore(Path.Combine(DataDirectory, "trusted-certificates.json"));
         _vault = new CredentialVault(DataDirectory);
         _viewSettings = new ViewSettingsStore(Path.Combine(DataDirectory, "view.json"));
-        _collapsed.Value = _viewSettings.Load().CollapsedGroups;
+        var view = _viewSettings.Load();
+        _collapsed.Value = view.CollapsedGroups;
+        if (view.TerminalFontSize > 0) _fontSize.Value = Math.Clamp(view.TerminalFontSize, MinFontSize, MaxFontSize);
         Root!.Host!.WindowStateChanged += OnWindowStateChanged;
         if (OperatingSystem.IsMacOS()) _appearance = MacAppearance.Follow(Root.Host);
         try
@@ -78,6 +80,8 @@ public partial class MainPage
         NewProfile();
         _panel.Value = Panel.Edit;
     }
+
+    List<string> FindKeys() => [.. SshKeyFile.Find(SshDirectory), .. SshAgent.IsAvailable ? [SshAgent.KeyFile] : Array.Empty<string>()];
 
     /// <summary>选用找到的密钥，再点一次取消。</summary>
     static void UseKey(State<string> target, string path) => target.Value = target.Value.Trim() == path ? "" : path;
@@ -138,7 +142,7 @@ public partial class MainPage
         _domain.Value = profile.Domain;
         _name.Value = profile.Name;
         _keyFile.Value = profile.KeyFile;
-        _knownKeys.Value = SshKeyFile.Find(SshDirectory);
+        _knownKeys.Value = FindKeys();
         _group.Value = profile.Group;
         _syncClipboard.Value = profile.SyncClipboard;
         _playAudio.Value = profile.PlayAudio;
@@ -162,6 +166,7 @@ public partial class MainPage
         if (host.Length == 0) { _error.Value = "请填写主机名或 IP 地址"; return null; }
         if (!int.TryParse(_port.Value, out int port) || port is < 1 or > 65535) { _error.Value = "端口应是 1 到 65535 的数字"; return null; }
         if (_macAddress.Value.Trim() is { Length: > 0 } mac && !WakeOnLan.IsValid(mac)) { _error.Value = "网卡地址应是 12 位十六进制，例如 AA:BB:CC:DD:EE:FF"; return null; }
+        if (_protocol.Value == RemoteProtocol.Ssh && !AddForward()) { _moreOptions.Value = true; return null; }
         _error.Value = "";
         var credential = SelectedCredential;
         string username = credential?.Username ?? _username.Value.Trim(), domain = credential?.Domain ?? _domain.Value.Trim();
@@ -256,6 +261,7 @@ public partial class MainPage
         if (Root is not { Host: { Dispatcher: { } dispatcher } host }) return;
         if (ReadForm() is not { } profile) { _panel.Value = Panel.Edit; return; } // 地址之类的内容不对，要在完整表单里改
         string password = _password.Value, keyFile;
+        SshTarget? jump;
         try
         {
             bool isRdp = profile.Protocol == RemoteProtocol.Rdp, isSsh = profile.Protocol == RemoteProtocol.Ssh;
@@ -290,19 +296,15 @@ public partial class MainPage
                     return;
                 }
                 if (keyFile.Length == 0 && password.Length == 0) { Refuse("请填写密码，或选择密钥文件"); return; }
-                // 有口令时在后台读，解开要花点时间；没有口令时在这里先看看要不要问
-                if (keyFile.Length > 0 && password.Length == 0)
+                if (NeedsPassphrase(keyFile, password))
                 {
-                    using var key = SshKeyFile.Open(keyFile, "");
-                    if (key is null)
-                    {
-                        _askPassword.Value = SelectedCredential is not null;
-                        _needsPassphrase.Value = true;
-                        Refuse("这个密钥需要口令");
-                        return;
-                    }
+                    _askPassword.Value = SelectedCredential is not null;
+                    _needsPassphrase.Value = true;
+                    Refuse("这个密钥需要口令");
+                    return;
                 }
             }
+            jump = ResolveJump(profile);
             if (SelectedCredential is { } completed && _askPassword.Value) _vault.Save(completed, password);
             profile = Remember(profile);
         }
@@ -326,7 +328,7 @@ public partial class MainPage
         Store(profile);
         string error = _error.Value;
 
-        var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain, keyFile), host, dispatcher, _trust);
+        var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain, keyFile), host, dispatcher, _trust, jump);
         tab.Ended += Close;
         ClosePanel(); // 密码已交给标签
         _error.Value = error;
@@ -357,6 +359,7 @@ public partial class MainPage
     {
         if (ReferenceEquals(_active.Value, tab)) return;
         if (_active.Value is { } previous) previous.IsActive = false;
+        if (tab != _active.Value && _searching.Value) CloseSearch();
         _active.Value = tab;
         _showBar.Value = false;
         if (tab is not null) tab.IsActive = true;

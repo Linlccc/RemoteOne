@@ -12,7 +12,7 @@ namespace RemoteOne;
 /// 公开成员只在界面线程上使用。
 /// </summary>
 internal sealed class SessionTab(
-    ConnectionProfile profile, Credentials credentials, UIHost host, IDispatcher dispatcher, CertificateTrustStore trust)
+    ConnectionProfile profile, Credentials credentials, UIHost host, IDispatcher dispatcher, CertificateTrustStore trust, SshTarget? jump = null)
 {
     static readonly int[] RetrySeconds = [1, 2, 5, 10, 15, 30];
 
@@ -20,6 +20,7 @@ internal sealed class SessionTab(
     static readonly TimeSpan StableTime = TimeSpan.FromMinutes(1);
 
     readonly State<RemoteSession?> _session = new(null);
+    readonly State<FileBrowser?> _files = new(null);
     readonly State<CertificatePrompt?> _prompt = new(null);
     readonly State<string> _status = new(""), _error = new(""), _retry = new("");
     CancellationTokenSource? _stop;
@@ -27,7 +28,8 @@ internal sealed class SessionTab(
     ClipboardTextSync? _textSync;
     Timer? _retryTimer;
     int _attempt, _width, _height;
-    bool _hasConnected, _isActive;
+    string? _filesPath;
+    bool _hasConnected, _isActive, _wantsFiles;
 
     public ConnectionProfile Profile => profile;
     public string Password => credentials.Password;
@@ -37,6 +39,31 @@ internal sealed class SessionTab(
 
     /// <summary>命令行会话的屏幕内容；其他协议为 null。</summary>
     public Terminal? Terminal { get; private set; }
+
+    /// <summary>SSH 会话的文件面板，没有打开时为 null。</summary>
+    public FileBrowser? Files => _files.Value;
+
+    public void ToggleFiles()
+    {
+        _wantsFiles = Files is null;
+        if (_wantsFiles) OpenFiles();
+        else CloseFiles();
+    }
+
+    void OpenFiles()
+    {
+        if (Files is not null || Session is not SshSession ssh) return;
+        var files = _files.Value = new FileBrowser(ssh, dispatcher.Post);
+        files.Open(_filesPath);
+    }
+
+    void CloseFiles()
+    {
+        if (Files is not { } files) return;
+        if (files.IsReady) _filesPath = files.Path;
+        files.Dispose();
+        _files.Value = null;
+    }
 
     public CertificatePrompt? Prompt => _prompt.Value;
     public string Error => _error.Value;
@@ -110,7 +137,7 @@ internal sealed class SessionTab(
         }
         else if (profile.Protocol == RemoteProtocol.Ssh)
         {
-            session = new SshSession(profile.Host, profile.Port, credentials, identity);
+            session = new SshSession(new SshTarget(profile.Host, profile.Port, credentials, jump), identity, profile.Forwards);
         }
         else
         {
@@ -129,6 +156,7 @@ internal sealed class SessionTab(
             {
                 _hasConnected = true;
                 _status.Value = "";
+                if (_wantsFiles) OpenFiles(); // 重连后照原样打开
             });
         };
         _error.Value = "";
@@ -147,6 +175,7 @@ internal sealed class SessionTab(
             if (rdpClipboard is not null) _ = ReleaseAsync(rdpClipboard, host);
             AnswerPrompt(false);
             (_stop, _textSync) = (null, null);
+            CloseFiles();
             _session.Value = null;
             Terminal = null;
             terminal?.Dispose();

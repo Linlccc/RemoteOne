@@ -40,8 +40,24 @@ public sealed class Terminal : IDisposable
     public void Resize(int columns, int rows)
     {
         if (_disposed) return;
+        KeepTextInPlace(Screen.Rows - rows);
         Screen.Resize(columns, rows);
         Session.Resize(columns, rows);
+    }
+
+    /// <summary>
+    /// 行数变少时，AwAUI.Arc.Terminal 0.3.11 总是把最上面的几行推进回滚区，哪怕下面都是空行，刚登录看到的内容就这样不见了。
+    /// 所以先把底部的空行挪到最上面，让它推走的是空行。
+    /// </summary>
+    void KeepTextInPlace(int removed)
+    {
+        if (removed <= 0 || Screen.IsAlternateScreen) return;
+        var frame = Screen.CaptureFrame();
+        if (!frame.Scrollbar.IsAtBottom) return;
+        int last = frame.Rows.Length - 1;
+        while (last > frame.Cursor.Row && string.IsNullOrWhiteSpace(frame.Rows[last].GetPlainText())) last--;
+        int blank = Math.Min(removed, frame.Rows.Length - 1 - last);
+        if (blank > 0) Screen.Feed($"\e[{blank}T\e[{blank}B"); // 整屏下移，光标跟着
     }
 
     void Post()

@@ -6,19 +6,23 @@ using RemoteOne.Core;
 namespace RemoteOne;
 
 /// <summary>显示一个 <see cref="Terminal"/> 并转发输入。换会话时由父组件用 key 重建。</summary>
-public sealed partial class TerminalScreen(Terminal terminal, Action<TerminalScreen>? mounted = null) : Component
+/// <param name="shortcut">先看看是不是程序自己的快捷键，返回 true 时不发给远端。</param>
+public sealed partial class TerminalScreen(
+    Terminal terminal, State<int> fontSize, Action<TerminalScreen>? mounted = null, Func<KeyEvent, bool>? shortcut = null) : Component
 {
     // 各系统自带的等宽字体，用找到的第一个
     const string Fonts = "ui-monospace, SFMono-Regular, Menlo, Cascadia Mono, Consolas, DejaVu Sans Mono, Liberation Mono, monospace";
 
+    TerminalView? _view;
+
     // 控件的外框靠 Arc 主题的类撑开。那套主题会改动整个界面的样式，所以不注册它，直接写在这里
-    readonly TerminalView _view = new()
+    TerminalView CreateView() => new()
     {
         Backend = terminal.Screen,
         FillContainer = true,
         ShowBorder = false,
         FontFamily = Fonts,
-        FontSize = 14,
+        FontSize = fontSize.Value,
         ForwardBackendOutput = true,
         AllowOsc52ClipboardWrite = false, // 远端程序不能悄悄改写本机剪贴板
         OnData = terminal.Session.Write,
@@ -26,24 +30,34 @@ public sealed partial class TerminalScreen(Terminal terminal, Action<TerminalScr
         Rest = new() { ["style"] = "display:flex; flex-direction:column; width:100%; height:100%; min-width:0; min-height:0; overflow:hidden" },
     };
 
-    protected override Node Build() => new Div
+    protected override Node Build()
     {
-        Style = "width:100%; height:100%",
-        OnKeyDownCapture = PassSpace,
-        Children = [_view],
-    };
+        var view = CreateView();
+        _view ??= view; // 之后再创建的只是用来更新属性，显示着的一直是第一个
+        return new Div
+        {
+            Style = "width:100%; height:100%",
+            OnKeyDownCapture = FilterKey,
+            Children = [view],
+        };
+    }
 
     /// <summary>
     /// AwAUI.Arc.Terminal 0.3.11 会把空格标记成已处理却不发送，系统也就不再把它当文字提交，结果空格全部丢失。
     /// 不让控件看到这个按键，空格就和其他字符走一样的路。
     /// </summary>
-    static void PassSpace(KeyEvent e)
+    void FilterKey(KeyEvent e)
     {
-        if (e.Key == " " && (e.Modifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) == 0) e.StopPropagation();
+        if (shortcut?.Invoke(e) == true)
+        {
+            e.PreventDefault();
+            e.StopPropagation();
+        }
+        else if (e.Key == " " && (e.Modifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta)) == 0) e.StopPropagation();
     }
 
     /// <summary>让键盘输入回到远端。</summary>
-    public void Focus() => _view.FocusTerminal();
+    public void Focus() => _view?.FocusTerminal();
 
     protected override void OnMount()
     {

@@ -1,6 +1,7 @@
 using AwAUI.Platform;
 using AwAUI.UI;
 using RemoteOne.Core;
+using RemoteOne.Core.Ssh;
 
 namespace RemoteOne;
 
@@ -44,11 +45,12 @@ public sealed partial class MainPage
         _macAddress.Value = profile.MacAddress;
         _desktopSize.Value = (profile.DesktopWidth, profile.DesktopHeight);
         _message.Value = "";
+        EditSsh(profile);
     }
 
     ConnectionProfile ReadOptions(ConnectionProfile profile)
     {
-        bool rdp = profile.Protocol == RemoteProtocol.Rdp, vnc = profile.Protocol == RemoteProtocol.Vnc;
+        bool rdp = profile.Protocol == RemoteProtocol.Rdp, vnc = profile.Protocol == RemoteProtocol.Vnc, ssh = profile.Protocol == RemoteProtocol.Ssh;
         return profile with
         {
             TransferFiles = rdp && _transferFiles.Value,
@@ -62,12 +64,18 @@ public sealed partial class MainPage
             ViewOnly = (rdp || vnc) && _viewOnly.Value,
             CommandAsControl = _commandAsControl.Value,
             AutoReconnect = _autoReconnect.Value,
+            JumpId = ssh ? _jumpId.Value : null,
+            Forwards = ssh ? _forwards.Value : [],
             MacAddress = _macAddress.Value.Trim(),
         };
     }
 
-    string PasswordLabel => _protocol.Value == RemoteProtocol.Ssh && (SelectedCredential?.KeyFile ?? _keyFile.Value.Trim()).Length > 0
-        ? "密钥口令（没有可留空）" : "密码";
+    string PasswordLabel => _protocol.Value != RemoteProtocol.Ssh ? "密码" : (SelectedCredential?.KeyFile ?? _keyFile.Value.Trim()) switch
+    {
+        "" => "密码",
+        var key when SshAgent.IsAgent(key) => "密码（用 ssh-agent 时不填）",
+        _ => "密钥口令（没有可留空）",
+    };
 
     /// <summary>常用尺寸；当前连接用了别的（例如从 .rdp 导入）时也列出来。</summary>
     List<(int Width, int Height)> DesktopSizes =>

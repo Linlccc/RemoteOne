@@ -40,7 +40,7 @@ public sealed class InputAndStoreTests : IDisposable
         Assert.Empty(store.Load());
         var profile = new ConnectionProfile { Name = "办公室", Protocol = RemoteProtocol.Vnc, Host = "h", Port = 5901, Username = "u" };
         store.Save([profile]);
-        Assert.Equal([profile], store.Load());
+        Assert.Equivalent(new[] { profile }, store.Load(), strict: true);
     }
 
     [Fact]

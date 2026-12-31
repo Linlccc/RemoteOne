@@ -20,7 +20,8 @@ public sealed class TerminalScreenTests : IDisposable
         public ConcurrentQueue<byte[]> Written { get; } = new();
         public (int Columns, int Rows) Size { get; private set; }
         public override void Write(byte[] input) => Written.Enqueue(input);
-        public override void Resize(int columns, int rows) => Size = (columns, rows);
+        public List<(int Columns, int Rows)> Sizes { get; } = [];
+        public override void Resize(int columns, int rows) => Sizes.Add(Size = (columns, rows));
         protected override Task RunCoreAsync(CancellationToken cancellationToken) => Task.CompletedTask;
         public void Show(string text) => _ = ReceiveAsync(Encoding.UTF8.GetBytes(text), default);
         public string Sent()
@@ -36,6 +37,7 @@ public sealed class TerminalScreenTests : IDisposable
         protected override Node CreateMainView() => view;
     }
 
+    readonly State<int> _fontSize = new(14);
     readonly HeadlessPlatform _platform = new() { DefaultScale = 1 };
     readonly SoftwareRenderBackend _renderer = new();
     readonly ManualUIClock _clock = new();
@@ -52,7 +54,7 @@ public sealed class TerminalScreenTests : IDisposable
         {
             HostConfiguring = host => { host.Root.Clock = _clock; host.UseFluentTheme(); },
         };
-        _app = lifetime.Attach(new TestApp(new TerminalScreen(_terminal)));
+        _app = lifetime.Attach(new TestApp(new TerminalScreen(_terminal, _fontSize)));
         Frames();
         _session.Sent();
     }
@@ -78,6 +80,26 @@ public sealed class TerminalScreenTests : IDisposable
         _window.Resize(new Size(800, 300), 1);
         Frames();
         Assert.InRange(_session.Size.Rows, 8, rows - 5);
+    }
+
+    /// <summary>行数变少时下面还有空行，不能把上面的内容推走。</summary>
+    [Fact]
+    public void Shrinking_keeps_the_text_in_place()
+    {
+        _session.Show("one\r\ntwo\r\nthree\r\nfour\r\nfive\r\n");
+        Frames(20);
+        Assert.StartsWith("one", _terminal.Screen.CaptureFrame().Rows[0].GetPlainText());
+        _session.Sizes.Clear();
+        _fontSize.Value = 17;
+        Frames(20);
+        Assert.True(_session.Sizes.TrueForAll(s => s.Rows > 10), string.Join(' ', _session.Sizes));
+        Assert.StartsWith("one", _terminal.Screen.CaptureFrame().Rows[0].GetPlainText());
+        Assert.InRange(_session.Size.Columns, 60, 90);
+        _window.Resize(new Size(800, 200), 1);
+        Frames();
+        var frame = _terminal.Screen.CaptureFrame();
+        Assert.StartsWith("one", frame.Rows[0].GetPlainText());
+        Assert.Equal(5, frame.Cursor.Row); // 光标还在最后一行文字的下面
     }
 
     [Fact]

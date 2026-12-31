@@ -51,6 +51,9 @@ public sealed class ProfileStore(string path)
 public sealed record ViewSettings
 {
     public List<string> CollapsedGroups { get; init; } = [];
+
+    /// <summary>命令行的字号，0 表示默认。</summary>
+    public int TerminalFontSize { get; init; }
 }
 
 /// <summary>只影响显示，读写失败都不打扰用户。</summary>
