@@ -1,0 +1,159 @@
+<div id="files" class="@(_isDropTarget.Value ? "files drop" : "files")" @ondragenter="DragOver" @ondragover="DragOver" @ondragleave="_ => _isDropTarget.Value = false" @ondrop="Drop">
+    <div class="files-head">
+        <AwAUI.UI.Button id="files-up" class="icon-button" aria-label="上一级" disabled="@(!Browser.IsReady || Browser.Path == "/")" @onclick="Browser.Up"><Icon Document="@Icons.Up" Size="16px" /></AwAUI.UI.Button>
+        <input id="files-path" class="input grow" aria-label="当前文件夹" @bind="Address" @onsubmit="() => Browser.Go(_address.Value)" />
+        <AwAUI.UI.Button id="files-refresh" class="icon-button" aria-label="刷新" disabled="@(!Browser.IsReady)" @onclick="Browser.Refresh"><Icon Document="@Icons.Refresh" Size="15px" /></AwAUI.UI.Button>
+        <AwAUI.UI.Button id="files-close" class="icon-button" aria-label="关闭文件面板" @onclick="() => OnClose?.Invoke()"><Icon Document="@Icons.Close" Size="16px" /></AwAUI.UI.Button>
+    </div>
+    @if (Browser.IsReady)
+    {
+        <div class="files-tools">
+            <AwAUI.UI.Button id="files-upload" class="file-tool" @onclick="PickFiles">上传文件</AwAUI.UI.Button>
+            <AwAUI.UI.Button id="files-upload-folder" class="file-tool" @onclick="PickFolder">上传文件夹</AwAUI.UI.Button>
+            <AwAUI.UI.Button id="files-new-folder" class="file-tool" @onclick="() => StartNaming(Naming.Folder)">新建文件夹</AwAUI.UI.Button>
+            @if (Browser.Selection.Count > 0)
+            {
+                <AwAUI.UI.Button id="files-download" class="file-tool" @onclick="Download">下载</AwAUI.UI.Button>
+                @if (Browser.Selection.Count == 1)
+                {
+                    <AwAUI.UI.Button id="files-rename" class="file-tool" @onclick="() => StartNaming(Naming.Rename)">改名</AwAUI.UI.Button>
+                }
+                <AwAUI.UI.Button id="files-delete" class="file-tool danger-text" @onclick="() => { Reset(); _deleting.Value = Browser.Selection; }">删除</AwAUI.UI.Button>
+            }
+        </div>
+        @if (_naming.Value != Naming.None)
+        {
+            <div class="files-row">
+                <input id="files-name" class="input grow" aria-label="@(_naming.Value == Naming.Rename ? "新名称" : "文件夹名称")" placeholder="@(_naming.Value == Naming.Rename ? "新名称" : "文件夹名称")" @bind="_name" @onsubmit="FinishNaming" />
+                <Button id="files-name-ok" IsAccent="true" @onclick="FinishNaming">@(_naming.Value == Naming.Rename ? "改名" : "新建")</Button>
+            </div>
+        }
+        @if (_deleting.Value is { } deleting)
+        {
+            <div class="files-ask">
+                <text class="notice">@((deleting.Count == 1 ? $"删除“{deleting[0].Name}”？" : $"删除选中的 {deleting.Count} 项？") + (deleting.Exists(f => f.IsDirectory && !f.IsLink) ? "文件夹里的内容会一起删除，" : "") + "删除后无法恢复。")</text>
+                <div class="row end">
+                    <Button id="files-delete-cancel" @onclick="Reset">取消</Button>
+                    <AwAUI.UI.Button id="files-delete-ok" class="danger-button" @onclick="Delete">确认删除</AwAUI.UI.Button>
+                </div>
+            </div>
+        }
+        @if (Browser.UploadQuestion is { } question)
+        {
+            <div class="files-ask">
+                <text id="files-overwrite" class="notice">@question</text>
+                <div class="row end">
+                    <Button id="files-overwrite-cancel" @onclick="() => Browser.AnswerUpload(false)">取消</Button>
+                    <Button id="files-overwrite-ok" IsAccent="true" @onclick="() => Browser.AnswerUpload(true)">覆盖</Button>
+                </div>
+            </div>
+        }
+        <div class="files-row">
+            <input id="files-filter" class="input grow" aria-label="筛选" placeholder="筛选当前文件夹" value="@Browser.Filter" @oninput="e => Browser.Filter = e.Value" />
+        </div>
+    }
+    @if (Browser.Error.Length > 0)
+    {
+        <text id="files-error" class="error files-text">@Browser.Error</text>
+    }
+    <div class="files-list">
+        @if (!Browser.IsReady && Browser.IsBusy)
+        {
+            <text class="muted files-text">正在连接…</text>
+        }
+        @foreach (var file in Browser.Matches.Take(FileBrowser.MaxShown))
+        {
+            <AwAUI.UI.Button @key="file.Path" id="@($"file-{file.Name}")" class="@(Browser.IsSelected(file) ? "file selected" : "file")" @onclick="e => Click(file, e.Modifiers)" @ondoubleclick="_ => Open(file)">
+                <Icon Document="@(file.IsDirectory ? Icons.Folder : Icons.File)" Size="17px" />
+                <div class="file-text">
+                    <text class="file-name">@file.Name</text>
+                    <text class="file-detail">@Detail(file)</text>
+                </div>
+            </AwAUI.UI.Button>
+        }
+        @if (Browser.Matches.Count > FileBrowser.MaxShown)
+        {
+            <text class="muted files-text">@($"还有 {Browser.Matches.Count - FileBrowser.MaxShown} 项没有显示，请在上面筛选")</text>
+        }
+        else if (Browser.IsReady && Browser.Matches.Count == 0)
+        {
+            <text class="muted files-text">@(Browser.Filter.Length > 0 ? "没有符合的文件" : "空文件夹。可以把文件拖到这里上传。")</text>
+        }
+    </div>
+    @if (Browser.Transfers.Count > 0)
+    {
+        <div class="transfers">
+            <div class="row">
+                <text class="transfers-title grow">传输</text>
+                @if (Browser.HasFinished)
+                {
+                    <AwAUI.UI.Button id="transfers-clear" class="file-tool" @onclick="Browser.ClearFinished">清除已完成</AwAUI.UI.Button>
+                }
+            </div>
+            <div class="transfers-list">
+                @foreach (var transfer in Browser.Transfers)
+                {
+                    <div @key="transfer" class="transfer">
+                        <Icon Document="@(transfer.IsUpload ? Icons.Export : Icons.Import)" Size="15px" />
+                        <div class="file-text">
+                            <text class="file-name">@transfer.Name</text>
+                            @if (!transfer.IsFinished)
+                            {
+                                <div class="bar"><div class="bar-fill" style="@($"width:{(transfer.Fraction * 100).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)}%")"></div></div>
+                            }
+                            <text class="@(transfer.IsFailed ? "file-detail failed" : "file-detail")">@Detail(transfer)</text>
+                        </div>
+                        @if (!transfer.IsFinished)
+                        {
+                            <AwAUI.UI.Button id="@($"cancel-{transfer.Name}")" class="mini" aria-label="@($"取消 {transfer.Name}")" @onclick="() => Browser.Cancel(transfer)"><Icon Document="@Icons.Close" Size="13px" /></AwAUI.UI.Button>
+                        }
+                    </div>
+                }
+            </div>
+        </div>
+    }
+</div>
+
+<style>
+    /* 样式只在各自的组件里有效，下面这些和主页的一致 */
+    .muted { font-size: 12px; color: var(--aw-text-muted); }
+    .grow { flex: 1; min-width: 0; }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .row.end { justify-content: flex-end; }
+    .notice { font-size: 13px; color: var(--aw-warning); }
+    .error { font-size: 13px; color: var(--aw-danger); }
+    .icon-button { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 32px; padding: 0; border: none; border-radius: 6px; background-color: transparent; color: var(--aw-text-muted); }
+    .icon-button:hover { background-color: var(--aw-control-pressed); color: var(--aw-text); }
+    .mini { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: none; border-radius: 5px; background-color: transparent; color: var(--aw-text-muted); }
+    .mini:hover { background-color: var(--aw-control-pressed); color: var(--aw-text); }
+    .input { width: 100%; min-width: 0; box-sizing: border-box; height: 34px; padding: 0 10px; font-size: 14px; border: 1px solid var(--aw-control-edge); border-radius: 6px; background-color: var(--aw-control); color: var(--aw-text); }
+    .input::placeholder { color: var(--aw-text-muted); }
+    .input:focus { border-color: var(--aw-accent); }
+    .danger-button { height: 32px; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; background-color: transparent; color: var(--aw-danger); font-size: 14px; }
+    .danger-button:hover { border-color: var(--aw-danger); }
+
+    .files { display: flex; flex-direction: column; flex-shrink: 0; width: 380px; max-width: 60%; min-height: 0; box-sizing: border-box; background-color: var(--aw-bg); color: var(--aw-text); border-left: 1px solid var(--aw-border); }
+    .files.drop { border-left: 3px solid var(--aw-accent); background-color: var(--aw-surface); }
+    .files-head { display: flex; align-items: center; gap: 4px; flex-shrink: 0; padding: 8px 8px 6px 8px; }
+    .files-tools { display: flex; flex-wrap: wrap; gap: 4px; flex-shrink: 0; padding: 0 8px 8px 8px; }
+    .file-tool { height: 28px; padding: 0 9px; border: none; border-radius: 5px; background-color: var(--aw-control-pressed); color: var(--aw-text); font-size: 12px; }
+    .file-tool:hover { color: var(--aw-accent); }
+    .file-tool.danger-text { color: var(--aw-danger); }
+    .files-row { display: flex; gap: 8px; align-items: center; flex-shrink: 0; padding: 0 8px 8px 8px; }
+    .files-ask { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; margin: 0 8px 8px 8px; padding: 10px 12px; border: 1px solid var(--aw-border); border-radius: 6px; background-color: var(--aw-surface); }
+    .files-text { flex-shrink: 0; padding: 4px 14px 8px 14px; }
+    .files-list { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 6px 6px; }
+    .file { display: flex; align-items: center; gap: 10px; flex-shrink: 0; height: 42px; padding: 0 8px; border: none; border-radius: 6px; background-color: transparent; color: var(--aw-text); text-align: left; }
+    .file:hover { background-color: var(--aw-control-pressed); }
+    .file.selected { background-color: rgba(0, 120, 212, 0.22); }
+    .file-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+    .file-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-detail { font-size: 11px; color: var(--aw-text-muted); }
+    .file-detail.failed { color: var(--aw-danger); }
+    .transfers { display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; padding: 8px 8px 8px 14px; border-top: 1px solid var(--aw-border); background-color: var(--aw-surface); }
+    .transfers-title { font-size: 12px; font-weight: 600; }
+    .transfers-list { display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; }
+    .transfer { display: flex; align-items: center; gap: 10px; flex-shrink: 0; min-height: 34px; }
+    .bar { width: 100%; height: 4px; border-radius: 2px; background-color: var(--aw-control-pressed); overflow: hidden; }
+    .bar-fill { height: 4px; border-radius: 2px; background-color: var(--aw-accent); }
+</style>

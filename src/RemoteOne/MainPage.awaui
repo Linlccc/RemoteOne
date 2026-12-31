@@ -46,6 +46,25 @@
                         </AwAUI.UI.Button>
                     </ToolTip>
                 }
+                @if (_active.Value!.Terminal is not null)
+                {
+                    <ToolTip Content="@("文件")" Side="@Side.Bottom">
+                        <AwAUI.UI.Button id="toggle-files" class="@(_active.Value!.Files is null ? "icon-button" : "icon-button on")" aria-label="文件" disabled="@(_active.Value!.Status.Length > 0)" @onclick="_active.Value!.ToggleFiles">
+                            <Icon Document="@Icons.Folder" Size="17px" />
+                        </AwAUI.UI.Button>
+                    </ToolTip>
+                    <ToolTip Content="@(OperatingSystem.IsMacOS() ? "查找（⌘F）" : "查找（Ctrl+Shift+F）")" Side="@Side.Bottom">
+                        <AwAUI.UI.Button id="terminal-search" class="@(_searching.Value ? "icon-button on" : "icon-button")" aria-label="查找" @onclick="() => { if (_searching.Value) CloseSearch(); else OpenSearch(); }">
+                            <Icon Document="@Icons.Search" Size="16px" />
+                        </AwAUI.UI.Button>
+                    </ToolTip>
+                    <ToolTip Content="@(OperatingSystem.IsMacOS() ? "缩小文字（⌘-）" : "缩小文字（Ctrl+-）")" Side="@Side.Bottom">
+                        <AwAUI.UI.Button id="font-smaller" class="icon-button" aria-label="缩小文字" @onclick="() => SetFontSize(_fontSize.Value - 1)"><text class="font-small">A</text></AwAUI.UI.Button>
+                    </ToolTip>
+                    <ToolTip Content="@(OperatingSystem.IsMacOS() ? "放大文字（⌘+）" : "放大文字（Ctrl++）")" Side="@Side.Bottom">
+                        <AwAUI.UI.Button id="font-larger" class="icon-button" aria-label="放大文字" @onclick="() => SetFontSize(_fontSize.Value + 1)"><text class="font-large">A</text></AwAUI.UI.Button>
+                    </ToolTip>
+                }
                 <ToolTip Content="@(_fullScreen.Value ? "退出全屏" : "全屏")" Side="@Side.Bottom">
                     <AwAUI.UI.Button id="fullscreen" class="icon-button" aria-label="@(_fullScreen.Value ? "退出全屏" : "全屏")" @onclick="ToggleFullScreen">
                         <Icon Document="@(_fullScreen.Value ? Icons.ExitFullScreen : Icons.FullScreen)" Size="16px" />
@@ -66,7 +85,27 @@
             {
                 @if (active.Terminal is { } terminal)
                 {
-                    @(new TerminalScreen(terminal, screen => _focusScreen = screen.Focus) { Key = session })
+                    <div class="terminal">
+                        @(new TerminalScreen(terminal, _fontSize, screen => _focusScreen = screen.Focus, TerminalShortcut) { Key = session })
+                        @if (_searching.Value)
+                        {
+                            <div class="@(IsImmersive && _showBar.Value ? "finder lowered" : "finder")" @onkeydown="SearchKey">
+                                <FocusScope OnMountAutoFocus="@(e => FocusField(e, "terminal-search-text"))">
+                                <div class="row">
+                                    <input id="terminal-search-text" class="input finder-text" aria-label="查找" placeholder="查找" value="@_terminalSearch.Value" @oninput="e => SearchTerminal(e.Value)" />
+                                    <text id="terminal-search-count" class="muted finder-count">@SearchCount(terminal)</text>
+                                    <AwAUI.UI.Button id="search-previous" class="mini" aria-label="上一个" @onclick="() => NextResult(false)"><Icon Document="@Icons.Hide" Size="15px" /></AwAUI.UI.Button>
+                                    <AwAUI.UI.Button id="search-next" class="mini" aria-label="下一个" @onclick="() => NextResult(true)"><Icon Document="@Icons.Expanded" Size="15px" /></AwAUI.UI.Button>
+                                    <AwAUI.UI.Button id="search-close" class="mini" aria-label="关闭查找" @onclick="CloseSearch"><Icon Document="@Icons.Close" Size="14px" /></AwAUI.UI.Button>
+                                </div>
+                                </FocusScope>
+                            </div>
+                        }
+                    </div>
+                    @if (active.Files is { } browser)
+                    {
+                        <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" />
+                    }
                 }
                 @if (session is DesktopSession desktop)
                 {
@@ -641,6 +680,37 @@
                                         <input id="kerberos-kdc" class="input" @bind="_kerberosKdc" placeholder="dc.example.com" @onsubmit="Connect" />
                                     </div>
                                 }
+                                @if (_protocol.Value == RemoteProtocol.Ssh)
+                                {
+                                    <div class="field">
+                                        <text class="label">跳板机（先登录它，再由它去连这台）</text>
+                                        <ComboBox id="jump" aria-label="跳板机" ItemsSource="@JumpChoices" SelectedIndex="@JumpIndex" SelectedIndexChanged="@(index => SelectJump(index))" />
+                                    </div>
+                                    <div class="field">
+                                        <text class="label">端口转发</text>
+                                        @foreach (var forward in _forwards.Value)
+                                        {
+                                            <div @key="forward" class="forward">
+                                                <text class="grow">@forward.ToString()</text>
+                                                <AwAUI.UI.Button id="@($"forward-remove-{forward.ListenPort}")" class="mini" aria-label="@($"删除 {forward}")" @onclick="() => RemoveForward(forward)"><Icon Document="@Icons.Close" Size="13px" /></AwAUI.UI.Button>
+                                            </div>
+                                        }
+                                        <div class="segments">
+                                            <AwAUI.UI.Button id="forward-local" class="@(_forwardKind.Value == PortForwardKind.Local ? "segment on" : "segment")" @onclick="() => _forwardKind.Value = PortForwardKind.Local">本机 → 服务器</AwAUI.UI.Button>
+                                            <AwAUI.UI.Button id="forward-remote" class="@(_forwardKind.Value == PortForwardKind.Remote ? "segment on" : "segment")" @onclick="() => _forwardKind.Value = PortForwardKind.Remote">服务器 → 本机</AwAUI.UI.Button>
+                                            <AwAUI.UI.Button id="forward-dynamic" class="@(_forwardKind.Value == PortForwardKind.Dynamic ? "segment on" : "segment")" @onclick="() => _forwardKind.Value = PortForwardKind.Dynamic">SOCKS 代理</AwAUI.UI.Button>
+                                        </div>
+                                        <div class="row">
+                                            <input id="forward-listen" class="@(_forwardKind.Value == PortForwardKind.Dynamic ? "input grow" : "input listen")" aria-label="监听的端口" placeholder="端口" @bind="_forwardListen" @onsubmit="() => AddForward()" />
+                                            @if (_forwardKind.Value != PortForwardKind.Dynamic)
+                                            {
+                                                <input id="forward-target" class="input grow" aria-label="目标" placeholder="目标，如 192.168.1.5:80" @bind="_forwardTarget" @onsubmit="() => AddForward()" />
+                                            }
+                                            <Button id="forward-add" @onclick="() => AddForward()">添加</Button>
+                                        </div>
+                                        <text class="muted">@ForwardHint</text>
+                                    </div>
+                                }
                                 <div class="field">
                                     <text class="label">网卡地址（用于网络唤醒，可选）</text>
                                     <div class="row">
@@ -723,6 +793,14 @@
     .dot.off { background-color: var(--aw-danger); }
 
     .screen { position: relative; display: flex; flex: 1; min-height: 0; width: 100%; background-color: #000000; }
+    .terminal { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
+    .finder { position: absolute; width: 370px; right: 18px; top: 10px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); color: var(--aw-text); }
+    .finder.lowered { top: 54px; }
+    .finder-text { flex: 1; height: 28px; }
+    .finder-count { flex-shrink: 0; white-space: nowrap; }
+    .font-small { font-size: 12px; font-weight: 600; }
+    .font-large { font-size: 17px; font-weight: 600; }
+    .forward { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 10px; border-radius: 6px; background-color: var(--aw-control-pressed); font-size: 13px; }
     .keys { position: absolute; right: 12px; top: 12px; display: flex; flex-direction: column; gap: 2px; padding: 6px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); }
     .keys.lowered { top: 56px; }
     .key { height: 32px; padding: 0 14px; border: none; border-radius: 5px; background-color: transparent; color: var(--aw-text); font-size: 13px; text-align: left; }
@@ -791,6 +869,7 @@
     .input { width: 100%; min-width: 0; box-sizing: border-box; height: 34px; padding: 0 10px; font-size: 14px; border: 1px solid var(--aw-control-edge); border-radius: 6px; background-color: var(--aw-control); color: var(--aw-text); }
     .input::placeholder { color: var(--aw-text-muted); }
     .input:focus { border-color: var(--aw-accent); }
+    .listen { width: 92px; flex-shrink: 0; }
     .chips { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip { height: 26px; padding: 0 11px; border: 1px solid var(--aw-control-edge); border-radius: 13px; background-color: transparent; font-size: 12px; color: var(--aw-text); }
     .chip:hover { background-color: var(--aw-control-pressed); }

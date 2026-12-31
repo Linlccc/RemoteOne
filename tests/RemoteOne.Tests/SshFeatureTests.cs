@@ -1,0 +1,309 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using RemoteOne.Core;
+using RemoteOne.Core.Ssh;
+
+namespace RemoteOne.Tests;
+
+/// <summary>跳板机、ssh-agent、端口转发和文件传输，都用真实的 sshd。</summary>
+public sealed class SshFeatureTests : IDisposable
+{
+    readonly string _directory = Directory.CreateTempSubdirectory("remoteone").FullName;
+    readonly CancellationTokenSource _stop = new();
+    readonly List<CertificatePrompt> _prompts = [];
+    readonly StringBuilder _output = new();
+    readonly ServerIdentity _identity;
+
+    public SshFeatureTests() => _identity = new(new(Path.Combine(_directory, "trust.json")), p => { _prompts.Add(p); return Task.FromResult(true); });
+
+    public void Dispose()
+    {
+        _stop.Cancel();
+        Directory.Delete(_directory, recursive: true);
+    }
+
+    static SshTarget Target(LocalSshd server, SshTarget? jump = null, string? keyFile = null) =>
+        new("127.0.0.1", server.Port, new(Environment.UserName, "", KeyFile: keyFile ?? server.PathOf("ed25519")), jump);
+
+    async Task<Task> Start(SshSession session)
+    {
+        var run = session.RunAsync(_stop.Token);
+        await Until(session, run, "ready> ");
+        return run;
+    }
+
+    async Task Until(SshSession session, Task run, string text)
+    {
+        var watch = Stopwatch.StartNew();
+        while (!_output.ToString().Contains(text))
+        {
+            while (session.TryRead(out byte[] output)) _output.Append(Encoding.UTF8.GetString(output));
+            if (run.IsCompleted) await run;
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), $"没有等到“{text}”：{_output}");
+            await Task.Delay(10);
+        }
+    }
+
+    // ---------------------------------------------------------------- 跳板机
+
+    [SshdFact]
+    public async Task Goes_through_jump_hosts_and_checks_every_host_key()
+    {
+        using LocalSshd first = new(), second = new(), last = new();
+        var session = new SshSession(Target(last, Target(second, Target(first))), _identity);
+        var run = await Start(session);
+        Assert.Equal([first.Fingerprint, second.Fingerprint, last.Fingerprint], _prompts.Select(p => p.Fingerprint));
+        Assert.Equal([$"127.0.0.1:{first.Port}", $"127.0.0.1:{second.Port}", $"127.0.0.1:{last.Port}"], _prompts.Select(p => p.Endpoint));
+        using (var files = await session.OpenFilesAsync(default)) Assert.NotEmpty(await files.ListAsync(files.Home));
+
+        first.DropConnections();
+        Assert.True((await Assert.ThrowsAsync<RemoteSessionException>(() => run.WaitAsync(TimeSpan.FromSeconds(10)))).IsNetworkFailure);
+    }
+
+    [SshdFact]
+    public async Task Says_which_hop_failed()
+    {
+        using LocalSshd jump = new(), last = new();
+        var wrongKey = await Assert.ThrowsAsync<RemoteSessionException>(() =>
+            new SshSession(Target(last, Target(jump, keyFile: jump.PathOf("stranger"))), _identity).RunAsync(default));
+        Assert.StartsWith("跳板机 127.0.0.1：登录失败", wrongKey.Message);
+        Assert.False(wrongKey.IsNetworkFailure);
+
+        var unreachable = await Assert.ThrowsAsync<RemoteSessionException>(() =>
+            new SshSession(new("127.0.0.1", FreePort(), new("someone", "secret"), Target(jump)), _identity).RunAsync(default));
+        Assert.StartsWith("跳板机连不上", unreachable.Message);
+        Assert.True(unreachable.IsNetworkFailure);
+    }
+
+    // ---------------------------------------------------------------- ssh-agent
+
+    [SshdFact]
+    public async Task Logs_in_with_keys_from_an_agent()
+    {
+        using var server = new LocalSshd();
+        string socket = Path.Combine(_directory, "agent");
+        using var agent = Process.Start(new ProcessStartInfo("ssh-agent", ["-D", "-a", socket]) { RedirectStandardOutput = true })!;
+        try
+        {
+            while (!File.Exists(socket)) await Task.Delay(20);
+            string keyFile = SshAgent.KeyFile + ":" + socket;
+            var empty = await Assert.ThrowsAsync<RemoteSessionException>(() => new SshSession(Target(server, keyFile: keyFile), _identity).RunAsync(default));
+            Assert.Contains("没有密钥", empty.Message);
+
+            foreach (string key in new[] { "rsa", "ecdsa", "ed25519" })
+            {
+                Add("-D");
+                Add(server.PathOf("stranger")); // 不认识的密钥排在前面也要继续试
+                Add(server.PathOf(key));
+                _output.Clear();
+                var session = new SshSession(Target(server, keyFile: keyFile), _identity);
+                var run = await Start(session);
+                session.Write("exit\r"u8.ToArray());
+                await run.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+        }
+        finally { agent.Kill(); }
+        var gone = await Assert.ThrowsAsync<RemoteSessionException>(() => new SshSession(Target(server, keyFile: SshAgent.KeyFile + ":" + socket + "x"), _identity).RunAsync(default));
+        Assert.Contains("无法使用 ssh-agent", gone.Message);
+
+        void Add(string argument)
+        {
+            using var add = Process.Start(new ProcessStartInfo("ssh-add", ["-q", argument]) { Environment = { ["SSH_AUTH_SOCK"] = socket } })!;
+            add.WaitForExit();
+            Assert.Equal(0, add.ExitCode);
+        }
+    }
+
+    // ---------------------------------------------------------------- 端口转发
+
+    static int FreePort()
+    {
+        using var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        return ((IPEndPoint)probe.LocalEndpoint).Port;
+    }
+
+    /// <summary>把收到的内容原样送回。</summary>
+    static TcpListener Echo()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                var client = await listener.AcceptTcpClientAsync();
+                _ = client.GetStream().CopyToAsync(client.GetStream());
+            }
+        });
+        return listener;
+    }
+
+    static async Task AssertEchoes(int port, byte[]? greeting = null, int answer = 0)
+    {
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+        stream.ReadTimeout = 5000;
+        byte[] buffer = new byte[64];
+        if (greeting is not null)
+        {
+            await stream.WriteAsync(new byte[] { 5, 1, 0 });
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, 2));
+            await stream.WriteAsync(greeting);
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, answer));
+            Assert.Equal(0, buffer[1]);
+        }
+        await stream.WriteAsync("hello"u8.ToArray());
+        await stream.ReadExactlyAsync(buffer.AsMemory(0, 5)).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("hello", Encoding.ASCII.GetString(buffer, 0, 5));
+    }
+
+    [SshdFact]
+    public async Task Forwards_ports_and_explains_the_ones_that_fail()
+    {
+        using var server = new LocalSshd();
+        using var echo = Echo();
+        int target = ((IPEndPoint)echo.LocalEndpoint).Port, local = FreePort(), remote = FreePort(), socks = FreePort();
+        var session = new SshSession(Target(server), _identity,
+        [
+            new(PortForwardKind.Local, target, "127.0.0.1", target), // 已被占用
+            new(PortForwardKind.Local, local, "127.0.0.1", target),
+            new(PortForwardKind.Remote, remote, "127.0.0.1", target),
+            new(PortForwardKind.Dynamic, socks),
+        ]);
+        var run = await Start(session);
+        Assert.Contains("端口已被占用", _output.ToString());
+        await AssertEchoes(local);
+        await AssertEchoes(remote);
+        await AssertEchoes(socks, [5, 1, 0, 1, 127, 0, 0, 1, (byte)(target >> 8), (byte)target], 10);
+
+        session.Write("exit\r"u8.ToArray());
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.ThrowsAnyAsync<SocketException>(() => AssertEchoes(local)); // 断开后不再监听
+    }
+
+    // ---------------------------------------------------------------- 文件
+
+    [SshdFact]
+    public async Task Transfers_files_and_folders_both_ways()
+    {
+        using var server = new LocalSshd();
+        var session = new SshSession(Target(server), _identity);
+        await Assert.ThrowsAsync<RemoteSessionException>(() => session.OpenFilesAsync(default));
+        await Start(session);
+        using var files = await session.OpenFilesAsync(default);
+
+        string source = Path.Combine(_directory, "资料"), sub = Path.Combine(source, "子目录"), saved = Path.Combine(_directory, "saved");
+        Directory.CreateDirectory(sub);
+        Directory.CreateDirectory(saved);
+        byte[] big = new byte[20_000_000];
+        new Random(1).NextBytes(big);
+        File.WriteAllBytes(Path.Combine(source, "big.bin"), big);
+        File.WriteAllText(Path.Combine(sub, "空 格.txt"), "hello");
+        File.WriteAllText(Path.Combine(source, "empty"), "");
+
+        long sent = 0, received = 0;
+        await files.CreateDirectoryAsync(SshFiles.Combine(files.Home, "remote"));
+        string remote = SshFiles.Combine(files.Home, "remote");
+        await files.UploadAsync(source, remote, n => Interlocked.Add(ref sent, n), default);
+        Assert.Equal(big.Length + 5, sent);
+        Assert.Equal(sent, SshFiles.LocalSize(source));
+
+        // 指向外面的链接：删除目录时不能跟着走
+        string outside = Path.Combine(server.PathOf("outside"));
+        Directory.CreateDirectory(outside);
+        File.WriteAllText(Path.Combine(outside, "keep"), "");
+        Directory.CreateSymbolicLink(Path.Combine(server.PathOf("remote"), "资料", "link"), outside);
+
+        File.CreateSymbolicLink(Path.Combine(server.PathOf("remote"), "资料", "broken"), outside + "/none");
+        using (var fifo = Process.Start("mkfifo", [Path.Combine(server.PathOf("remote"), "资料", "pipe")])) fifo.WaitForExit(); // 去读它会一直等下去
+
+        var folder = Assert.Single(await files.ListAsync(remote));
+        Assert.True(folder is { Name: "资料", IsDirectory: true });
+        var inside = await files.ListAsync(folder.Path);
+        Assert.Equal(["link", "子目录", "big.bin", "broken", "empty", "pipe"], inside.OrderBy(f => f.Name, StringComparer.Ordinal).OrderByDescending(f => f.IsDirectory).Select(f => f.Name));
+        Assert.True(inside.Single(f => f.Name == "link") is { IsDirectory: true, IsLink: true });
+
+        for (int i = 0; i < 2; i++) await files.DownloadAsync(folder, saved, n => Interlocked.Add(ref received, n), default);
+        Assert.Equal(sent * 2, received);
+        Assert.Equal(["资料", "资料 (2)"], Directory.GetFileSystemEntries(saved).Select(Path.GetFileName).Order());
+        Assert.Equal(big, File.ReadAllBytes(Path.Combine(saved, "资料", "big.bin")));
+        Assert.Equal("hello", File.ReadAllText(Path.Combine(saved, "资料 (2)", "子目录", "空 格.txt")));
+        Assert.Empty(Directory.GetFiles(saved, "*.part", SearchOption.AllDirectories));
+
+        await files.RenameAsync(inside.Single(f => f.Name == "empty"), SshFiles.Combine(folder.Path, "renamed"));
+        Assert.Contains("同名", (await Assert.ThrowsAsync<RemoteSessionException>(() =>
+            files.RenameAsync(inside.Single(f => f.Name == "link"), SshFiles.Combine(folder.Path, "big.bin")))).Message);
+        await files.RenameAsync(inside.Single(f => f.Name == "link"), SshFiles.Combine(folder.Path, "link2")); // 改的是链接自己的名字
+        Assert.True(Directory.Exists(outside));
+        await files.DeleteAsync(folder);
+        Assert.Empty(await files.ListAsync(remote));
+        Assert.True(File.Exists(Path.Combine(outside, "keep")));
+        Assert.Contains("不存在", (await Assert.ThrowsAsync<RemoteSessionException>(() => files.ListAsync(remote + "/none"))).Message);
+    }
+
+    [SshdFact]
+    public async Task The_system_watches_for_a_dead_connection()
+    {
+        using var server = new LocalSshd();
+        using var route = new SshRoute(Target(server), _identity);
+        using var client = await route.ConnectAsync(info => new Renci.SshNet.SshClient(info), null, default);
+        var socket = SshSocket.Find(client); // 靠 SSH.NET 的内部字段取得，升级后要保证还在
+        Assert.NotNull(socket);
+        Assert.NotEqual(0, (int)socket.GetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive)!);
+        Assert.Equal(15, (int)socket.GetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime)!);
+        byte[] limit = new byte[4];
+        if (OperatingSystem.IsMacOS()) { socket.GetRawSocketOption(6, 0x80, limit); Assert.Equal(30, BitConverter.ToInt32(limit)); }
+        if (OperatingSystem.IsLinux()) { socket.GetRawSocketOption(6, 18, limit); Assert.Equal(30_000, BitConverter.ToInt32(limit)); }
+    }
+
+    [SshdFact]
+    public async Task Cancelled_transfers_leave_no_partial_files()
+    {
+        using var server = new LocalSshd();
+        var session = new SshSession(Target(server), _identity);
+        await Start(session);
+        using var files = await session.OpenFilesAsync(default);
+        string big = Path.Combine(_directory, "big"), saved = Path.Combine(_directory, "saved");
+        Directory.CreateDirectory(saved);
+        using (var f = File.Create(big)) f.SetLength(300_000_000);
+
+        using var up = new CancellationTokenSource();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => files.UploadAsync(big, files.Home, _ => up.Cancel(), up.Token));
+        Assert.False(await files.ExistsAsync(SshFiles.Combine(files.Home, "big")));
+
+        File.Move(big, server.PathOf("huge"));
+        var huge = (await files.ListAsync(files.Home)).Single(f => f.Name == "huge");
+        using var down = new CancellationTokenSource();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => files.DownloadAsync(huge, saved, _ => down.Cancel(), down.Token));
+        Assert.Empty(Directory.GetFileSystemEntries(saved));
+        Assert.NotEmpty(await files.ListAsync(files.Home)); // 取消后还能继续用
+
+        server.DropConnections();
+        Assert.True((await Assert.ThrowsAsync<RemoteSessionException>(() => files.ListAsync(files.Home))).IsNetworkFailure);
+    }
+
+    [Theory]
+    [InlineData("../../evil", ".._.._evil")]
+    [InlineData("..", "_")]
+    [InlineData(@"a\b", "a_b")]
+    [InlineData("正常.txt", "正常.txt")]
+    public void Names_from_the_server_stay_inside_the_chosen_folder(string name, string expected) => Assert.Equal(expected, SshFiles.LocalName(name));
+
+    [Fact]
+    public void Imported_forwards_never_open_this_computer_to_the_server()
+    {
+        PortForward local = new(PortForwardKind.Local, 8080, "localhost", 80), dynamic = new(PortForwardKind.Dynamic, 1080);
+        var package = new ExportPackage
+        {
+            Connections = [new() { Protocol = RemoteProtocol.Ssh, Host = "a", Port = 22, KeyFile = @"ssh-agent:\\evil\pipe\x",
+                Forwards = [local, dynamic, new(PortForwardKind.Remote, 9000, "localhost", 22), new(PortForwardKind.Local, 0, "", 0)] }],
+        };
+        var read = ConnectionFiles.Read("a.json", ConnectionFiles.ToJson(package)).Connections.Single();
+        Assert.Equal([local, dynamic], read.Forwards);
+        Assert.Equal("", read.KeyFile);
+    }
+}

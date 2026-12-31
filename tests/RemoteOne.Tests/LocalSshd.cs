@@ -44,6 +44,7 @@ internal sealed class LocalSshd : IDisposable
             #!/bin/bash
             export HOME='{_directory}' HISTFILE=/dev/null LC_ALL={(OperatingSystem.IsMacOS() ? "en_US.UTF-8" : "C.UTF-8")} PS1='ready> ' BASH_SILENCE_DEPRECATION_WARNING=1
             cd "$HOME"
+            [ -n "$SSH_ORIGINAL_COMMAND" ] && exec $SSH_ORIGINAL_COMMAND
             exec /bin/bash --noprofile --norc -i
             """);
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(PathOf("shell.sh"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
@@ -63,6 +64,7 @@ internal sealed class LocalSshd : IDisposable
             StrictModes no
             PidFile none
             ForceCommand {PathOf("shell.sh")}
+            Subsystem sftp {(OperatingSystem.IsMacOS() ? "/usr/libexec/sftp-server" : "/usr/lib/openssh/sftp-server")}
             """);
         _process = Process.Start(new ProcessStartInfo(Program, ["-D", "-f", PathOf("config"), "-E", PathOf("log")]))!;
         for (int i = 0; ; i++)

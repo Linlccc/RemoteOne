@@ -14,6 +14,11 @@ internal static class Icons
         Keyboard = Outline("<rect x='2' y='5' width='20' height='14' rx='2'/><path d='M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15h6'/>"),
         StarFilled = SvgDocument.Parse("<svg xmlns='http://www.w3.org/2000/svg' viewBox='2 1.5 20 20' fill='currentColor'><path d='M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z'/></svg>");
 
+    public static SvgDocument Folder => LucideIcons.Folder;
+    public static SvgDocument File => LucideIcons.File;
+    public static SvgDocument Up => LucideIcons.ArrowUp;
+    public static SvgDocument Refresh => LucideIcons.RefreshCw;
+    public static SvgDocument Search => LucideIcons.Search;
     public static SvgDocument Key => LucideIcons.Key;
     public static SvgDocument Star => LucideIcons.Star;
     public static SvgDocument Edit => LucideIcons.Pencil;

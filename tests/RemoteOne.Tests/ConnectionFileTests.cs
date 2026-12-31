@@ -16,7 +16,7 @@ public sealed class ConnectionFileTests
             Host = "fe80::1", Port = 3390, Username = "someone", Domain = "corp", PlayAudio = false, SyncClipboard = false, DesktopWidth = 1600, DesktopHeight = 900,
         };
         var read = ConnectionFiles.Read("office.rdp", ConnectionFiles.ToRdp(profile)).Connections.Single();
-        Assert.Equal(profile with { Id = read.Id, Name = "office" }, read);
+        Assert.Equivalent(profile with { Id = read.Id, Name = "office" }, read, strict: true);
     }
 
     [Theory]
@@ -54,7 +54,7 @@ public sealed class ConnectionFileTests
     public void Json_keeps_the_credential_link_but_not_risky_permissions()
     {
         var read = ConnectionFiles.Read("all.json", ConnectionFiles.ToJson(new() { Connections = [s_profile], Credentials = [s_credential] }));
-        Assert.Equal(s_profile with { UseMicrophone = false, TransferFiles = false }, read.Connections.Single());
+        Assert.Equivalent(s_profile with { UseMicrophone = false, TransferFiles = false }, read.Connections.Single(), strict: true);
         Assert.Equal(s_credential, read.Credentials.Single());
         Assert.Null(read.Passwords);
     }

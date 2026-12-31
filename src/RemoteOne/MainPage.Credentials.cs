@@ -82,7 +82,7 @@ public sealed partial class MainPage
         _credentialUsername.Value = credential?.Username ?? "";
         _credentialDomain.Value = credential?.Domain ?? "";
         _credentialKeyFile.Value = credential?.KeyFile ?? "";
-        _knownKeys.Value = SshKeyFile.Find(SshDirectory);
+        _knownKeys.Value = FindKeys();
         _credentialPassword.Value = _credentialError.Value = "";
         _confirmDelete.Value = false;
     }

@@ -24,6 +24,13 @@ public sealed record ConnectionProfile
 
     /// <summary>SSH 私钥文件的位置，可以用 ~ 开头；空表示用密码登录。使用凭证时以凭证里的为准。</summary>
     public string KeyFile { get; init; } = "";
+
+    /// <summary>先登录这条 SSH 连接，再由它去连这台；null 表示直接连。</summary>
+    public Guid? JumpId { get; init; }
+
+    /// <summary>登录后打开的端口转发，只用于 SSH。</summary>
+    public List<PortForward> Forwards { get; init; } = [];
+
     public bool SyncClipboard { get; init; } = true;
 
     /// <summary>在本机播放远端的声音，只用于 RDP。</summary>

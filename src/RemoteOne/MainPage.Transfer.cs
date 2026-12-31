@@ -191,6 +191,8 @@ public sealed partial class MainPage
 
         List<ConnectionProfile> next = [.. _profiles.Value];
         int added = 0, linked = 0, skipped = 0;
+        Dictionary<Guid, Guid> ids = []; // 文件里的连接最后对应到列表里的哪一条
+        HashSet<Guid> isNew = [];
         foreach (var item in packages.SelectMany(p => p.Connections))
         {
             var profile = _credentials.Value.Exists(c => c.Id == item.CredentialId) ? item : item with { CredentialId = null };
@@ -198,15 +200,21 @@ public sealed partial class MainPage
             if (same < 0)
             {
                 next.Add(next.Exists(p => p.Id == profile.Id) ? profile with { Id = Guid.NewGuid() } : profile);
+                ids[item.Id] = next[^1].Id;
+                isNew.Add(next[^1].Id);
                 added++;
+                continue;
             }
-            else if (next[same].CredentialId is null && profile.CredentialId is not null)
+            ids[item.Id] = next[same].Id;
+            if (next[same].CredentialId is null && profile.CredentialId is not null)
             {
                 next[same] = next[same] with { CredentialId = profile.CredentialId };
                 linked++;
             }
             else skipped++;
         }
+        // 跳板机也只在同一个文件里找，不会因为碰巧相同就用上本机的其他连接
+        next = [.. next.Select(p => isNew.Contains(p.Id) && p.JumpId is { } jump ? p with { JumpId = ids.TryGetValue(jump, out var id) ? id : null } : p)];
         if (added + linked > 0 && !Store(next)) return;
         CloseTransfer();
         (_error.Value, _message.Value) = ("", $"导入了 {added} 个连接、{newCredentials} 份凭证"

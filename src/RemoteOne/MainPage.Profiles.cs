@@ -42,7 +42,7 @@ public sealed partial class MainPage
         _collapsed.Value = IsExpanded(group)
             ? [.. _collapsed.Value, group]
             : [.. _collapsed.Value.Where(g => !g.Equals(group, StringComparison.OrdinalIgnoreCase))];
-        _viewSettings.Save(new() { CollapsedGroups = _collapsed.Value });
+        SaveView();
     }
 
     void ToggleFavorite(ConnectionProfile profile) => Store(profile with { IsFavorite = !profile.IsFavorite });

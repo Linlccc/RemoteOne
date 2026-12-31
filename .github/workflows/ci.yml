@@ -116,6 +116,7 @@ jobs:
           start() { sudo /usr/sbin/sshd -f /dev/null -E /var/log/sshd-test.log -o ListenAddress=127.0.0.1 -o PidFile=none -o UsePAM=yes "$@"; }
           start -p 2201 -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no
           start -p 2202 -o PasswordAuthentication=no -o KbdInteractiveAuthentication=yes
+          start -p 2203 -o PasswordAuthentication=yes # 测试会丢掉它的全部数据包，模拟断网
           echo "REMOTEONE_SSH_PASSWORD=$password" >> "$GITHUB_ENV"
       - run: dotnet test tests/RemoteOne.Tests -c Release --filter FullyQualifiedName~Ssh --blame-hang --blame-hang-timeout 90s --blame-hang-dump-type none
       - name: sshd 日志
