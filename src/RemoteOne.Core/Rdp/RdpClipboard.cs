@@ -18,6 +18,7 @@ public sealed class RdpClipboard : IDisposable
     readonly System.Action? _poll;
     readonly IDisposable _backend;
     TaskCompletionSource? _filesOffered;
+    long _bytesServed;
     bool _disposed;
 
     RdpClipboard(IDisposable backend, CliprdrBackendFactory factory, Func<ClipboardMessage?> next, bool transferFiles, System.Action? poll = null) =>
@@ -61,6 +62,17 @@ public sealed class RdpClipboard : IDisposable
     /// </summary>
     public Task WaitForFilesOffered() => (_filesOffered = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
 
+    /// <summary>远端至今从本机剪贴板取走了多少字节的文件内容。远端重复读取时会比文件大。</summary>
+    public long BytesServed => _bytesServed;
+
+    void Count(ClipboardMessage message)
+    {
+        using var response = message.SendFileContentsResponse;
+        if (response is null || response.IsError()) return;
+        using var data = response.Data();
+        if (data.Size != 8) _bytesServed += (long)data.Size; // 8 字节的是在答复文件有多大
+    }
+
     public void Poll()
     {
         if (_disposed) return;
@@ -72,6 +84,7 @@ public sealed class RdpClipboard : IDisposable
                 bool offersFiles = message.MessageType == ClipboardMessageType.SendInitiateFileCopy;
                 // 用户没有允许时，列表（由会话处理）和内容都要拦下，因为远端可以不等通告就直接索取内容
                 bool blocked = !TransfersFiles && message.MessageType == ClipboardMessageType.SendFileContentsResponse;
+                if (!blocked && message.MessageType == ClipboardMessageType.SendFileContentsResponse) Count(message);
                 if (blocked || !_messages.Writer.TryWrite(message)) { message.Dispose(); continue; }
                 if (offersFiles) _filesOffered?.TrySetResult();
             }

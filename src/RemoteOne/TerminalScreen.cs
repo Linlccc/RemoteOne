@@ -7,8 +7,10 @@ namespace RemoteOne;
 
 /// <summary>显示一个 <see cref="Terminal"/> 并转发输入。换会话时由父组件用 key 重建。</summary>
 /// <param name="shortcut">先看看是不是程序自己的快捷键，返回 true 时不发给远端。</param>
+/// <param name="takesFocus">出现时要不要拿键盘焦点；分屏时只有一个可以。</param>
 public sealed partial class TerminalScreen(
-    Terminal terminal, State<int> fontSize, Action<TerminalScreen>? mounted = null, Func<KeyEvent, bool>? shortcut = null) : Component
+    Terminal terminal, State<int> fontSize, Action<TerminalScreen>? mounted = null, Func<KeyEvent, bool>? shortcut = null,
+    Func<bool>? takesFocus = null) : Component
 {
     // 各系统自带的等宽字体，用找到的第一个
     const string Fonts = "ui-monospace, SFMono-Regular, Menlo, Cascadia Mono, Consolas, DejaVu Sans Mono, Liberation Mono, monospace";
@@ -59,11 +61,14 @@ public sealed partial class TerminalScreen(
     /// <summary>让键盘输入回到远端。</summary>
     public void Focus() => _view?.FocusTerminal();
 
+    /// <summary>像从剪贴板粘贴那样输入。</summary>
+    public void Paste(string text) => _view?.PasteText(text);
+
     protected override void OnMount()
     {
         terminal.Session.EventRaised += OnSessionEvent;
         mounted?.Invoke(this);
-        Focus();
+        if (takesFocus?.Invoke() != false) Focus();
     }
 
     protected override void OnUnmount() => terminal.Session.EventRaised -= OnSessionEvent;
@@ -71,6 +76,6 @@ public sealed partial class TerminalScreen(
     /// <summary>确认指纹时焦点在对话框上，连上后要能直接打字。</summary>
     void OnSessionEvent(SessionEvent e)
     {
-        if (e is SessionConnected) Root?.Host?.Dispatcher?.Post(Focus);
+        if (e is SessionConnected) Root?.Host?.Dispatcher?.Post(() => { if (takesFocus?.Invoke() != false) Focus(); });
     }
 }

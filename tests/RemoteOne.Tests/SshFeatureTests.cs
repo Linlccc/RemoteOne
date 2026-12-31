@@ -208,7 +208,7 @@ public sealed class SshFeatureTests : IDisposable
         long sent = 0, received = 0;
         await files.CreateDirectoryAsync(SshFiles.Combine(files.Home, "remote"));
         string remote = SshFiles.Combine(files.Home, "remote");
-        await files.UploadAsync(source, remote, n => Interlocked.Add(ref sent, n), default);
+        await files.UploadAsync(source, SshFiles.Combine(remote, "资料"), n => Interlocked.Add(ref sent, n), default);
         Assert.Equal(big.Length + 5, sent);
         Assert.Equal(sent, SshFiles.LocalSize(source));
 
@@ -246,6 +246,76 @@ public sealed class SshFeatureTests : IDisposable
     }
 
     [SshdFact]
+    public async Task Moves_copies_and_streams_files()
+    {
+        using LocalSshd server = new(), other = new();
+        SshSession session = new(Target(server), _identity), second = new(Target(other), _identity);
+        await Start(session);
+        _output.Clear();
+        await Start(second);
+        using SshFiles files = await session.OpenFilesAsync(default), others = await second.OpenFilesAsync(default);
+
+        Directory.CreateDirectory(server.PathOf("a/b"));
+        byte[] big = new byte[9_000_000];
+        new Random(2).NextBytes(big);
+        File.WriteAllBytes(server.PathOf("a/b/big.bin"), big);
+        File.WriteAllText(server.PathOf("a/x.txt"), "x");
+        await files.MoveAsync(SshFiles.Combine(files.Home, "a/x.txt"), SshFiles.Combine(files.Home, "a/b/x.txt"));
+        Assert.Equal("x", File.ReadAllText(server.PathOf("a/b/x.txt")));
+        await Assert.ThrowsAsync<RemoteSessionException>(() => files.MoveAsync(SshFiles.Combine(files.Home, "a/b/x.txt"), SshFiles.Combine(files.Home, "a/b/big.bin")));
+        Assert.Equal(big.Length, new FileInfo(server.PathOf("a/b/big.bin")).Length);
+
+        var folder = (await files.ListAsync(files.Home)).Single(f => f.Name == "a");
+        long copied = 0;
+        await files.CopyToAsync(folder, others, SshFiles.Combine(others.Home, "复制"), n => Interlocked.Add(ref copied, n), default);
+        Assert.Equal(big, File.ReadAllBytes(other.PathOf("复制/b/big.bin")));
+        Assert.Equal(big.Length + 1, copied);
+
+        var tree = await files.ListTreeAsync(folder, default);
+        Assert.Equal(["a", "a/b", "a/b/big.bin", "a/b/x.txt"], tree.Select(f => f.LocalPath).Order(StringComparer.Ordinal));
+        using (var stream = files.OpenRead(tree.Single(f => f.LocalPath == "a/b/big.bin").File, default))
+        using (var read = new MemoryStream())
+        {
+            await stream.CopyToAsync(read);
+            Assert.Equal(big, read.ToArray());
+        }
+        using (var stream = files.OpenRead(tree[0].File with { Path = files.Home + "/none", IsDirectory = false }, default))
+            Assert.ThrowsAny<IOException>(() => stream.CopyTo(Stream.Null));
+        // 不读完就放弃，之后连接照常能用
+        files.OpenRead(tree.Single(f => f.LocalPath == "a/b/big.bin").File, default).Dispose();
+        Assert.NotEmpty(await files.ListAsync(files.Home));
+    }
+
+    [SshdFact]
+    public async Task Finds_the_folder_the_shell_is_in()
+    {
+        using var server = new LocalSshd();
+        Directory.CreateDirectory(server.PathOf("深 一层"));
+        var session = new SshSession(Target(server), _identity);
+        var run = await Start(session);
+        string home = (await session.GetDirectoryAsync())!;
+        Assert.EndsWith(Path.GetFileName(server.PathOf("").TrimEnd('/')), home);
+        session.Write("cd '深 一层'; echo mov''ed\n"u8.ToArray());
+        await Until(session, run, "moved");
+        Assert.Equal(home + "/深 一层", await session.GetDirectoryAsync());
+    }
+
+    [Theory]
+    [InlineData("/a/b.txt", "/a/b.txt")]
+    [InlineData("/a b", "'/a b'")]
+    [InlineData("/it's", @"'/it'\''s'")]
+    public void Quotes_paths_for_the_shell(string path, string quoted) => Assert.Equal(quoted, SshFiles.Quote(path));
+
+    [Fact]
+    public void Picks_free_names()
+    {
+        HashSet<string> taken = ["a.txt", "a (2).txt", "b"];
+        Assert.Equal("a (3).txt", SshFiles.UniqueName("a.txt", taken.Contains));
+        Assert.Equal("b (2)", SshFiles.UniqueName("b", taken.Contains));
+        Assert.Equal("c", SshFiles.UniqueName("c", taken.Contains));
+    }
+
+    [SshdFact]
     public async Task The_system_watches_for_a_dead_connection()
     {
         using var server = new LocalSshd();
@@ -272,7 +342,7 @@ public sealed class SshFeatureTests : IDisposable
         using (var f = File.Create(big)) f.SetLength(300_000_000);
 
         using var up = new CancellationTokenSource();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => files.UploadAsync(big, files.Home, _ => up.Cancel(), up.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => files.UploadAsync(big, SshFiles.Combine(files.Home, "big"), _ => up.Cancel(), up.Token));
         Assert.False(await files.ExistsAsync(SshFiles.Combine(files.Home, "big")));
 
         File.Move(big, server.PathOf("huge"));

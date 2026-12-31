@@ -18,8 +18,10 @@ internal sealed class ClipboardTextSync : IDisposable
     string? _last; // 两端已经一致的文本，避免把刚收到的内容又发回去
     bool _connected, _disposed;
 
-    public ClipboardTextSync(DesktopSession session, UIHost host, IDispatcher dispatcher, Func<bool> isActive)
+    /// <param name="connected">会话已经连上，不会再收到连接成功的通知。</param>
+    public ClipboardTextSync(DesktopSession session, UIHost host, IDispatcher dispatcher, Func<bool> isActive, bool connected = false)
     {
+        _connected = connected;
         (_session, _host, _dispatcher, _isActive) = (session, host, dispatcher, isActive);
         session.EventRaised += OnEvent;
         host.WindowActivated += OnActivated;

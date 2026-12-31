@@ -26,6 +26,7 @@ internal static class Icons
     public static SvgDocument Import => LucideIcons.Download;
     public static SvgDocument Export => LucideIcons.Upload;
     public static SvgDocument Close => LucideIcons.X;
+    public static SvgDocument Return => LucideIcons.Undo2;
     public static SvgDocument Home => LucideIcons.House;
     public static SvgDocument Expanded => LucideIcons.ChevronDown;
     public static SvgDocument Hide => LucideIcons.ChevronUp;

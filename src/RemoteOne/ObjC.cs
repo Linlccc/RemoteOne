@@ -18,6 +18,9 @@ internal static class ObjC
 
     public static nint Send(nint receiver, string selector, nint argument, double x, double y) => Send(receiver, GetSelector(selector), argument, x, y);
 
+    public static nint Send(nint receiver, string selector, nint first, nint second, nint third, nint fourth) =>
+        Send(receiver, GetSelector(selector), first, second, third, fourth);
+
     /// <summary>返回的 NSString 由系统的自动释放池管理，只在当前调用里使用。</summary>
     public static nint String(string value)
     {
@@ -42,6 +45,9 @@ internal static class ObjC
 
     [DllImport(Library, EntryPoint = "objc_msgSend")]
     private static extern nint Send(nint receiver, nint selector, nint first, nint second);
+
+    [DllImport(Library, EntryPoint = "objc_msgSend")]
+    private static extern nint Send(nint receiver, nint selector, nint first, nint second, nint third, nint fourth);
 
     /// <summary>NSPoint 这样的两个 double 的结构和分开传两个 double 的传法相同。</summary>
     [DllImport(Library, EntryPoint = "objc_msgSend")]

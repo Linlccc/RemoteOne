@@ -23,8 +23,18 @@ public sealed class FileTransfer(string name, bool isUpload, long total)
     public string Result { get => _result.Value; internal set => _result.Value = value; }
     public bool IsFinished { get => _isFinished.Value; internal set => _isFinished.Value = value; }
     public bool IsFailed { get => _isFailed.Value; internal set => _isFailed.Value = value; }
+
+    /// <summary>下载好的文件在本机的位置，可以从传输列表里拖到别的程序。</summary>
+    public string? LocalPath { get; internal set; }
     public double Fraction => IsFinished && !IsFailed ? 1 : total > 0 ? Math.Clamp((double)Done / total, 0, 1) : 0;
 }
+
+/// <summary>目标位置已经有同名的东西时怎么办。</summary>
+public enum Conflict { Overwrite, KeepBoth, Skip }
+
+/// <param name="CanSkip">还有不重名的可以处理；全部重名时跳过等于取消。</param>
+/// <param name="Answer">null 表示取消。</param>
+public sealed record FileQuestion(string Text, bool CanOverwrite, bool CanSkip, Action<Conflict?> Answer);
 
 /// <summary>
 /// 一个标签的文件面板的内容。它属于标签而不是界面：切到别的标签时传输照常进行。
@@ -42,12 +52,13 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
     readonly State<HashSet<string>> _selected = new([]);
     readonly State<bool> _isBusy = new(false);
     readonly State<List<FileTransfer>> _transfers = new([]);
-    readonly State<(List<string> Paths, string Directory, string Question)?> _pendingUpload = new(null);
+    readonly State<FileQuestion?> _question = new(null);
+    readonly State<(string Text, List<(string From, string To)> Moves)?> _moved = new(null);
     readonly SemaphoreSlim _queue = new(1, 1);
     readonly CancellationTokenSource _stop = new();
     SshFiles? _files;
     int _request;
-    List<string> _dropped = []; // 还没连上时拖进来的，连上后再传
+    List<Action> _whenReady = []; // 还没连上时拖进来的，连上后再处理
 
     public string Path => _path.Value;
     public string Error { get => _error.Value; private set => _error.Value = value; }
@@ -60,8 +71,11 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
     /// <summary>选中而且没有被筛掉的，操作只对看得见的生效。</summary>
     public List<RemoteFile> Selection => [.. Matches.Where(f => _selected.Value.Contains(f.Name))];
 
-    /// <summary>要覆盖服务器上的文件时先问用户。</summary>
-    public string? UploadQuestion => _pendingUpload.Value?.Question;
+    /// <summary>有同名的文件时先问用户。</summary>
+    public FileQuestion? Question => _question.Value;
+
+    /// <summary>刚移动了什么，可以撤销；没有时为 null。</summary>
+    public string? Moved => _moved.Value?.Text;
 
     public bool IsSelected(RemoteFile file) => _selected.Value.Contains(file.Name);
 
@@ -84,15 +98,14 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
         }
         catch (Exception e)
         {
-            if (!_stop.IsCancellationRequested) (Error, _isBusy.Value, _dropped) = ("打不开文件传输：" + e.Message, false, []);
+            if (!_stop.IsCancellationRequested) (Error, _isBusy.Value, _whenReady) = ("打不开文件传输：" + e.Message, false, []);
             return;
         }
         if (string.IsNullOrEmpty(path) || !await Show(path)) await Show(_files.Home);
-        if (IsReady && _dropped is { Count: > 0 } dropped)
-        {
-            _dropped = [];
-            Upload(dropped);
-        }
+        if (!IsReady) return;
+        var waiting = _whenReady;
+        _whenReady = [];
+        foreach (var action in waiting) action();
     }
 
     public async void Go(string path) => await Show(path.Trim());
@@ -168,62 +181,224 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
     public static List<string> LocalPaths(DataTransfer data) =>
         [.. data.Files.Select(f => f.Path).Concat(data.Uris.Where(u => u.IsFile).Select(u => u.LocalPath)).OfType<string>().Where(p => p.Length > 0).Distinct()];
 
-    /// <summary>上传到当前文件夹或 <paramref name="folder"/>；会覆盖已有的内容时先问。</summary>
-    public async void Upload(List<string> paths, RemoteFile? folder = null)
+    /// <summary>上传到 <paramref name="directory"/>，不填时是当前文件夹；有同名的先问。</summary>
+    /// <param name="finished">全部结束（包括失败和取消）后调用。</param>
+    public async void Upload(List<string> paths, string? directory = null, Action? finished = null)
     {
+        if (_files is null || !IsReady) { _whenReady.Add(() => Upload(paths, directory, finished)); return; }
         paths = [.. paths.Where(p => File.Exists(p) || Directory.Exists(p))];
-        if (paths.Count == 0) return;
-        if (_files is null || !IsReady) { _dropped.AddRange(paths); return; }
-        string directory = folder?.Path ?? Path;
-        var items = _items.Value;
-        if (folder is not null)
+        string target = directory ?? Path;
+        var placed = await Place(paths, NameOf, target, canOverwrite: true);
+        List<Task> running = [];
+        foreach (var (path, name) in placed)
         {
-            try { items = await _files.ListAsync(directory, _stop.Token); }
-            catch (Exception e)
+            long size = await Task.Run(() => SshFiles.LocalSize(path));
+            running.Add(Transfer(new(name, isUpload: true, size), async (files, progress, ct) =>
             {
-                if (!_stop.IsCancellationRequested) Error = $"打不开 {directory}：{e.Message}";
-                return;
-            }
+                await files.UploadAsync(path, SshFiles.Combine(target, name), progress, ct);
+                return target == Path ? "已上传" : "已上传到 " + target;
+            }, target));
         }
-        List<string> existing = [.. paths.Select(NameOf).Where(n => items.Exists(f => f.Name == n))];
-        string where = folder is null ? "这里" : $"“{folder.Name}”里";
-        if (existing.Count == 0) StartUpload(paths, directory);
-        else _pendingUpload.Value = (paths, directory, existing.Count == 1 ? $"{where}已经有“{existing[0]}”，要覆盖吗？" : $"{where}已经有 {existing.Count} 个同名的文件或文件夹，要覆盖吗？");
+        await Task.WhenAll(running);
+        finished?.Invoke();
     }
 
-    static string NameOf(string path) => System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(path));
-
-    public void AnswerUpload(bool overwrite)
+    /// <summary>从另一台服务器（或这一台的别处）复制过来，不经过本机的硬盘。</summary>
+    public async void CopyFrom(FileBrowser source, List<RemoteFile> targets, string? directory = null)
     {
-        var pending = _pendingUpload.Value;
-        _pendingUpload.Value = null;
-        if (overwrite && pending is { } upload) StartUpload(upload.Paths, upload.Directory);
-    }
-
-    async void StartUpload(List<string> paths, string directory)
-    {
-        foreach (string path in paths)
-            _ = Transfer(new(NameOf(path), isUpload: true, await Task.Run(() => SshFiles.LocalSize(path))), async (files, progress, ct) =>
+        if (_files is null || !IsReady) { _whenReady.Add(() => CopyFrom(source, targets, directory)); return; }
+        string target = directory ?? Path;
+        foreach (var (file, name) in await Place(targets, f => f.Name, target, canOverwrite: source != this))
+            _ = Transfer(new(name, isUpload: true, file.IsDirectory ? 0 : file.Size), async (files, progress, ct) =>
             {
-                await files.UploadAsync(path, directory, progress, ct);
-                return "已上传";
-            }, directory);
+                var from = source._files ?? throw new RemoteSessionException("原来的服务器已经断开");
+                await from.CopyToAsync(file, files, SshFiles.Combine(target, name), progress, ct);
+                return target == Path ? "已复制" : "已复制到 " + target;
+            }, target);
+    }
+
+    /// <summary>
+    /// 决定每一项在目标文件夹里叫什么；有同名的先问用户，取消或者连接断开时返回空的。
+    /// </summary>
+    async Task<List<(T Item, string Name)>> Place<T>(List<T> items, Func<T, string> nameOf, string directory, bool canOverwrite)
+    {
+        if (items.Count == 0) return [];
+        List<RemoteFile> present;
+        try { present = await _files!.ListAsync(directory, _stop.Token); }
+        catch (Exception e)
+        {
+            if (!_stop.IsCancellationRequested) Error = $"打不开 {directory}：{e.Message}";
+            return [];
+        }
+        HashSet<string> taken = [.. present.Select(f => f.Name)];
+        List<string> existing = [.. items.Select(nameOf).Where(taken.Contains)];
+        if (existing.Count == 0) return [.. items.Select(i => (i, nameOf(i)))];
+
+        var answered = new TaskCompletionSource<Conflict?>();
+        string where = directory == Path ? "这里" : $"“{NameOf(directory)}”里";
+        _question.Value?.Answer(null); // 又拖了一次，前一次当作取消
+        _question.Value = new(
+            (existing.Count == 1 ? $"{where}已经有“{existing[0]}”" : $"{where}已经有 {existing.Count} 个同名的文件或文件夹") + "，怎么处理？",
+            canOverwrite, existing.Count < items.Count, answer => { _question.Value = null; answered.TrySetResult(answer); });
+        var choice = await answered.Task;
+        List<(T, string)> result = [];
+        if (choice is null || _stop.IsCancellationRequested) return result;
+        foreach (var item in items)
+        {
+            string name = nameOf(item);
+            if (taken.Contains(name))
+            {
+                if (choice == Conflict.Skip) continue;
+                if (choice == Conflict.KeepBoth) name = SshFiles.UniqueName(name, taken.Contains);
+            }
+            taken.Add(name);
+            result.Add((item, name));
+        }
+        return result;
+    }
+
+    internal static string NameOf(string path) => System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(path)) is { Length: > 0 } name ? name : path;
+
+    // ---------------------------------------------------------------- 拖放
+
+    /// <summary>不能放进原来的文件夹，也不能放进自己里面。</summary>
+    static bool CanMove(RemoteFile file, string directory) => SshFiles.Parent(file.Path) != directory && !IsInside(file, directory);
+
+    static bool IsInside(RemoteFile file, string directory) => file.IsDirectory && (directory + "/").StartsWith(file.Path + "/", StringComparison.Ordinal);
+
+    /// <summary>放到 <paramref name="directory"/> 会怎样；不能放时是 None。</summary>
+    public DragDropEffects EffectOf(DragEvent e, string directory)
+    {
+        if (RemoteDrag.Current is not { } drag) return Dragged.HasFiles(e.Data) ? DragDropEffects.Copy : DragDropEffects.None;
+        if (drag.Browser != this) return DragDropEffects.Copy;
+        return RemoteDrag.WantsCopy(e) ? drag.Files.Exists(f => IsInside(f, directory)) ? DragDropEffects.None : DragDropEffects.Copy
+            : drag.Files.Exists(f => CanMove(f, directory)) ? DragDropEffects.Move : DragDropEffects.None;
+    }
+
+    /// <summary>放下：本机的文件上传，别的服务器的文件复制过来，自己的文件移动或复制。</summary>
+    public void Drop(DragEvent e, string? directory = null) => Capture(e)(this, directory);
+
+    /// <summary>
+    /// 拖着的内容只在放下的事件里拿得到；要等一会儿才知道放到哪里时，先用它记下来。
+    /// 目标文件夹不填时是当前文件夹，还没连上时等连上再定。
+    /// </summary>
+    public static Action<FileBrowser, string?> Capture(DragEvent e)
+    {
+        if (RemoteDrag.Current is { } drag)
+        {
+            bool copies = RemoteDrag.WantsCopy(e);
+            return (to, directory) =>
+            {
+                if (drag.Browser != to || copies) to.CopyFrom(drag.Browser, drag.Files, directory);
+                else to.Move(drag.Files, directory ?? to.Path);
+            };
+        }
+        if (LocalPaths(e.Data) is { Count: > 0 } paths) return (to, directory) => to.Upload(paths, directory);
+        if (PromisedFiles.Count(e.Data) == 0) return (_, _) => { };
+        var receiving = PromisedFiles.ReceiveAsync();
+        return (to, directory) => to.UploadPromised(receiving, directory);
+    }
+
+    async void UploadPromised(Task<List<string>> receiving, string? directory)
+    {
+        try
+        {
+            var paths = await receiving;
+            if (paths.Count == 0) throw new IOException("对方没有给出文件");
+            Upload(paths, directory, () => { foreach (string path in paths) TemporaryFiles.Delete(System.IO.Path.GetDirectoryName(path)!); });
+        }
+        catch (Exception e) { Error = "收不到拖进来的文件：" + e.Message; }
+    }
+
+    // ---------------------------------------------------------------- 移动
+
+    /// <summary>移动到同一台服务器的另一个文件夹，可以撤销。</summary>
+    public async void Move(List<RemoteFile> targets, string directory)
+    {
+        if (_files is null) return;
+        targets = [.. targets.Where(f => CanMove(f, directory))];
+        // 不提供覆盖：移动过去要先删掉原来的，那就没法撤销了
+        var placed = await Place(targets, f => f.Name, directory, canOverwrite: false);
+        if (placed.Count == 0) return;
+        List<(string From, string To)> moves = [.. placed.Select(p => (p.Item.Path, SshFiles.Combine(directory, p.Name)))];
+        _moved.Value = null;
+        var done = await MoveAll(moves, "移动失败");
+        if (done.Count > 0) _moved.Value = ((done.Count == 1 ? $"已把“{NameOf(done[0].From)}”" : $"已把 {done.Count} 项") + $"移动到 {directory}", done);
+    }
+
+    public async void UndoMove()
+    {
+        if (_moved.Value is not { } moved) return;
+        _moved.Value = null;
+        await MoveAll([.. moved.Moves.Select(m => (m.To, m.From))], "撤销失败");
+    }
+
+    public void ForgetMove() => _moved.Value = null;
+
+    /// <returns>成功了的那些；出错时停下。</returns>
+    async Task<List<(string From, string To)>> MoveAll(List<(string From, string To)> moves, string failure)
+    {
+        List<(string, string)> done = [];
+        await Change("-", async files =>
+        {
+            foreach (var move in moves)
+            {
+                try { await files.MoveAsync(move.From, move.To); }
+                catch (RemoteSessionException e) { throw new RemoteSessionException($"“{NameOf(move.From)}”{e.Message}", e); }
+                done.Add(move);
+            }
+        }, failure);
+        return done;
+    }
+
+    // ---------------------------------------------------------------- 下载
+
+    /// <summary>下载到临时文件夹，用来再交给别的程序。有任何一个失败时返回 null。</summary>
+    public async Task<List<string>?> DownloadTemporary(List<RemoteFile> targets)
+    {
+        string folder = TemporaryFiles.NewFolder();
+        List<string> paths = [];
+        foreach (var file in ForDragging(targets))
+        {
+            string path = System.IO.Path.Combine(folder, SshFiles.UniqueName(file.Name, n => paths.Contains(System.IO.Path.Combine(folder, n))));
+            if (!await file.WriteAsync(path)) return null;
+            paths.Add(path);
+        }
+        return paths;
     }
 
     public void Download(List<RemoteFile> targets, string directory)
     {
         foreach (var file in targets)
-            _ = Transfer(new(file.Name, isUpload: false, file.IsDirectory ? 0 : file.Size), async (files, progress, ct) =>
-                "已保存为 " + System.IO.Path.GetFileName(await files.DownloadAsync(file, directory, progress, ct)));
+        {
+            FileTransfer transfer = new(file.Name, isUpload: false, file.IsDirectory ? 0 : file.Size);
+            _ = Transfer(transfer, async (files, progress, ct) =>
+                "已保存为 " + System.IO.Path.GetFileName(transfer.LocalPath = await files.DownloadAsync(file, directory, progress, ct)));
+        }
     }
 
     /// <summary>可以拖到别的程序里的文件，松手后才下载，进度和取消跟普通下载一样。</summary>
-    public List<DraggedFile> ForDragging(List<RemoteFile> targets) => [.. targets.Select(file => new DraggedFile(SshFiles.LocalName(file.Name), file.IsDirectory,
-        path => Transfer(new(file.Name, isUpload: false, file.IsDirectory ? 0 : file.Size), async (files, progress, ct) =>
+    public List<DraggedFile> ForDragging(List<RemoteFile> targets) =>
+        [.. targets.Select(file => new DraggedFile(SshFiles.LocalName(file.Name), file.IsDirectory, path => DownloadTo(file, path), () => ListContents(file)))];
+
+    Task<bool> DownloadTo(RemoteFile file, string path)
+    {
+        FileTransfer transfer = new(file.Name, isUpload: false, file.IsDirectory ? 0 : file.Size);
+        return Transfer(transfer, async (files, progress, ct) =>
         {
             await files.DownloadToAsync(file, path, progress, ct);
+            transfer.LocalPath = path;
             return "已保存为 " + System.IO.Path.GetFileName(path);
-        })))];
+        });
+    }
+
+    Task<List<DraggedContent>> ListContents(RemoteFile file)
+    {
+        var files = _files ?? throw new RemoteSessionException("连接已断开");
+        return Task.Run(async () => (await files.ListTreeAsync(file, _stop.Token))
+            .ConvertAll(f => new DraggedContent(f.LocalPath, f.File.IsDirectory, f.File.IsDirectory ? 0 : f.File.Size, f.File.Modified,
+                f.File.IsDirectory ? null : () => files.OpenRead(f.File, _stop.Token))));
+    }
 
     /// <returns>是否成功。失败的原因显示在传输列表里，不抛异常。</returns>
     async Task<bool> Transfer(FileTransfer transfer, Func<SshFiles, Action<long>, CancellationToken, Task<string>> run, string? refresh = null)

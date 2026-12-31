@@ -249,7 +249,7 @@ public sealed partial class MainPageTests
         File.WriteAllText(server.PathOf("docs/inner/in.txt"), "inner");
         File.WriteAllText(server.PathOf("notes.txt"), "from server");
         List<DraggedFile> dragged = [];
-        _app.Page.StartFileDrag = files => { dragged = [.. files]; return true; };
+        _app.Page.StartFileDrag = (files, _) => { dragged = [.. files]; return Task.FromResult(DragDropEffects.Copy); };
         OpenSsh(server);
         Click("toggle-files");
         Until(() => Find("file-notes.txt") is not null, "列出文件");
@@ -302,22 +302,23 @@ public sealed partial class MainPageTests
         Add("丙", "家");
         Click("profile-star-3");
 
-        DragMouse("profile-connect-1", Center(Find("group-家")!), "drag-card");
+        DragMouse(Card("甲"), Center(Find("group-家")!), "drag-card");
         Assert.Equal("家", Get("甲").Group);
         Assert.Null(Find("disconnect")); // 没有当成点击去连接
         Assert.Null(Find("group-公司"));
 
-        DragMouse("profile-connect-2", Center(Find("group- 收藏")!)); // 收藏保留原来的分组
+        DragMouse(Card("乙"), Center(Find("group- 收藏")!)); // 收藏保留原来的分组
         Assert.Equal(("家", true), (Get("乙").Group, Get("乙").IsFavorite));
-        DragMouse("profile-connect-3", Center(Find("group-家")!)); // 拖出收藏就是取消收藏
+        DragMouse(Card("丙"), Center(Find("group-家")!)); // 拖出收藏就是取消收藏
         Assert.Equal(("家", false), (Get("丙").Group, Get("丙").IsFavorite));
 
-        DragMouse("profile-connect-3", new Point(20, 690)); // 放到别处不变
-        DragMouse("profile-connect-3", Center(Find("profile-connect-1")!)); // 同一组不变
+        DragMouse(Card("丙"), new Point(20, 690)); // 放到别处不变
         Assert.Equal(("家", false), (Get("丙").Group, Get("丙").IsFavorite));
-        Click("profile-star-3"); // 拖完之后照常能点
+        Click(Card("丙").Replace("connect", "star")); // 拖完之后照常能点
         Assert.True(Get("丙").IsFavorite);
         Assert.Empty(_errors);
+
+        string Card(string name) => $"profile-connect-{Profiles.Load().FindIndex(p => p.Name == name)}";
 
         void Add(string name, string group)
         {
@@ -508,6 +509,7 @@ public sealed partial class MainPageTests
             Screenshot("drop-refused");
             _window.SendDragLeave();
             Frames();
+            Assert.Empty(_errors);
             Assert.Null(Find("drop-note"));
         }
 
@@ -522,14 +524,17 @@ public sealed partial class MainPageTests
     [Fact]
     public void Files_are_only_offered_to_rdp_when_allowed()
     {
+        string local = Path.Combine(_directory, "a.txt");
+        File.WriteAllText(local, "");
+        var over = new DragEvent("dragover", Dropped(local), default, DragDropEffects.Copy, KeyModifiers.None);
         ConnectionProfile rdp = new() { Protocol = RemoteProtocol.Rdp, Host = "h" };
         Assert.Contains(OperatingSystem.IsLinux() ? "Linux" : "复制粘贴文件", Refused(rdp));
         Assert.Contains("只看", Refused(rdp with { ViewOnly = true, TransferFiles = true }));
         Assert.NotEmpty(Refused(rdp with { SyncClipboard = false, TransferFiles = true }));
 
-        static string Refused(ConnectionProfile profile)
+        string Refused(ConnectionProfile profile)
         {
-            string hint = new SessionTab(profile, new("", ""), null!, null!, null!).DropHint(out bool accepts);
+            string hint = new SessionTab(profile, new("", ""), null!, null!, null!).ScreenHint(over, out bool accepts)!;
             Assert.False(accepts);
             return hint;
         }

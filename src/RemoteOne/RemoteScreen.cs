@@ -29,13 +29,16 @@ public sealed partial class RemoteScreen : Component
 
     readonly bool _viewOnly;
     readonly Action<RemoteScreen>? _mounted;
+    readonly Func<bool>? _takesFocus;
 
     /// <param name="viewOnly">只显示画面，不发送鼠标和键盘。</param>
     /// <param name="commandAsControl">在 Mac 上把 Command 当作 Ctrl 发送。</param>
     /// <param name="mounted">画面真正显示时调用，把实例交给父组件。</param>
-    public RemoteScreen(DesktopSession session, bool viewOnly = false, bool commandAsControl = false, Action<RemoteScreen>? mounted = null)
+    /// <param name="takesFocus">出现时要不要拿键盘焦点；分屏时只有一个可以。</param>
+    public RemoteScreen(DesktopSession session, bool viewOnly = false, bool commandAsControl = false, Action<RemoteScreen>? mounted = null, Func<bool>? takesFocus = null)
     {
         _mounted = mounted;
+        _takesFocus = takesFocus;
         Session = session;
         _viewOnly = viewOnly;
         // 在 PressedKeys 之后替换：它要靠 Command 键补发 macOS 不上报的抬起
@@ -86,7 +89,7 @@ public sealed partial class RemoteScreen : Component
         _useSystemCursor = OperatingSystem.IsMacOS() && Root?.Host?.Window.TryGetPlatformHandle() is not null;
         Session.EventRaised += OnSessionEvent;
         _mounted?.Invoke(this);
-        Focus();
+        if (_takesFocus?.Invoke() != false) Focus();
         SetCursor(Session.Cursor);
         Present();
     }

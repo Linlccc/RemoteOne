@@ -13,15 +13,25 @@ public sealed partial class FilePanel
     public FileBrowser Browser { get; set; } = null!;
     public Action? OnClose { get; set; }
 
-    /// <summary>开始把文件拖到别的程序，返回是否开始了；null 表示这个系统上不支持。</summary>
-    public Func<IReadOnlyList<DraggedFile>, bool>? StartDrag { get; set; }
+    /// <summary>开始拖动，拖完时完成；null 表示这个系统上只能在自己的窗口之间拖。</summary>
+    public Func<IReadOnlyList<DraggedFile>, Element, Task<DragDropEffects>>? StartDrag { get; set; }
 
     readonly State<string> _address = new(""), _name = new("");
     readonly State<Naming> _naming = new(Naming.None);
     readonly State<List<RemoteFile>?> _deleting = new(null);
-    readonly State<bool> _isDropTarget = new(false);
-    readonly State<RemoteFile?> _dropFolder = new(null);
+    readonly State<string?> _dropTarget = new(null), _dropHint = new(null); // 会放进哪个文件夹
+    readonly State<List<RemoteFile>?> _fetch = new(null); // 拖出去没有成功的，可以先取回本机
+    readonly HoverTimer _hover;
+    readonly EdgeScroller _scroller;
+
+    public FilePanel() => (_hover, _scroller) = (new(Dispatcher), new(Dispatcher));
+
+    AwAUI.Threading.IDispatcher? Dispatcher() => Root?.Host?.Dispatcher;
+
+    protected override void OnUnmount() => EndDrag();
     string _shownPath = "";
+
+    string Parent => SshFiles.Parent(Browser.Path);
 
     StorageProvider Files => Root!.Host!.Platform.Files;
 
@@ -94,59 +104,136 @@ public sealed partial class FilePanel
         catch (Exception) { }
     }
 
-    void Upload(IEnumerable<string?> paths, RemoteFile? folder = null)
+    void Upload(IEnumerable<string?> paths)
     {
         Reset();
-        Browser.Upload([.. paths.OfType<string>()], folder);
+        Browser.Upload([.. paths.OfType<string>()]);
     }
 
-    /// <param name="folder">拖到了列表里的这个文件夹上；null 表示当前文件夹。</param>
-    void DragOver(DragEvent e, RemoteFile? folder)
+    // ---------------------------------------------------------------- 拖进来
+
+    void DragOver(DragEvent e) => DragOver(e, null);
+
+    /// <param name="folder">拖到了这个文件夹（列表里的，或“上一级”）上；null 表示当前文件夹。</param>
+    void DragOver(DragEvent e, string? folder)
     {
-        bool accepts = Browser.IsReady && FileBrowser.LocalPaths(e.Data).Count > 0;
-        e.Effect = accepts ? DragDropEffects.Copy : DragDropEffects.None;
-        _isDropTarget.Value = accepts;
-        _dropFolder.Value = accepts ? folder : null;
         e.StopPropagation();
+        if (!Browser.IsReady) return;
+        string target = folder ?? Browser.Path;
+        e.Effect = Browser.EffectOf(e, target);
+        bool accepts = e.Effect != DragDropEffects.None;
+        _dropTarget.Value = accepts ? target : null;
+        _dropHint.Value = accepts ? $"把{Dragged.Describe(e.Data)}{ActionOf(e)} {FolderName(target)}" : null;
+        bool holding = Dragged.HasFiles(e.Data);
+        // 拖着的文件夹自己不打开
+        bool opens = holding && folder is not null && !(RemoteDrag.Current is { } drag && drag.Browser == Browser && drag.Files.Exists(f => f.Path == folder));
+        _hover.Over(opens ? folder : null, () => { EndDrag(); Browser.Go(folder!); });
+        _scroller.Over(holding ? _list.Current : null, e.Position);
     }
 
-    void EndDrag() => (_isDropTarget.Value, _dropFolder.Value) = (false, null);
+    string ActionOf(DragEvent e) =>
+        RemoteDrag.Current is not { } drag ? "上传到" : drag.Browser == Browser && e.Effect == DragDropEffects.Move ? "移动到" : "复制到";
 
-    void Drop(DragEvent e, RemoteFile? folder)
+    static string FolderName(string path) => path == "/" ? "/" : FileBrowser.NameOf(path);
+
+    void EndDrag()
     {
+        (_dropTarget.Value, _dropHint.Value) = (null, null);
+        _hover.Cancel();
+        _scroller.Stop();
+    }
+
+    /// <summary>从一行移到另一行时也会收到“离开”，紧接着的“进入”会重新设置。</summary>
+    void DragLeave(DragEvent e) => (_dropTarget.Value, _dropHint.Value) = (null, null);
+
+    void LeavePanel(DragEvent e)
+    {
+        if (_root.Current?.GetBoundingClientRect().Contains(e.Position) == true) DragLeave(e);
+        else EndDrag();
+    }
+
+    void Drop(DragEvent e, string? folder)
+    {
+        e.StopPropagation();
         EndDrag();
-        e.StopPropagation();
-        Upload(FileBrowser.LocalPaths(e.Data), folder);
+        if (!Browser.IsReady) return;
+        string target = folder ?? Browser.Path;
+        e.Effect = Browser.EffectOf(e, target);
+        if (e.Effect == DragDropEffects.None) return;
+        Reset();
+        Browser.Drop(e, target);
     }
 
     // ---------------------------------------------------------------- 拖出去
 
+    readonly Ref<Element> _root = new(), _list = new();
     RemoteFile? _grabbed;
+    FileTransfer? _grabbedTransfer;
     Point _grabbedAt;
 
     void Grab(PointerEvent e, RemoteFile file)
     {
-        if (StartDrag is not null && e.Button == PointerButtons.Left) (_grabbed, _grabbedAt) = (file, e.Position);
+        if (e.Button == PointerButtons.Left) (_grabbed, _grabbedTransfer, _grabbedAt) = (file, null, e.Position);
     }
 
-    void Release() => _grabbed = null;
+    /// <summary>已经下载到本机的，可以从传输列表里直接拖走。</summary>
+    void Grab(PointerEvent e, FileTransfer transfer)
+    {
+        if (e.Button == PointerButtons.Left && transfer is { IsFinished: true, IsFailed: false, LocalPath: { } path } && (File.Exists(path) || Directory.Exists(path)))
+            (_grabbed, _grabbedTransfer, _grabbedAt) = (null, transfer, e.Position);
+    }
+
+    void Release() => (_grabbed, _grabbedTransfer) = (null, null);
 
     /// <summary>拖的是选中的文件之一时，选中的一起拖；否则只拖这一个。</summary>
     void DragOut(PointerEvent e)
     {
-        if (_grabbed is not { } file) return;
+        var (file, transfer) = (_grabbed, _grabbedTransfer);
+        if (file is null && transfer is null) return;
         if ((e.Buttons & PointerButtons.Left) == 0) { Release(); return; }
         if (Math.Abs(e.Position.X - _grabbedAt.X) + Math.Abs(e.Position.Y - _grabbedAt.Y) < MainPage.DragThreshold) return;
         Release();
         // 之后的鼠标事件归系统，框架收不到松开。不释放的话，下一次点击会算到这一行上
         for (var element = e.Target as Element; element is not null; element = element.Parent)
             if (element.HasPointerCapture(e.PointerId)) element.ReleasePointerCapture(e.PointerId);
-        if (!Browser.IsSelected(file)) Browser.Select(file, add: false);
-        StartDrag?.Invoke(Browser.ForDragging(Browser.Selection));
+        if (_root.Current is not { } root) return;
+        if (transfer is not null) DragLocal(root, transfer.LocalPath!);
+        else
+        {
+            if (!Browser.IsSelected(file!)) Browser.Select(file!, add: false);
+            DragRemote(root, Browser.Selection);
+        }
+    }
+
+    static async void DragLocal(Element from, string path)
+    {
+        try { await from.StartDragAsync(new() { Files = [new LocalItem(path)] }); }
+        catch (Exception) { } // async void：没有拖起来，再拖一次就是
+    }
+
+    async void DragRemote(Element from, List<RemoteFile> files)
+    {
+        var drag = RemoteDrag.Current = new(Browser, files);
+        _fetch.Value = null;
+        try
+        {
+            if (StartDrag is not null) await StartDrag(Browser.ForDragging(files), from);
+            else if (await from.StartDragAsync(new() { Custom = { ["application/x-remoteone-files"] = [1] } }, DragDropEffects.Copy | DragDropEffects.Move) == DragDropEffects.None)
+                _fetch.Value = files;
+        }
+        catch (Exception) { }
+        finally { if (RemoteDrag.Current == drag) RemoteDrag.Current = null; }
+    }
+
+    async void Fetch()
+    {
+        var files = _fetch.Value;
+        _fetch.Value = null;
+        if (files is not null) await Browser.DownloadTemporary(files);
     }
 
     string RowClass(RemoteFile file) =>
-        "file" + (Browser.IsSelected(file) ? " selected" : "") + (_dropFolder.Value?.Path == file.Path ? " target" : "");
+        "file" + (Browser.IsSelected(file) ? " selected" : "") + (_dropTarget.Value == file.Path ? " target" : "");
 
     static string Detail(RemoteFile file) => $"{file.Modified:yyyy-MM-dd HH:mm}" + (file.IsDirectory ? "" : " · " + FileBrowser.SizeText(file.Size)) + (file.IsLink ? " · 链接" : "");
 

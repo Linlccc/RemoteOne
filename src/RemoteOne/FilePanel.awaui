@@ -1,6 +1,8 @@
-<div id="files" class="@(_isDropTarget.Value && _dropFolder.Value is null ? "files drop" : "files")" @ondragenter="e => DragOver(e, null)" @ondragover="e => DragOver(e, null)" @ondragleave="_ => EndDrag()" @ondrop="e => Drop(e, null)" @onpointermove="DragOut" @onpointerup="_ => Release()" @onpointercancel="_ => Release()">
+<div @ref="_root" id="files" class="@(_dropTarget.Value is not null && _dropTarget.Value == Browser.Path ? "files drop" : "files")" @ondragenter="DragOver" @ondragover="DragOver" @ondragleave="LeavePanel" @ondrop="e => Drop(e, null)" @onpointermove="DragOut" @onpointerup="_ => Release()" @onpointercancel="_ => Release()">
     <div class="files-head">
-        <AwAUI.UI.Button id="files-up" class="icon-button" aria-label="上一级" disabled="@(!Browser.IsReady || Browser.Path == "/")" @onclick="Browser.Up"><Icon Document="@Icons.Up" Size="16px" /></AwAUI.UI.Button>
+        <div class="@(_dropTarget.Value is not null && _dropTarget.Value == Parent && Parent != Browser.Path ? "up target" : "up")" @ondragenter="e => DragOver(e, Parent)" @ondragover="e => DragOver(e, Parent)" @ondrop="e => Drop(e, Parent)">
+            <AwAUI.UI.Button id="files-up" class="icon-button" aria-label="上一级" disabled="@(!Browser.IsReady || Browser.Path == "/")" @onclick="Browser.Up"><Icon Document="@Icons.Up" Size="16px" /></AwAUI.UI.Button>
+        </div>
         <input id="files-path" class="input grow" aria-label="当前文件夹" @bind="Address" @onsubmit="() => Browser.Go(_address.Value)" />
         <AwAUI.UI.Button id="files-refresh" class="icon-button" aria-label="刷新" disabled="@(!Browser.IsReady)" @onclick="Browser.Refresh"><Icon Document="@Icons.Refresh" Size="15px" /></AwAUI.UI.Button>
         <AwAUI.UI.Button id="files-close" class="icon-button" aria-label="关闭文件面板" @onclick="() => OnClose?.Invoke()"><Icon Document="@Icons.Close" Size="16px" /></AwAUI.UI.Button>
@@ -38,14 +40,38 @@
                 </div>
             </div>
         }
-        @if (Browser.UploadQuestion is { } question)
+        @if (Browser.Question is { } question)
         {
             <div class="files-ask">
-                <text id="files-overwrite" class="notice">@question</text>
-                <div class="row end">
-                    <Button id="files-overwrite-cancel" @onclick="() => Browser.AnswerUpload(false)">取消</Button>
-                    <Button id="files-overwrite-ok" IsAccent="true" @onclick="() => Browser.AnswerUpload(true)">覆盖</Button>
+                <text id="files-overwrite" class="notice">@question.Text</text>
+                <div class="row end wrap">
+                    <Button id="files-overwrite-cancel" @onclick="() => question.Answer(null)">取消</Button>
+                    @if (question.CanSkip)
+                    {
+                        <Button id="files-skip" @onclick="() => question.Answer(Conflict.Skip)">跳过同名的</Button>
+                    }
+                    <Button id="files-keep-both" IsAccent="@(!question.CanOverwrite)" @onclick="() => question.Answer(Conflict.KeepBoth)">两个都保留</Button>
+                    @if (question.CanOverwrite)
+                    {
+                        <Button id="files-overwrite-ok" IsAccent="true" @onclick="() => question.Answer(Conflict.Overwrite)">覆盖</Button>
+                    }
                 </div>
+            </div>
+        }
+        @if (Browser.Moved is { } moved)
+        {
+            <div class="files-bar">
+                <text id="files-moved" class="bar-text">@moved</text>
+                <AwAUI.UI.Button id="files-undo" class="file-tool" @onclick="Browser.UndoMove">撤销</AwAUI.UI.Button>
+                <AwAUI.UI.Button id="files-moved-close" class="mini" aria-label="关闭" @onclick="Browser.ForgetMove"><Icon Document="@Icons.Close" Size="13px" /></AwAUI.UI.Button>
+            </div>
+        }
+        @if (_fetch.Value is not null)
+        {
+            <div class="files-bar">
+                <text class="bar-text">要放到别的程序里，先取回本机，再从下面的传输列表拖过去。</text>
+                <AwAUI.UI.Button id="files-fetch" class="file-tool" @onclick="Fetch">取回</AwAUI.UI.Button>
+                <AwAUI.UI.Button id="files-fetch-close" class="mini" aria-label="关闭" @onclick="() => _fetch.Value = null"><Icon Document="@Icons.Close" Size="13px" /></AwAUI.UI.Button>
             </div>
         }
         <div class="files-row">
@@ -56,14 +82,14 @@
     {
         <text id="files-error" class="error files-text">@Browser.Error</text>
     }
-    <div class="files-list">
+    <div @ref="_list" id="files-list" class="files-list">
         @if (!Browser.IsReady && Browser.IsBusy)
         {
             <text class="muted files-text">正在连接…</text>
         }
         @foreach (var file in Browser.Matches.Take(FileBrowser.MaxShown))
         {
-            <div @key="file.Path" class="file-row" @onpointerdown="e => Grab(e, file)" @ondragenter="e => DragOver(e, file.IsDirectory ? file : null)" @ondragover="e => DragOver(e, file.IsDirectory ? file : null)" @ondrop="e => Drop(e, file.IsDirectory ? file : null)">
+            <div @key="file.Path" class="file-row" @onpointerdown="e => Grab(e, file)" @ondragenter="e => DragOver(e, file.IsDirectory ? file.Path : null)" @ondragover="e => DragOver(e, file.IsDirectory ? file.Path : null)" @ondrop="e => Drop(e, file.IsDirectory ? file.Path : null)">
             <AwAUI.UI.Button id="@($"file-{file.Name}")" class="@RowClass(file)" @onclick="e => Click(file, e.Modifiers)" @ondoubleclick="_ => Open(file)">
                 <Icon Document="@(file.IsDirectory ? Icons.Folder : Icons.File)" Size="17px" />
                 <div class="file-text">
@@ -95,7 +121,7 @@
             <div class="transfers-list">
                 @foreach (var transfer in Browser.Transfers)
                 {
-                    <div @key="transfer" class="transfer">
+                    <div @key="transfer" id="@($"transfer-{transfer.Name}")" class="transfer" @onpointerdown="e => Grab(e, transfer)">
                         <Icon Document="@(transfer.IsUpload ? Icons.Export : Icons.Import)" Size="15px" />
                         <div class="file-text">
                             <text class="file-name">@transfer.Name</text>
@@ -114,6 +140,10 @@
             </div>
         </div>
     }
+    @if (_dropHint.Value is { } hint)
+    {
+        <div class="drop-label"><text id="files-hint" class="drop-label-text">@hint</text></div>
+    }
 </div>
 
 <style>
@@ -122,6 +152,7 @@
     .grow { flex: 1; min-width: 0; }
     .row { display: flex; gap: 10px; align-items: center; }
     .row.end { justify-content: flex-end; }
+    .row.wrap { flex-wrap: wrap; }
     .notice { font-size: 13px; color: var(--aw-warning); }
     .error { font-size: 13px; color: var(--aw-danger); }
     .icon-button { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 32px; padding: 0; border: none; border-radius: 6px; background-color: transparent; color: var(--aw-text-muted); }
@@ -134,7 +165,7 @@
     .danger-button { height: 32px; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; background-color: transparent; color: var(--aw-danger); font-size: 14px; }
     .danger-button:hover { border-color: var(--aw-danger); }
 
-    .files { display: flex; flex-direction: column; flex-shrink: 0; width: 380px; max-width: 60%; min-height: 0; box-sizing: border-box; background-color: var(--aw-bg); color: var(--aw-text); border-left: 1px solid var(--aw-border); }
+    .files { position: relative; display: flex; flex-direction: column; flex-shrink: 0; width: 380px; max-width: 60%; min-height: 0; box-sizing: border-box; background-color: var(--aw-bg); color: var(--aw-text); border-left: 1px solid var(--aw-border); }
     .files.drop { border-left: 3px solid var(--aw-accent); background-color: var(--aw-surface); }
     .files-head { display: flex; align-items: center; gap: 4px; flex-shrink: 0; padding: 8px 8px 6px 8px; }
     .files-tools { display: flex; flex-wrap: wrap; gap: 4px; flex-shrink: 0; padding: 0 8px 8px 8px; }
@@ -143,6 +174,12 @@
     .file-tool.danger-text { color: var(--aw-danger); }
     .files-row { display: flex; gap: 8px; align-items: center; flex-shrink: 0; padding: 0 8px 8px 8px; }
     .files-ask { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; margin: 0 8px 8px 8px; padding: 10px 12px; border: 1px solid var(--aw-border); border-radius: 6px; background-color: var(--aw-surface); }
+    .files-bar { display: flex; align-items: center; gap: 6px; flex-shrink: 0; margin: 0 8px 8px 8px; padding: 6px 6px 6px 12px; border-radius: 6px; background-color: var(--aw-control-pressed); }
+    .bar-text { flex: 1; min-width: 0; font-size: 12px; word-break: break-word; }
+    .up { display: flex; flex-shrink: 0; border: 2px solid transparent; border-radius: 8px; }
+    .up.target { border-color: var(--aw-accent); background-color: rgba(0, 120, 212, 0.22); }
+    .drop-label { position: absolute; left: 0; bottom: 14px; width: 100%; box-sizing: border-box; padding: 0 12px; display: flex; justify-content: center; pointer-events: none; }
+    .drop-label-text { max-width: 100%; padding: 7px 12px; border-radius: 8px; background-color: rgba(0, 0, 0, 0.82); color: #ffffff; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .files-text { flex-shrink: 0; padding: 4px 14px 8px 14px; }
     .files-list { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 6px 6px; }
     .file-row { display: flex; flex-shrink: 0; }

@@ -19,7 +19,7 @@ public sealed partial class MainPage
     List<string> GroupNames =>
         [.. _profiles.Value.Select(p => p.Group).Where(g => g.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.CurrentCultureIgnoreCase)];
 
-    /// <summary>符合搜索的电脑，收藏的在最前面，其余按分组名排列，没有分组的在最后；组内保持添加的顺序。</summary>
+    /// <summary>符合搜索的电脑，收藏的在最前面，其余按分组名排列，没有分组的在最后；组内保持列表的顺序，可以拖动调整。</summary>
     List<ProfileGroup> VisibleGroups =>
         [.. _profiles.Value.Index().Where(p => Matches(p.Item))
             .GroupBy(p => p.Item.IsFavorite ? Favorites : p.Item.Group, StringComparer.OrdinalIgnoreCase)
@@ -63,7 +63,7 @@ public sealed partial class MainPage
         _ => "tile ssh",
     };
 
-    SessionTab? TabOf(ConnectionProfile profile) => _tabs.Value.FindLast(t => t.Profile.Id == profile.Id);
+    SessionTab? TabOf(ConnectionProfile profile) => Pages.SelectMany(p => p._tabs.Value).LastOrDefault(t => t.Profile.Id == profile.Id);
 
     static string DotClass(SessionTab tab) =>
         tab.Session is null && tab.Retry.Length == 0 ? "dot off" : tab.Status.Length > 0 ? "dot busy" : "dot";

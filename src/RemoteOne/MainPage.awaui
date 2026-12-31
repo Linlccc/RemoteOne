@@ -2,18 +2,29 @@
     @if (_tabs.Value.Count > 0 && (!IsImmersive || _showBar.Value))
     {
         <div class="@(IsImmersive ? "toolbar floating" : "toolbar")">
-            <ToolTip Content="@("主页")" Side="@Side.Bottom">
-                <AwAUI.UI.Button id="new-tab" class="@(_active.Value is null ? "icon-button on" : "icon-button")" aria-label="主页" @onclick="() => Activate(null)">
-                    <Icon Document="@Icons.Home" Size="17px" />
-                </AwAUI.UI.Button>
-            </ToolTip>
-            <div id="tabs" class="tabs" @onpointermove="MoveTab" @onpointerup="DropTab" @onpointercancel="DropTab">
+            @if (Main is null)
+            {
+                <ToolTip Content="@("主页")" Side="@Side.Bottom">
+                    <AwAUI.UI.Button id="new-tab" class="@(_active.Value is null ? "icon-button on" : "icon-button")" aria-label="主页" @onclick="() => Activate(null)">
+                        <Icon Document="@Icons.Home" Size="17px" />
+                    </AwAUI.UI.Button>
+                </ToolTip>
+            }
+            else
+            {
+                <ToolTip Content="@("放回主窗口")" Side="@Side.Bottom">
+                    <AwAUI.UI.Button id="return-main" class="icon-button" aria-label="放回主窗口" @onclick="ReturnToMain">
+                        <Icon Document="@Icons.Return" Size="17px" />
+                    </AwAUI.UI.Button>
+                </ToolTip>
+            }
+            <div id="tabs" class="@(_stripTarget.Value ? "tabs target" : "tabs")" @onpointermove="MoveTab" @onpointerleave="MoveTab" @onpointerup="DropTab" @onpointercancel="_ => CancelTab()">
                 @for (int i = 0; i < _tabs.Value.Count; i++)
                 {
                     int index = i;
                     var tab = _tabs.Value[i];
-                    <div @key="tab" id="@TabId(tab)" class="@TabClass(tab)" @onpointerdown="e => GrabTab(e, tab)">
-                        <AwAUI.UI.Button id="@($"tab-{index}")" class="tab-name" @onclick="() => { if (!WasDragged()) Activate(tab); }">
+                    <div @key="tab" id="@TabId(tab)" class="@TabClass(tab)" @onpointerdown="e => GrabTab(e, tab)" @ondragenter="e => DragOverTab(e, tab)" @ondragover="e => DragOverTab(e, tab)" @ondragleave="_ => LeaveTab()" @ondrop="e => DropOnTab(e, tab)">
+                        <AwAUI.UI.Button id="@($"tab-{index}")" class="tab-name" @onclick="() => { if (!WasDragged()) SwitchTo(tab); }">
                             <div class="@DotClass(tab)"></div>
                             <text class="tab-title">@tab.Profile.DisplayName</text>
                             @if (tab.Status.Length > 0)
@@ -62,10 +73,10 @@
                         </AwAUI.UI.Button>
                     </ToolTip>
                     <ToolTip Content="@(OperatingSystem.IsMacOS() ? "缩小文字（⌘-）" : "缩小文字（Ctrl+-）")" Side="@Side.Bottom">
-                        <AwAUI.UI.Button id="font-smaller" class="icon-button" aria-label="缩小文字" @onclick="() => SetFontSize(_fontSize.Value - 1)"><text class="font-small">A</text></AwAUI.UI.Button>
+                        <AwAUI.UI.Button id="font-smaller" class="icon-button" aria-label="缩小文字" @onclick="() => SetFontSize(FontSize.Value - 1)"><text class="font-small">A</text></AwAUI.UI.Button>
                     </ToolTip>
                     <ToolTip Content="@(OperatingSystem.IsMacOS() ? "放大文字（⌘+）" : "放大文字（Ctrl++）")" Side="@Side.Bottom">
-                        <AwAUI.UI.Button id="font-larger" class="icon-button" aria-label="放大文字" @onclick="() => SetFontSize(_fontSize.Value + 1)"><text class="font-large">A</text></AwAUI.UI.Button>
+                        <AwAUI.UI.Button id="font-larger" class="icon-button" aria-label="放大文字" @onclick="() => SetFontSize(FontSize.Value + 1)"><text class="font-large">A</text></AwAUI.UI.Button>
                     </ToolTip>
                 }
                 <ToolTip Content="@(_fullScreen.Value ? "退出全屏" : "全屏")" Side="@Side.Bottom">
@@ -83,113 +94,28 @@
     }
     @if (_active.Value is { } active)
     {
-        <div class="screen">
-            @if (active.Session is { } session)
+        <div @ref="_paneArea" id="panes" class="screen" @onpointermove="MoveDivider" @onpointerup="DropDivider" @onpointercancel="DropDivider">
+            @{ var layout = LayoutOf(active); var boxes = layout.Boxes; }
+            @foreach (var (tab, box) in boxes)
             {
-                @if (active.Terminal is { } terminal)
-                {
-                    <div id="terminal" class="terminal" @ondragenter="e => DragUpload(e, active)" @ondragover="e => DragUpload(e, active)" @ondragleave="_ => _uploadTarget.Value = false" @ondrop="e => DropUpload(e, active)">
-                        @(new TerminalScreen(terminal, _fontSize, screen => _focusScreen = screen.Focus, TerminalShortcut) { Key = session })
-                        @if (_uploadTarget.Value)
-                        {
-                            <div id="drop-hint" class="drop-hint">
-                                <Icon Document="@Icons.Export" Size="22px" />
-                                <text class="drop-title">松开后上传</text>
-                                <text class="muted drop-path">@($"到 {active.UploadTarget}")</text>
-                            </div>
-                        }
-                        @if (_searching.Value)
-                        {
-                            <div class="@(IsImmersive && _showBar.Value ? "finder lowered" : "finder")" @onkeydown="SearchKey">
-                                <FocusScope OnMountAutoFocus="@(e => FocusField(e, "terminal-search-text"))">
-                                <div class="row">
-                                    <input id="terminal-search-text" class="input finder-text" aria-label="查找" placeholder="查找" value="@_terminalSearch.Value" @oninput="e => SearchTerminal(e.Value)" />
-                                    <text id="terminal-search-count" class="muted finder-count">@SearchCount(terminal)</text>
-                                    <AwAUI.UI.Button id="search-previous" class="mini" aria-label="上一个" @onclick="() => NextResult(false)"><Icon Document="@Icons.Hide" Size="15px" /></AwAUI.UI.Button>
-                                    <AwAUI.UI.Button id="search-next" class="mini" aria-label="下一个" @onclick="() => NextResult(true)"><Icon Document="@Icons.Expanded" Size="15px" /></AwAUI.UI.Button>
-                                    <AwAUI.UI.Button id="search-close" class="mini" aria-label="关闭查找" @onclick="CloseSearch"><Icon Document="@Icons.Close" Size="14px" /></AwAUI.UI.Button>
-                                </div>
-                                </FocusScope>
-                            </div>
-                        }
-                    </div>
-                }
-                @if (session is DesktopSession desktop)
-                {
-                    <div id="desktop" class="terminal" @ondragenter="e => DragToScreen(e, active)" @ondragover="e => DragToScreen(e, active)" @ondragleave="_ => _screenDrop.Value = null" @ondrop="e => DropOnScreen(e, active)">
-                        @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => (_screen, _focusScreen) = (screen, screen.Focus)) { Key = session })
-                        @if ((_screenDrop.Value ?? active.Notice) is { Length: > 0 } note)
-                        {
-                            <div class="@(_screenDrop.Value is null ? "drop-note" : "drop-note over")"><text id="drop-note" class="drop-note-text">@note</text></div>
-                        }
-                    </div>
-                }
-                @if (active.Files is { } browser)
-                {
-                    <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" StartDrag="@StartFileDrag" />
-                }
-                @if (session is DesktopSession target && _showKeys.Value && !active.Profile.ViewOnly && (!IsImmersive || _showBar.Value))
-                {
-                    <div class="@(IsImmersive ? "keys lowered" : "keys")">
-                        @foreach (var special in SpecialKeys.Skip(1))
-                        {
-                            <AwAUI.UI.Button @key="special.Id" id="@($"key-{special.Id}")" class="key" @onclick="() => SendKeys(target, special.Keys)">@special.Label</AwAUI.UI.Button>
-                        }
-                    </div>
-                }
-                @if (IsImmersive)
-                {
-                    <div class="@(_showBar.Value ? "peek lowered" : "peek")">
-                        <AwAUI.UI.Button id="peek" class="peek-button" aria-label="@(_showBar.Value ? "收起工具栏" : "显示工具栏")" @onclick="ToggleBar">
-                            <Icon Document="@(_showBar.Value ? Icons.Hide : Icons.Expanded)" Size="14px" />
-                        </AwAUI.UI.Button>
-                    </div>
-                }
-            }
-            else
-            {
-                <div class="ended">
-                    <div class="dialog">
-                        <div class="dialog-head">
-                            <div class="tile warn"><Icon Document="@Icons.Offline" Size="20px" /></div>
-                            <text class="dialog-title">@($"未连接到 {active.Profile.DisplayName}")</text>
-                        </div>
-                        <text id="session-error" class="error">@active.Error</text>
-                        @if (active.Retry.Length > 0)
-                        {
-                            <text id="retry" class="muted">@active.Retry</text>
-                        }
-                        <div class="row end">
-                            <Button id="close-failed" @onclick="() => Close(active)">关闭</Button>
-                            <Button id="edit-failed" @onclick="() => EditFailed(active)">修改连接</Button>
-                            <Button id="reconnect" IsAccent="true" @onclick="() => Reconnect(active)">重新连接</Button>
-                        </div>
-                    </div>
+                <div @key="tab" id="@($"pane-{TabId(tab)}")" class="pane-box" style="@BoxStyle(box)">
+                    <SessionPane Page="@this" Tab="@tab" IsActive="@(tab == active)" IsSplit="@(boxes.Count > 1)" />
                 </div>
             }
-            @if (active.Prompt is { } prompt)
+            @foreach (var divider in layout.Dividers)
             {
-                <div class="overlay center">
-                    <div class="dialog">
-                        <div class="dialog-head">
-                            <div class="tile warn"><Icon Document="@Icons.Warning" Size="20px" /></div>
-                            <text class="dialog-title">@(prompt.IsHostKey ? prompt.Changed ? "服务器的指纹变了" : "第一次连接这台服务器" : prompt.Changed ? "服务器证书变了" : "无法验证服务器身份")</text>
-                        </div>
-                        <text>@(prompt.IsHostKey ? prompt.Changed
-                            ? "这台服务器的指纹和你上次信任的不同。可能是对方重装了系统，也可能有人在冒充它。确认之前不会登录。"
-                            : "请和服务器上的指纹核对，一致再继续。确认之前不会登录，以后指纹变化会再次提醒。"
-                            : prompt.Changed
-                            ? "这台服务器的证书和你上次信任的不同。可能是对方重装系统或证书到期更换，也可能有人在冒充它。确认之前不会发送密码。"
-                            : "这台服务器用的是自签名证书，第一次连接 Windows 电脑时很常见。确认之前不会发送密码。")</text>
-                        <div class="certificate">
-                            <text class="muted">@($"{prompt.Endpoint} · {prompt.Subject}")</text>
-                            <text class="fingerprint">@(prompt.IsHostKey ? prompt.Fingerprint : $"SHA-256 {prompt.Fingerprint}")</text>
-                        </div>
-                        <div class="row end">
-                            <Button id="cert-cancel" IsAccent="@prompt.Changed" @onclick="() => active.AnswerPrompt(false)">取消</Button>
-                            <Button id="cert-trust" IsAccent="@(!prompt.Changed)" @onclick="() => active.AnswerPrompt(true)">信任并连接</Button>
-                        </div>
-                    </div>
+                <div @key="divider.Id" class="@(divider.IsVertical ? "divider vertical" : "divider horizontal")" style="@DividerStyle(divider)" @onpointerdown="e => GrabDivider(e, divider)"></div>
+            }
+            @if (_splitPreview.Value is { } preview)
+            {
+                <div id="split-preview" class="split-preview" style="@BoxStyle(preview)"></div>
+            }
+            @if (IsImmersive)
+            {
+                <div class="@(_showBar.Value ? "peek lowered" : "peek")">
+                    <AwAUI.UI.Button id="peek" class="peek-button" aria-label="@(_showBar.Value ? "收起工具栏" : "显示工具栏")" @onclick="ToggleBar">
+                        <Icon Document="@(_showBar.Value ? Icons.Hide : Icons.Expanded)" Size="14px" />
+                    </AwAUI.UI.Button>
                 </div>
             }
         </div>
@@ -287,11 +213,18 @@
                 {
                     <text id="message" class="banner">@_message.Value</text>
                 }
-                <div id="groups" class="content" @onpointermove="MoveCard" @onpointerup="DropCard" @onpointercancel="CancelCard">
+                @if (_selectedCards.Value.Count > 0)
+                {
+                    <div class="banner chosen-bar">
+                        <text id="chosen-count" class="grow">@($"选中了 {_selectedCards.Value.Count} 台，拖其中一台就会一起移动。")</text>
+                        <AwAUI.UI.Button id="chosen-clear" class="bar-button" @onclick="() => _selectedCards.Value = []">取消选择</AwAUI.UI.Button>
+                    </div>
+                }
+                <div id="groups" class="content" @onpointermove="MoveCard" @onpointerup="DropCard" @onpointercancel="_ => CancelCard()">
                     @{ var groups = VisibleGroups; bool titled = groups.Count > 1 || groups is [{ Name.Length: > 0 }]; }
                     @foreach (var group in groups)
                     {
-                        <div @key="group.Name" id="@GroupBoxId(group.Name)" class="@(_cardTarget.Value == group.Name ? "group target" : "group")">
+                        <div @key="group.Name" id="@GroupBoxId(group.Name)" class="@GroupClass(group.Name)">
                             @if (titled)
                             {
                                 <AwAUI.UI.Button id="@($"group-{group.Name}")" class="group-header" aria-expanded="@(IsExpanded(group.Name) ? "true" : "false")" @onclick="() => ToggleGroup(group.Name)">
@@ -306,8 +239,8 @@
                                 @foreach (var (i, item) in group.Items)
                                 {
                                     var open = TabOf(item);
-                                    <div @key="item.Id" class="@(_draggingCard.Value == item.Id ? "card dragging" : "card")" @onpointerdown="e => GrabCard(e, item, titled, group.Name)">
-                                        <AwAUI.UI.Button id="@($"profile-connect-{i}")" class="card-main" aria-label="@($"连接 {item.DisplayName}")" @onclick="() => { if (!WasDragged()) ConnectTo(item); }">
+                                    <div @key="item.Id" id="@CardId(item)" class="@CardClass(item)" @onpointerdown="e => GrabCard(e, item, group.Name)">
+                                        <AwAUI.UI.Button id="@($"profile-connect-{i}")" class="card-main" aria-label="@($"连接 {item.DisplayName}")" @onclick="e => ClickCard(item, e.Modifiers)">
                                             <div class="@TileClass(item.Protocol)"><Icon Document="@(item.Protocol == RemoteProtocol.Ssh ? Icons.Command : Icons.Monitor)" Size="20px" /></div>
                                             <div class="card-text">
                                                 <text class="card-name with-actions">@item.DisplayName</text>
@@ -352,6 +285,30 @@
                 }
             </div>
 
+            @if (_draggingCards.Value.Count > 0)
+            {
+                <div class="new-group-bar">
+                    <div @ref="_newGroupZone" id="new-group-zone" class="@(_newGroupTarget.Value ? "new-group target" : "new-group")">
+                        <Icon Document="@Icons.Add" Size="16px" />
+                        <text>@(_draggingCards.Value.Count > 1 ? $"把 {_draggingCards.Value.Count} 台放进新分组" : "放进新分组")</text>
+                    </div>
+                </div>
+            }
+            @if (_newGroupFor.Value is not null)
+            {
+                <FocusScope Trapped="true" Loop="true" OnMountAutoFocus="@(e => FocusField(e, "new-group-name"))">
+                <div class="overlay center" @onkeydown="GroupKey">
+                    <div class="dialog">
+                        <text class="dialog-title">新分组</text>
+                        <input id="new-group-name" class="input" aria-label="分组名称" placeholder="分组名称" @bind="_newGroupName" @onsubmit="CreateGroup" />
+                        <div class="row end">
+                            <Button id="new-group-cancel" @onclick="() => _newGroupFor.Value = null">取消</Button>
+                            <Button id="new-group-ok" IsAccent="true" @onclick="CreateGroup">确定</Button>
+                        </div>
+                    </div>
+                </div>
+                </FocusScope>
+            }
             @if (_transfer.Value == Transfer.Export)
             {
                 <FocusScope Trapped="true" Loop="true">
@@ -779,6 +736,25 @@
             }
         </div>
     }
+    @if (_tabHint.Value.Length > 0)
+    {
+        <div class="tab-hint"><text id="tab-hint" class="tab-hint-text">@_tabHint.Value</text></div>
+    }
+    @if (_confirmClose.Value)
+    {
+        <FocusScope Trapped="true" Loop="true">
+        <div class="overlay center">
+            <div class="dialog">
+                <text class="dialog-title">@($"还有 {_windows.Value.Count} 个独立窗口开着")</text>
+                <text>关闭主窗口会退出 RemoteOne，所有连接都会断开。</text>
+                <div class="row end">
+                    <Button id="close-cancel" @onclick="() => _confirmClose.Value = false">取消</Button>
+                    <Button id="close-all" IsAccent="true" @onclick="CloseEverything">全部关闭</Button>
+                </div>
+            </div>
+        </div>
+        </FocusScope>
+    }
 </div>
 
 <style>
@@ -805,6 +781,11 @@
     .tabs { display: flex; gap: 4px; min-width: 0; flex-shrink: 1; overflow-x: auto; }
     .tab { display: flex; align-items: center; flex-shrink: 0; height: 32px; border-radius: 6px; }
     .tab:hover { background-color: var(--aw-control-pressed); }
+    .tabs.target { border-radius: 6px; background-color: rgba(0, 120, 212, 0.35); }
+    .tab.shown { background-color: var(--aw-control-pressed); }
+    .tab.drop { background-color: rgba(0, 120, 212, 0.35); }
+    .tab-hint { position: absolute; left: 0; bottom: 22px; width: 100%; z-index: 4; display: flex; justify-content: center; pointer-events: none; }
+    .tab-hint-text { max-width: 90%; padding: 8px 14px; border-radius: 8px; background-color: rgba(0, 0, 0, 0.82); color: #ffffff; }
     .tab.dragging { opacity: 0.6; }
     .tab.selected { background-color: var(--aw-control); }
     .tab-name { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 4px 0 12px; border: none; background-color: transparent; color: var(--aw-text); }
@@ -819,24 +800,15 @@
     .dot.off { background-color: var(--aw-danger); }
 
     .screen { position: relative; display: flex; flex: 1; min-height: 0; width: 100%; background-color: #000000; }
-    .terminal { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
-    .drop-hint { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border: 3px solid var(--aw-accent); background-color: rgba(0, 0, 0, 0.72); color: #ffffff; pointer-events: none; }
-    .drop-title { font-size: 16px; font-weight: 600; }
-    .drop-path { max-width: 90%; color: #c8c8c8; word-break: break-all; }
-    .drop-note { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: flex-start; justify-content: center; padding: 14px; pointer-events: none; }
-    .drop-note.over { border: 3px solid var(--aw-accent); padding: 11px; }
-    .drop-note-text { max-width: 90%; padding: 8px 14px; border-radius: 8px; background-color: rgba(0, 0, 0, 0.82); color: #ffffff; }
-    .finder { position: absolute; width: 370px; right: 18px; top: 10px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); color: var(--aw-text); }
-    .finder.lowered { top: 54px; }
-    .finder-text { flex: 1; height: 28px; }
-    .finder-count { flex-shrink: 0; white-space: nowrap; }
+    .pane-box { position: absolute; display: flex; min-width: 0; min-height: 0; }
+    .divider { position: absolute; z-index: 1; background-color: transparent; }
+    .divider:hover { background-color: var(--aw-accent); }
+    .divider.vertical { width: 7px; margin-left: -3px; cursor: col-resize; }
+    .divider.horizontal { height: 7px; margin-top: -3px; cursor: row-resize; }
+    .split-preview { position: absolute; z-index: 2; box-sizing: border-box; border: 3px solid var(--aw-accent); background-color: rgba(0, 120, 212, 0.35); pointer-events: none; }
     .font-small { font-size: 12px; font-weight: 600; }
     .font-large { font-size: 17px; font-weight: 600; }
     .forward { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 10px; border-radius: 6px; background-color: var(--aw-control-pressed); font-size: 13px; }
-    .keys { position: absolute; right: 12px; top: 12px; display: flex; flex-direction: column; gap: 2px; padding: 6px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); }
-    .keys.lowered { top: 56px; }
-    .key { height: 32px; padding: 0 14px; border: none; border-radius: 5px; background-color: transparent; color: var(--aw-text); font-size: 13px; text-align: left; }
-    .key:hover { background-color: var(--aw-control-pressed); }
     .peek { position: absolute; left: 0; top: 6px; width: 100%; display: flex; justify-content: center; pointer-events: none; }
     .peek.lowered { top: 50px; }
     .peek-button { display: flex; align-items: center; justify-content: center; width: 52px; height: 20px; padding: 0; border: none; border-radius: 10px; background-color: rgba(60, 60, 60, 0.75); color: #ffffff; pointer-events: auto; }
@@ -865,6 +837,13 @@
     .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 12px; }
     .card { position: relative; display: flex; min-width: 0; border: 1px solid var(--aw-border); border-radius: 8px; background-color: var(--aw-surface); }
     .card.dragging { opacity: 0.5; }
+    .card.chosen { border-color: var(--aw-accent); background-color: rgba(0, 120, 212, 0.16); }
+    .card.slot-before { box-shadow: -7px 0 0 -3px var(--aw-accent); }
+    .card.slot-after { box-shadow: 7px 0 0 -3px var(--aw-accent); }
+    .chosen-bar { display: flex; align-items: center; gap: 8px; }
+    .new-group-bar { position: absolute; left: 0; bottom: 18px; width: 100%; z-index: 3; display: flex; justify-content: center; pointer-events: none; }
+    .new-group { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 24px; border: 2px dashed var(--aw-accent); border-radius: 10px; background-color: var(--aw-surface); color: var(--aw-text); }
+    .new-group.target { border-style: solid; background-color: var(--aw-accent); color: #ffffff; }
     .card:hover { border-color: var(--aw-accent); }
     .card-main { display: flex; align-items: flex-start; gap: 12px; flex: 1; min-width: 0; padding: 14px; border: none; border-radius: 8px; background-color: transparent; color: var(--aw-text); text-align: left; }
     .tile { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 8px; background-color: rgba(0, 120, 212, 0.14); color: var(--aw-accent); }
@@ -914,10 +893,7 @@
     .danger-button { height: 32px; padding: 0 12px; border: 1px solid transparent; border-radius: 4px; background-color: transparent; color: var(--aw-danger); font-size: 14px; }
     .danger-button:hover { border-color: var(--aw-danger); }
 
-    .ended { flex: 1; display: flex; align-items: center; justify-content: center; background-color: var(--aw-bg); }
     .dialog { display: flex; flex-direction: column; gap: 14px; width: 440px; max-width: 92%; box-sizing: border-box; padding: 22px; border-radius: 10px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); color: var(--aw-text); }
     .dialog-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
     .dialog-title { flex: 1; min-width: 0; font-size: 17px; line-height: 24px; font-weight: 600; }
-    .certificate { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 6px; background-color: var(--aw-bg); }
-    .fingerprint { font-size: 12px; font-family: monospace; word-break: break-all; }
 </style>

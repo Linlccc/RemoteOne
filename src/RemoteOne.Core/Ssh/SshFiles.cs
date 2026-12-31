@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using System.Net.Sockets;
 using Renci.SshNet;
 using Renci.SshNet.Common;
@@ -99,6 +100,14 @@ public sealed class SshFiles : IDisposable
         return true;
     }, default);
 
+    /// <summary>同一台服务器上移动，不经过本机。目标位置已经有东西时失败。</summary>
+    public Task MoveAsync(string path, string newPath) => Run(async () =>
+    {
+        if (await _client.ExistsAsync(newPath)) throw new RemoteSessionException("已经有同名的文件或文件夹");
+        await _client.RenameFileAsync(path, newPath, default);
+        return true;
+    }, default);
+
     /// <summary>目录连同里面的内容一起删除。</summary>
     public Task DeleteAsync(RemoteFile file, CancellationToken ct = default) => Run(async () => { await DeleteCoreAsync(file, ct); return true; }, ct);
 
@@ -108,6 +117,45 @@ public sealed class SshFiles : IDisposable
             foreach (var child in await ListAsync(file.Path, ct)) await DeleteCoreAsync(child, ct);
         await file.Source.DeleteAsync(ct);
     }
+
+    /// <summary>文件自己，或目录和里面的一切；目录排在它的内容前面。本机路径用 / 隔开，已经换成本机允许而且互不重复的名字。</summary>
+    public Task<List<(RemoteFile File, string LocalPath)>> ListTreeAsync(RemoteFile file, CancellationToken ct) => Run(async () =>
+    {
+        List<(RemoteFile, string)> found = [];
+        await Visit(file, LocalName(file.Name));
+        return found;
+
+        async Task Visit(RemoteFile item, string path)
+        {
+            if (!item.IsDirectory && !item.IsRegular) return;
+            found.Add((item, path));
+            if (!item.IsDirectory) return;
+            HashSet<string> taken = new(StringComparer.OrdinalIgnoreCase);
+            foreach (var child in await ListAsync(item.Path, ct))
+            {
+                if (child.IsDirectory && child.IsLink) continue; // 可能绕回来
+                string name = UniqueName(LocalName(child.Name), taken.Contains);
+                taken.Add(name);
+                await Visit(child, path + "/" + name);
+            }
+        }
+    }, ct);
+
+    /// <summary>从头到尾读一遍文件；读到的速度跟着取用的速度走。</summary>
+    public Stream OpenRead(RemoteFile file, CancellationToken ct)
+    {
+        var pipe = new Pipe(PipeSettings);
+        _ = Task.Run(async () =>
+        {
+            Exception? failure = null;
+            try { await _client.DownloadFileAsync(file.Path, pipe.Writer.AsStream(leaveOpen: true), ct); }
+            catch (Exception e) { failure = e is IOException ? e : new IOException(e.Message, e); }
+            await pipe.Writer.CompleteAsync(failure);
+        }, CancellationToken.None);
+        return pipe.Reader.AsStream();
+    }
+
+    static readonly PipeOptions PipeSettings = new(pauseWriterThreshold: 4 << 20, resumeWriterThreshold: 2 << 20, useSynchronizationContext: false);
 
     /// <summary>下载到本机目录，目录连同里面的内容一起下载。重名时另取名字，不覆盖已有的文件。</summary>
     /// <param name="progress">新收到的字节数，在网络线程上调用。</param>
@@ -148,13 +196,55 @@ public sealed class SshFiles : IDisposable
         finally { File.Delete(temp); }
     }
 
-    /// <summary>上传到服务器的目录，目录连同里面的内容一起上传，同名的文件会被覆盖。</summary>
+    /// <summary>上传成服务器上的 <paramref name="target"/>，目录连同里面的内容一起上传，同名的文件会被覆盖。</summary>
     /// <param name="progress">新发出的字节数，在网络线程上调用。</param>
-    public Task UploadAsync(string path, string directory, Action<long> progress, CancellationToken ct) => Run(async () =>
+    public Task UploadAsync(string path, string target, Action<long> progress, CancellationToken ct) => Run(async () =>
     {
-        await UploadCoreAsync(path, Combine(directory, System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(path))), progress, ct);
+        await UploadCoreAsync(path, target, progress, ct);
         return true;
     }, ct);
+
+    /// <summary>
+    /// 复制到另一台（或同一台）服务器，边下载边上传，不在本机留下文件。同名的文件会被覆盖。
+    /// </summary>
+    /// <param name="progress">新发出的字节数，在网络线程上调用。</param>
+    public Task CopyToAsync(RemoteFile file, SshFiles destination, string target, Action<long> progress, CancellationToken ct) => Run(async () =>
+    {
+        if (!file.IsDirectory && !file.IsRegular) throw new RemoteSessionException(file.IsLink ? "链接指向的文件不存在" : "这不是普通文件，不能复制");
+        await CopyCoreAsync(file, destination, target, progress, ct);
+        return true;
+    }, ct);
+
+    async Task CopyCoreAsync(RemoteFile file, SshFiles destination, string target, Action<long> progress, CancellationToken ct)
+    {
+        if (file.IsDirectory)
+        {
+            var children = await ListAsync(file.Path, ct); // 先列出来，复制到自己里面时不会没完没了
+            if (!await destination.ExistsAsync(target, ct)) await destination.CreateDirectoryAsync(target);
+            foreach (var child in children)
+                if (child.IsDirectory ? !child.IsLink : child.IsRegular) await CopyCoreAsync(child, destination, Combine(target, child.Name), progress, ct);
+            return;
+        }
+        var pipe = new Pipe(PipeSettings);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var reading = Task.Run(async () =>
+        {
+            Exception? failure = null;
+            try { await _client.DownloadFileAsync(file.Path, pipe.Writer.AsStream(leaveOpen: true), stop.Token); }
+            catch (Exception e) { failure = e; }
+            await pipe.Writer.CompleteAsync(failure); // 有错误时上传那边读到它，跟着失败，不会当成文件到头了
+            return failure;
+        }, CancellationToken.None);
+        try { await destination.Run(async () => { await destination.WriteCoreAsync(pipe.Reader.AsStream(), target, progress, ct); return true; }, ct); }
+        catch
+        {
+            stop.Cancel();
+            await pipe.Reader.CompleteAsync();
+            if (await reading is { } cause and not OperationCanceledException) throw new RemoteSessionException("读取原文件失败：" + cause.Message, cause);
+            throw;
+        }
+        if (await reading is { } failed) throw failed;
+    }
 
     async Task UploadCoreAsync(string path, string target, Action<long> progress, CancellationToken ct)
     {
@@ -167,6 +257,11 @@ public sealed class SshFiles : IDisposable
             return;
         }
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16, useAsync: true);
+        await WriteCoreAsync(input, target, progress, ct);
+    }
+
+    async Task WriteCoreAsync(Stream input, string target, Action<long> progress, CancellationToken ct)
+    {
         bool existed = await _client.ExistsAsync(target, ct);
         try { await _client.UploadFileAsync(input, target, canOverride: true, new Delta(progress).Upload, ct); }
         catch when (!existed && _client.IsConnected)
@@ -196,13 +291,21 @@ public sealed class SshFiles : IDisposable
         return safe is "" or "." or ".." ? "_" : safe;
     }
 
-    internal static string UniquePath(string directory, string name)
+    internal static string UniquePath(string directory, string name) => System.IO.Path.Combine(directory, UniqueName(name, n =>
+        System.IO.Path.Combine(directory, n) is var path && (File.Exists(path) || Directory.Exists(path))));
+
+    /// <summary>已经被占用时加上编号，例如“a (2).txt”。</summary>
+    public static string UniqueName(string name, Func<string, bool> isTaken)
     {
-        string path = System.IO.Path.Combine(directory, name), stem = System.IO.Path.GetFileNameWithoutExtension(name), extension = System.IO.Path.GetExtension(name);
+        string stem = System.IO.Path.GetFileNameWithoutExtension(name), extension = System.IO.Path.GetExtension(name), result = name;
         if (stem.Length == 0) (stem, extension) = (name, ""); // .bashrc 这样的名字
-        for (int i = 2; File.Exists(path) || Directory.Exists(path); i++) path = System.IO.Path.Combine(directory, $"{stem} ({i}){extension}");
-        return path;
+        for (int i = 2; isTaken(result); i++) result = $"{stem} ({i}){extension}";
+        return result;
     }
+
+    /// <summary>写进命令行的路径，有空格之类的字符时加上引号。</summary>
+    public static string Quote(string path) =>
+        path.Length > 0 && path.All(c => char.IsLetterOrDigit(c) || "/._-+:@%,=".Contains(c)) ? path : "'" + path.Replace("'", "'\\''") + "'";
 
     async Task<T> Run<T>(Func<Task<T>> action, CancellationToken ct)
     {

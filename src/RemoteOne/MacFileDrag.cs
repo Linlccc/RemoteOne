@@ -1,11 +1,9 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using AwAUI.Platform;
+using AwAUI.UI;
 
 namespace RemoteOne;
-
-/// <summary>拖出去的一个文件或文件夹。</summary>
-/// <param name="WriteAsync">松手后调用，把内容写到给出的完整路径；返回是否成功。</param>
-public sealed record DraggedFile(string Name, bool IsDirectory, Func<string, Task<bool>> WriteAsync);
 
 /// <summary>
 /// 把服务器上的文件拖到访达。AwAUI 0.3.32 只能拖本机已有的文件，这里直接用系统的 NSFilePromiseProvider：
@@ -15,7 +13,7 @@ public sealed record DraggedFile(string Name, bool IsDirectory, Func<string, Tas
 internal static class MacFileDrag
 {
     const string Library = "/usr/lib/libobjc.A.dylib", SystemLibrary = "/usr/lib/libSystem.B.dylib";
-    const nint Copy = 1; // NSDragOperationCopy
+    const nint Copy = 1, Move = 16; // NSDragOperation
 
     [StructLayout(LayoutKind.Sequential)]
     struct NSPoint { public double X, Y; }
@@ -32,7 +30,7 @@ internal static class MacFileDrag
     delegate void Completed(nint block, nint error);
 
     // 保持引用，原生代码会回调
-    static readonly OperationMask s_mask = (_, _, _, context) => context == 0 ? Copy : 0; // 不能放回自己的窗口
+    static readonly OperationMask s_mask = (_, _, _, context) => context == 0 ? Copy : Copy | Move; // 0 是别的程序；在自己的窗口之间还可以移动
     static readonly Ended s_ended = OnEnded;
     static readonly FileName s_fileName = (_, _, provider, _) => ObjC.String(Find(provider)?.Name ?? "file");
     static readonly Write s_write = OnWrite;
@@ -41,10 +39,20 @@ internal static class MacFileDrag
     /// <summary>还没被取走的文件。松手后系统才来要，那时可能已经开始了下一次拖动，所以按编号记着。</summary>
     static readonly Dictionary<string, DraggedFile> s_files = [];
     static List<string> s_current = [];
+    static TaskCompletionSource<DragDropEffects>? s_ending;
     static long s_nextId;
 
-    /// <summary>在界面线程上、处理鼠标拖动事件时调用。返回 false 表示没有开始。</summary>
-    public static bool Start(IReadOnlyList<DraggedFile> files)
+    /// <summary>在界面线程上、处理鼠标拖动事件时调用；拖完时完成。</summary>
+    public static Task<DragDropEffects> StartAsync(IReadOnlyList<DraggedFile> files, Element from)
+    {
+        var ending = new TaskCompletionSource<DragDropEffects>();
+        s_ending?.TrySetResult(DragDropEffects.None);
+        s_ending = ending;
+        if (!Start(files)) ending.TrySetResult(DragDropEffects.None);
+        return ending.Task;
+    }
+
+    static bool Start(IReadOnlyList<DraggedFile> files)
     {
         const int LeftMouseDragged = 6;
         nint mouse = ObjC.Send(ObjC.Send(ObjC.Class("NSApplication"), "sharedApplication"), "currentEvent");
@@ -80,6 +88,7 @@ internal static class MacFileDrag
     static void OnEnded(nint self, nint selector, nint session, double x, double y, nint operation)
     {
         if (operation == 0) foreach (string id in s_current) s_files.Remove(id); // 没有放到能接收的地方
+        s_ending?.TrySetResult(operation == Move ? DragDropEffects.Move : operation == 0 ? DragDropEffects.None : DragDropEffects.Copy);
     }
 
     /// <summary>系统在界面线程上调用。异常不能传回原生代码，否则程序会退出。</summary>

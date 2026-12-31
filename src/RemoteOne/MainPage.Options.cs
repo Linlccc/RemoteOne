@@ -10,7 +10,7 @@ public sealed partial class MainPage
 {
     static readonly (int Width, int Height)[] CommonSizes = [(0, 0), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-    static readonly (string Id, string Label, (string Code, string Key)[] Keys)[] SpecialKeys =
+    internal static readonly (string Id, string Label, (string Code, string Key)[] Keys)[] SpecialKeys =
     [
         ("ctrl-alt-del", "Ctrl+Alt+Del", [("ControlLeft", "Control"), ("AltLeft", "Alt"), ("Delete", "Delete")]),
         ("win", "Win", [("MetaLeft", "Meta")]),
@@ -28,8 +28,6 @@ public sealed partial class MainPage
     readonly State<(int Width, int Height)> _desktopSize = new((0, 0));
     readonly State<List<string>> _knownKeys = new([]);
     readonly State<bool> _needsPassphrase = new(false);
-    Action? _focusScreen;
-    RemoteScreen? _screen; // 当前显示的远程画面
     readonly State<bool> _moreOptions = new(false), _showKeys = new(false);
 
     void EditOptions(ConnectionProfile profile)
@@ -86,11 +84,11 @@ public sealed partial class MainPage
     List<string> DesktopSizeNames => [.. DesktopSizes.Select(s => s.Width == 0 ? "跟随窗口" : $"{s.Width} × {s.Height}")];
 
     /// <summary>发送后把焦点还给画面，用户可以接着打字（例如 Win+R 之后）。</summary>
-    void SendKeys(DesktopSession session, (string Code, string Key)[] keys)
+    internal void SendKeys(DesktopSession session, (string Code, string Key)[] keys)
     {
         foreach (var (code, key) in keys) session.SendKey(new(code, key, true));
         foreach (var (code, key) in keys.Reverse()) session.SendKey(new(code, key, false));
-        _focusScreen?.Invoke();
+        _active.Value?.FocusRemote();
     }
 
     async void Wake()
