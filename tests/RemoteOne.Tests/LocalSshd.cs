@@ -31,7 +31,8 @@ internal sealed class LocalSshd : IDisposable
     /// <summary>ssh-keygen 显示的服务器指纹。</summary>
     public string Fingerprint { get; }
 
-    public LocalSshd()
+    /// <param name="setsLanguage">false 时像 macOS 自带的那样，登录后没有语言设置，但接受客户端传来的。</param>
+    public LocalSshd(bool setsLanguage = true)
     {
         NewKey("host", "ed25519");
         foreach (var (name, type) in new[] { ("ed25519", "ed25519"), ("rsa", "rsa"), ("ecdsa", "ecdsa") }) NewKey(name, type);
@@ -42,7 +43,7 @@ internal sealed class LocalSshd : IDisposable
 
         File.WriteAllText(PathOf("shell.sh"), $"""
             #!/bin/bash
-            export HOME='{_directory}' HISTFILE=/dev/null LC_ALL={(OperatingSystem.IsMacOS() ? "en_US.UTF-8" : "C.UTF-8")} PS1='ready> ' BASH_SILENCE_DEPRECATION_WARNING=1
+            export HOME='{_directory}' HISTFILE=/dev/null {(setsLanguage ? OperatingSystem.IsMacOS() ? "LC_ALL=en_US.UTF-8" : "LC_ALL=C.UTF-8" : "")} PS1='ready> ' BASH_SILENCE_DEPRECATION_WARNING=1
             cd "$HOME"
             [ -n "$SSH_ORIGINAL_COMMAND" ] && exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"
             exec /bin/bash --noprofile --norc -i
@@ -63,6 +64,7 @@ internal sealed class LocalSshd : IDisposable
             UsePAM no
             StrictModes no
             PidFile none
+            AcceptEnv LANG LC_*
             ForceCommand {PathOf("shell.sh")}
             Subsystem sftp {(OperatingSystem.IsMacOS() ? "/usr/libexec/sftp-server" : "/usr/lib/openssh/sftp-server")}
             """);

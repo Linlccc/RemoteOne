@@ -18,6 +18,7 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
     int _columns = 80, _rows = 24;
     SshRoute? _route; // 连上之后才有
     SshClient? _client; // 同上
+    string? _characterType; // 远端没有设置成 UTF-8 时，替它选的那个
 
     public override void Write(byte[] input)
     {
@@ -56,9 +57,10 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
         using var closing = new Closing(client);
 
         StartForwards(client, ct);
+        _characterType = await SshShell.FindCharacterTypeAsync(client, ct);
         (int columns, int rows) = Size();
         ShellStream shell;
-        try { shell = client.CreateShellStream("xterm-256color", (uint)columns, (uint)rows, 0, 0, 64 * 1024); }
+        try { shell = SshShell.Open(client, (uint)columns, (uint)rows, 64 * 1024, _characterType); }
         catch (SshException e) { throw new RemoteSessionException("服务器没有打开命令行：" + e.Message, e) { IsNetworkFailure = !client.IsConnected }; }
         using (shell)
         // 让阻塞着的读写返回。Dispose 会等服务器一小会儿，不能占用发出取消的界面线程
@@ -142,7 +144,8 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
         {
             return await Task.Run(async () =>
             {
-                using var command = client.CreateCommand(FindDirectory.ReplaceLineEndings("\n"));
+                string language = _characterType is { } type ? $"LC_CTYPE={SshFiles.Quote(type)} " : ""; // 否则 lsof 会把中文写成转义
+                using var command = client.CreateCommand(language + FindDirectory.ReplaceLineEndings("\n"));
                 await command.ExecuteAsync(stop.Token);
                 return command.Result is ['/', ..] and var path && !path.Contains('\n') ? path : null;
             }, stop.Token);

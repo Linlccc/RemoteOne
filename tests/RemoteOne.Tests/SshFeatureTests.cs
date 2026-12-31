@@ -287,6 +287,29 @@ public sealed class SshFeatureTests : IDisposable
     }
 
     [SshdFact]
+    public async Task Chinese_names_are_shown_when_the_server_sets_no_language()
+    {
+        using var server = new LocalSshd(setsLanguage: false);
+        Directory.CreateDirectory(server.PathOf("中文/未命名文件夹"));
+        var session = new SshSession(Target(server), _identity);
+        var run = await Start(session);
+        // Ubuntu 26.04 的 ls 换成了 uutils，它不看 LC_CTYPE，所以用一起装着的 GNU 版
+        session.Write("cd 中文; $(command -v gnuls || echo ls); locale charmap\n"u8.ToArray());
+        await Until(session, run, "UTF-8");
+        await Until(session, run, "未命名文件夹");
+        Assert.EndsWith("/中文", await session.GetDirectoryAsync());
+    }
+
+    [Theory]
+    [InlineData("UTF-8\nC\nen_US.UTF-8\n", null)]
+    [InlineData("US-ASCII\nC\nC.UTF-8\nen_US.ISO8859-1\nen_US.UTF-8\nzh_CN.UTF-8\n", "en_US.UTF-8")]
+    [InlineData("ANSI_X3.4-1968\nC\nC.utf8\nPOSIX\n", "C.UTF-8")]
+    [InlineData("ANSI_X3.4-1968\nC\nzh_CN.gbk\nzh_CN.utf8\n", "zh_CN.UTF-8")]
+    [InlineData("ANSI_X3.4-1968\nC\nPOSIX\n", null)]
+    [InlineData("", null)]
+    public void Picks_a_language_setting_the_server_has(string output, string? expected) => Assert.Equal(expected, SshShell.ChooseCharacterType(output));
+
+    [SshdFact]
     public async Task Finds_the_folder_the_shell_is_in()
     {
         using var server = new LocalSshd();
