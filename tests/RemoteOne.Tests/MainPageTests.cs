@@ -704,6 +704,26 @@ public sealed partial class MainPageTests : IDisposable
     }
 
     [Fact]
+    public void Smoothness_option_reaches_the_vnc_server()
+    {
+        using var server = new FakeVncServer();
+        Click("new-profile");
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        ClickInForm("more-options");
+        ClickInForm("prefer-smoothness");
+        Screenshot("options-vnc-smooth");
+        Click("connect");
+        Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
+        Assert.Equal(16, server.PixelFormats.Take()[0]);
+        Assert.True(new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Port == server.Port).PreferSmoothness);
+        Click("disconnect");
+        Until(() => Find("nav-connections") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
     public void Imports_new_connections_and_skips_known_ones()
     {
         var page = _app.Page;

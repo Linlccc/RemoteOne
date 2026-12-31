@@ -17,10 +17,10 @@ public sealed class VncSessionTests : IDisposable
         readonly System.Threading.Channels.Channel<SessionEvent> _events = System.Threading.Channels.Channel.CreateUnbounded<SessionEvent>();
         readonly CancellationTokenSource _stop;
 
-        public Running(FakeVncServer server, CancellationTokenSource stop, string user = "", string password = "", bool syncClipboard = true)
+        public Running(FakeVncServer server, CancellationTokenSource stop, string user = "", string password = "", bool syncClipboard = true, bool highColor = false)
         {
             _stop = stop;
-            Session = new VncSession("127.0.0.1", server.Port, new(user, password), syncClipboard);
+            Session = new VncSession("127.0.0.1", server.Port, new(user, password), syncClipboard, highColor: highColor);
             Session.EventRaised += e => _events.Writer.TryWrite(e);
             Task = Session.RunAsync(stop.Token);
         }
@@ -145,7 +145,44 @@ public sealed class VncSessionTests : IDisposable
         Assert.Equal(new byte[] { 10, 20, 30, 255, 0, 0, 0, 0 }, image.Pixels);
         Assert.True(await r.NextAsync() is FrameUpdated);
         Assert.Equal((40, 30), (r.Session.Framebuffer.Width, r.Session.Framebuffer.Height));
+        Assert.True(server.UpdateRequests.Take(_stop.Token)); // 收到开头时提前要的
         Assert.False(server.UpdateRequests.Take(_stop.Token));
+    }
+
+    [Fact]
+    public async Task Next_update_is_requested_before_the_current_one_arrives()
+    {
+        using var server = new FakeVncServer();
+        await using var r = new Running(server, _stop);
+        await ConnectedAsync(r);
+        Assert.False(server.UpdateRequests.Take(_stop.Token));
+        await server.BeginUpdateAsync(1);
+        Assert.True(server.UpdateRequests.Take(_stop.Token)); // 矩形还没发
+        await server.SendRectAsync(FakeVncServer.Raw(0, 0, 100, 80, (_, _) => 0x123456));
+        Assert.True(await r.NextAsync() is FrameUpdated);
+        Assert.Equal(0x123456u, r.Pixel(99, 79));
+        Assert.False(server.UpdateRequests.TryTake(out _, 200)); // 每一帧只要一次
+    }
+
+    [Fact]
+    public async Task High_color_decodes_every_encoding()
+    {
+        using var server = new FakeVncServer { Width = 4, Height = 3 };
+        await using var r = new Running(server, _stop, highColor: true);
+        await ConnectedAsync(r);
+        Assert.Equal(new byte[] { 16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0 }, server.PixelFormats.Take(_stop.Token));
+        byte[] red = [0x00, 0xF8], green = [0xE0, 0x07], white = [0xFF, 0xFF], gray = [0x10, 0x84];
+        await server.SendUpdateAsync(
+            FakeVncServer.Rect(0, 0, 4, 1, 0, [.. red, .. green, .. white, .. gray]),
+            server.Zrle(0, 1, 4, 1, [0, .. red, .. green, .. white, .. gray]),
+            server.Zrle(0, 2, 4, 1, [2, .. red, .. white, 0b01010000]),
+            FakeVncServer.Rect(0, 0, 2, 1, -239, [.. red, .. white, 0b10000000]));
+        var image = await r.NextAsync() is CursorChanged cursor ? cursor.Image! : throw new InvalidOperationException("没有收到光标");
+        Assert.Equal(new byte[] { 0, 0, 255, 255, 0, 0, 0, 0 }, image.Pixels);
+        Assert.True(await r.NextAsync() is FrameUpdated);
+        foreach (int row in new[] { 0, 1 })
+            Assert.Equal((0xFF0000u, 0x00FF00u, 0xFFFFFFu, 0x848284u), (r.Pixel(0, row), r.Pixel(1, row), r.Pixel(2, row), r.Pixel(3, row)));
+        Assert.Equal((0xFF0000u, 0xFFFFFFu, 0xFF0000u, 0xFFFFFFu), (r.Pixel(0, 2), r.Pixel(1, 2), r.Pixel(2, 2), r.Pixel(3, 2)));
     }
 
     [Fact]
@@ -283,6 +320,7 @@ public sealed class VncSessionTests : IDisposable
         Assert.True(server.UpdateRequests.Take(stop.Token));
         Assert.Equal(100, session.Framebuffer.Width);
         await server.SendUpdateAsync(FakeVncServer.Rect(1, 0, 800, 600, -308, layout));
+        Assert.True(server.UpdateRequests.Take(stop.Token));
         Assert.False(server.UpdateRequests.Take(stop.Token));
         Assert.Equal((800, 600), (session.Framebuffer.Width, session.Framebuffer.Height));
         await stop.CancelAsync();

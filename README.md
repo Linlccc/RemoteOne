@@ -66,7 +66,7 @@ CI 会打包并检查六种安装包，全部通过后自动发布到 GitHub Rel
 ## 结构
 
 - `src/RemoteOne.Core`：会话、协议和存储，不依赖界面框架。
-  - `Vnc/`：自己实现的 RFB 客户端。认证支持无密码、VNC 密码、Apple 账户，以及 VeNCrypt 的证书加密（X509 系列）；编码支持 ZRLE、CopyRect、Raw。
+  - `Vnc/`：自己实现的 RFB 客户端。认证支持无密码、VNC 密码、Apple 账户，以及 VeNCrypt 的证书加密（X509 系列）；编码支持 ZRLE、CopyRect、Raw；连接 Mac 时用苹果“屏幕共享”的自适应编码（`MvsDecoder`），格式来自公开的逆向资料（[noVNC-ARD](https://github.com/peetinc/noVNC-ARD)），苹果没有公开规格。收到解不出来的数据会自动改用 ZRLE。
   - `Rdp/`：基于 [IronRDP](https://github.com/Devolutions/IronRDP)，支持 NLA（NTLM，或填写域控制器后用 Kerberos）登录；对方不支持 NLA 时（如 xrdp）用 TLS。GNOME 自带的远程桌面（Ubuntu、Fedora 等）只用图形管线传画面，IronRDP 的 .NET 接口没有提供，由 `GraphicsPipeline` 自己处理。
   - `Ssh/`：基于 [SSH.NET](https://github.com/sshnet/SSH.NET)。
 - `src/RemoteOne`：AwAUI 界面，终端用 AwAUI.Arc.Terminal。
@@ -149,7 +149,10 @@ CI 会打包并检查六种安装包，全部通过后自动发布到 GitHub Rel
 在连接表单的“其他选项”里：
 
 - RDP：固定桌面尺寸、关闭远端壁纸和动画、麦克风、复制粘贴文件、Kerberos 域控制器。
-- VNC：必须加密、让远端桌面跟随窗口改变尺寸。后者会影响正在看同一桌面的其他人，默认关闭。
+- VNC：
+  - 流畅优先：用 16 位色传画面，数据少一些，整屏变化时更流畅，但渐变处可能有色带。默认关闭。连接 Mac 时已经自动使用苹果的自适应编码，不需要打开。
+  - 必须加密。
+  - 让远端桌面跟随窗口改变尺寸：会影响正在看同一桌面的其他人，默认关闭。
 - 只看不操作：不发送鼠标、键盘和剪贴板。
 - 在 Mac 上把 Command 键当作 Ctrl。
 - 网络唤醒：填写对方的网卡地址后可以发送唤醒消息。对方要在主板和系统里开启这个功能。
