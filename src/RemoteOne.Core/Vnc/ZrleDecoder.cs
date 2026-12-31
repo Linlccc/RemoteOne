@@ -3,17 +3,16 @@ using System.IO.Compression;
 namespace RemoteOne.Core.Vnc;
 
 /// <summary>ZRLE 解码（RFC 6143 §7.7.6）。整个会话共用一条 zlib 流，所以实例要跟着连接走。</summary>
-internal sealed class ZrleDecoder : IDisposable
+/// <param name="highColor">服务器发的是 16 位色。</param>
+internal sealed class ZrleDecoder(bool highColor = false) : IDisposable
 {
     const int TileSize = 64;
 
     readonly FeedStream _feed = new();
-    readonly ZLibStream _zlib;
     readonly byte[] _buffer = new byte[64 * 1024];
     readonly uint[] _palette = new uint[128];
+    ZLibStream? _zlib;
     int _start, _end;
-
-    public ZrleDecoder() => _zlib = new ZLibStream(_feed, CompressionMode.Decompress);
 
     /// <param name="pixels">目标画面（BGRA），<paramref name="stride"/> 以像素计。</param>
     public void Decode(byte[] compressed, Span<uint> pixels, int stride, int x, int y, int width, int height)
@@ -106,21 +105,28 @@ internal sealed class ZrleDecoder : IDisposable
         return length;
     }
 
-    // CPIXEL：我们协商的是 24 位深小端格式，线上只传 B、G、R 三字节
-    uint ReadPixel() => (uint)(ReadByte() | ReadByte() << 8 | ReadByte() << 16);
+    // CPIXEL：24 位深小端格式在线上只传 B、G、R 三字节；16 位色是完整的两字节
+    uint ReadPixel() => highColor ? Expand((uint)(ReadByte() | ReadByte() << 8)) : (uint)(ReadByte() | ReadByte() << 8 | ReadByte() << 16);
+
+    /// <summary>16 位色（R5 G6 B5）换成 24 位，最亮的仍是 255。</summary>
+    public static uint Expand(uint pixel)
+    {
+        uint r = pixel >> 11, g = pixel >> 5 & 63, b = pixel & 31;
+        return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | b << 3 | b >> 2;
+    }
 
     int ReadByte()
     {
         if (_start == _end)
         {
             _start = 0;
-            _end = _zlib.Read(_buffer);
+            _end = (_zlib ??= new(_feed, CompressionMode.Decompress)).Read(_buffer);
             if (_end == 0) throw new RemoteSessionException("ZRLE 数据不完整");
         }
         return _buffer[_start++];
     }
 
-    public void Dispose() => _zlib.Dispose();
+    public void Dispose() => _zlib?.Dispose();
 
     /// <summary>把逐个矩形收到的压缩段拼成 zlib 能连续读取的流。</summary>
     sealed class FeedStream : Stream

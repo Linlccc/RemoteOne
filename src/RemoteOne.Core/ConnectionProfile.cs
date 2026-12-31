@@ -58,6 +58,9 @@ public sealed record ConnectionProfile
     /// <summary>让远端桌面跟随窗口改变尺寸，只用于 VNC。会影响正在看同一桌面的其他人，所以默认关闭。</summary>
     public bool ResizeRemote { get; init; }
 
+    /// <summary>用 16 位色换取流畅，只用于 VNC。</summary>
+    public bool PreferSmoothness { get; init; }
+
     /// <summary>服务器不支持加密时拒绝连接，只用于 VNC。</summary>
     public bool RequireEncryption { get; init; }
 

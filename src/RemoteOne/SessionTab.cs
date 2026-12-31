@@ -374,7 +374,7 @@ internal sealed class SessionTab(
         if (profile.Protocol == RemoteProtocol.Vnc)
         {
             session = new VncSession(profile.Host, profile.Port, credentials, syncClipboard,
-                identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly);
+                identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly, profile.PreferSmoothness);
         }
         else if (profile.Protocol == RemoteProtocol.Ssh)
         {

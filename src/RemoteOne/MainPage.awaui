@@ -634,6 +634,7 @@
                                 }
                                 else if (_protocol.Value == RemoteProtocol.Vnc)
                                 {
+                                    <CheckBox id="prefer-smoothness" IsChecked="@_preferSmoothness.Value" IsCheckedChanged="@(on => _preferSmoothness.Value = on == true)">流畅优先（颜色少一些，渐变处可能有色带）</CheckBox>
                                     <CheckBox id="require-encryption" IsChecked="@_requireEncryption.Value" IsCheckedChanged="@(on => _requireEncryption.Value = on == true)">必须加密，否则不连接</CheckBox>
                                     <CheckBox id="resize-remote" IsChecked="@_resizeRemote.Value" IsCheckedChanged="@(on => _resizeRemote.Value = on == true)">远端桌面跟随窗口改变尺寸</CheckBox>
                                 }

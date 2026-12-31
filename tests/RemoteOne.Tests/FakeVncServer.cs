@@ -50,6 +50,9 @@ sealed class FakeVncServer : IDisposable
     /// <summary>收到的按键（keysym，是否按下）与指针（按钮掩码，x，y）。</summary>
     public BlockingCollection<(uint Keysym, bool Down)> Keys { get; } = [];
     public BlockingCollection<(int Mask, int X, int Y)> Pointers { get; } = [];
+    public BlockingCollection<byte[]> PixelFormats { get; } = [];
+    /// <summary>苹果的主动发送开关。</summary>
+    public BlockingCollection<bool> Pushes { get; } = [];
     public BlockingCollection<bool> UpdateRequests { get; } = [];
 
     /// <summary>收到的改尺寸请求和其中那块屏幕的 16 字节描述。</summary>
@@ -129,7 +132,7 @@ sealed class FakeVncServer : IDisposable
             {
                 switch ((await Read(s, 1))[0])
                 {
-                    case 0: await Read(s, 19); break;
+                    case 0: PixelFormats.Add((await Read(s, 19))[3..]); break;
                     case 2:
                         int n = BinaryPrimitives.ReadUInt16BigEndian((await Read(s, 3)).AsSpan(1));
                         byte[] list = await Read(s, n * 4);
@@ -148,6 +151,7 @@ sealed class FakeVncServer : IDisposable
                         int length = BinaryPrimitives.ReadInt32BigEndian((await Read(s, 7)).AsSpan(3));
                         CutTexts.Add((length < 0, await Read(s, Math.Abs(length))));
                         break;
+                    case 9: Pushes.Add((await Read(s, 15))[2] == 1); break;
                     case 251:
                         byte[] size = await Read(s, 23);
                         DesktopSizes.Add((BinaryPrimitives.ReadUInt16BigEndian(size.AsSpan(1)), BinaryPrimitives.ReadUInt16BigEndian(size.AsSpan(3)), size[7..23]));
@@ -246,6 +250,13 @@ sealed class FakeVncServer : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(length, (uint)data.Length);
         return Rect(x, y, w, h, 16, [.. length, .. data]);
     }
+
+    /// <summary>只发更新的开头，矩形由 <see cref="SendRectAsync"/> 另外发。</summary>
+    public async Task BeginUpdateAsync(byte rects) => await (await _client.Task).WriteAsync(new byte[] { 0, 0, 0, rects });
+
+    public async Task SendRawAsync(byte[] message) => await (await _client.Task).WriteAsync(message);
+
+    public async Task SendRectAsync(byte[] rect) => await (await _client.Task).WriteAsync(rect);
 
     public async Task SendUpdateAsync(params byte[][] rects)
     {

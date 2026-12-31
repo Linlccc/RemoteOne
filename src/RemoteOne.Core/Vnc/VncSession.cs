@@ -10,21 +10,25 @@ namespace RemoteOne.Core.Vnc;
 /// <param name="identity">核对加密连接的证书；为 null 时不使用加密。</param>
 /// <param name="requireEncryption">服务器不支持加密时拒绝连接。</param>
 /// <param name="resizeRemote">让远端桌面跟随窗口改变尺寸。</param>
+/// <param name="highColor">用 16 位色传画面：数据少一些，画面更流畅，但渐变处会有色带。</param>
 public sealed class VncSession(
     string host, int port, Credentials credentials, bool syncClipboard = true,
-    ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false) : DesktopSession(PixelOrder.Bgra)
+    ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false, bool highColor = false) : DesktopSession(PixelOrder.Bgra)
 {
-    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
+    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingMvs = 1011, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
         EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE);
     const byte SecurityNone = 1, SecurityVnc = 2, SecurityVeNCrypt = 19, SecurityApple = 30;
     // VeNCrypt 的子类型。只用带证书的 X509 系列：TLS 系列（257-259）是匿名握手，.NET 不支持，也防不了冒充
     const int VeNCryptPlain = 256, VeNCryptX509None = 260, VeNCryptX509Vnc = 261, VeNCryptX509Plain = 262;
     const int MaxMessage = 64 << 20, MaxText = 1 << 20, MaxClipboard = 8 << 20;
     const int WheelNotch = 120, MinDesktop = 200, MaxDesktop = 8192;
+    static readonly TimeSpan PushTimeout = TimeSpan.FromSeconds(2);
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400);
 
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
     readonly byte[] _small = new byte[16];
+    volatile MvsDecoder? _mvs; // 对方是 Mac 时才有值；解码出错后去掉，改用其他编码
+    long _lastUpdate;
     Stream _stream = Stream.Null, _output = Stream.Null;
     bool _tryEncryption = identity is not null;
     readonly Lock _resizeGate = new();
@@ -72,9 +76,10 @@ public sealed class VncSession(
 
         _ready = true;
         Raise(new SessionConnected(name));
-        RequestUpdate(incremental: false);
+        RequestAll();
 
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var pushes = KeepPushingAsync(stop.Token);
         var writer = WriteLoopAsync(_output, stop.Token);
         var reader = ReadLoopAsync(stop.Token);
         try { await await Task.WhenAny(reader, writer); }
@@ -82,7 +87,7 @@ public sealed class VncSession(
         {
             _ready = false;
             await stop.CancelAsync();
-            await Task.WhenAll(reader, writer).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(reader, writer, pushes).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
@@ -95,6 +100,7 @@ public sealed class VncSession(
         if (!banner.StartsWith("RFB ", StringComparison.Ordinal) || !int.TryParse(banner.AsSpan(4, 3), out int major)
             || !int.TryParse(banner.AsSpan(8, 3), out int minor) || major < 3)
             throw new RemoteSessionException("对方不是 VNC 服务");
+        _mvs = (major, minor) == (3, 889) ? new() : null;
         // macOS 报 003.889，RealVNC 可能报 004/005，都兼容 3.8
         int version = major > 3 || minor >= 8 ? 8 : minor == 7 ? 7 : 3;
         await _output.WriteAsync(Encoding.ASCII.GetBytes($"RFB 003.00{version}\n"), ct);
@@ -137,22 +143,27 @@ public sealed class VncSession(
         string name = await ReadTextAsync(ct);
         Framebuffer.Resize(width, height);
 
-        await _output.WriteAsync(new byte[]
-        {
-            0, 0, 0, 0,                       // SetPixelFormat
-            32, 24, 0, 1,                     // 32 位、24 位深、小端、真彩
-            0, 255, 0, 255, 0, 255,           // 各通道最大值
-            16, 8, 0,                         // R、G、B 位移，内存中即 B G R X
-            0, 0, 0,
-        }, ct);
-        int[] encodings = [EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize, EncodingExtendedDesktopSize,
+        // 位数、深度、小端、真彩；各通道最大值；R、G、B 位移（32 位时内存中即 B G R X）；3 字节填充
+        byte[] format = highColor
+            ? [16, 16, 0, 1, 0, 31, 0, 63, 0, 31, 11, 5, 0, 0, 0, 0]
+            : [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
+        byte[] setFormat = [0, 0, 0, 0, .. format]; // SetPixelFormat
+        await _output.WriteAsync(setFormat, ct);
+        await _output.WriteAsync(SetEncodings(), ct);
+        return name;
+    }
+
+    byte[] SetEncodings()
+    {
+        // 按优先顺序排列
+        int[] encodings = [.. _mvs is null ? Array.Empty<int>() : [EncodingMvs],
+            EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize, EncodingExtendedDesktopSize,
             .. syncClipboard ? [EncodingExtendedClipboard] : Array.Empty<int>()];
         var set = new byte[4 + encodings.Length * 4];
         set[0] = 2;
         BinaryPrimitives.WriteUInt16BigEndian(set.AsSpan(2), (ushort)encodings.Length);
         for (int i = 0; i < encodings.Length; i++) BinaryPrimitives.WriteInt32BigEndian(set.AsSpan(4 + i * 4), encodings[i]);
-        await _output.WriteAsync(set, ct);
-        return name;
+        return set;
     }
 
     async Task<byte> NegotiateSecurityAsync(int version, CancellationToken ct)
@@ -222,7 +233,7 @@ public sealed class VncSession(
 
     async Task ReadLoopAsync(CancellationToken ct)
     {
-        using var zrle = new ZrleDecoder();
+        using var zrle = new ZrleDecoder(highColor);
         while (true)
         {
             byte type = (await ReadSmallAsync(1, ct)).Span[0];
@@ -241,6 +252,12 @@ public sealed class VncSession(
                     await ReadSmallAsync(3, ct);
                     await ReadCutTextAsync((int)await ReadUInt32Async(ct), ct);
                     break;
+                case 4 or 7: // 苹果的应答和空消息，没有内容
+                    break;
+                case 20: // 苹果的状态变化，例如空闲
+                    await ReadSmallAsync(1, ct);
+                    await SkipAsync(await ReadUInt16Async(ct), ct);
+                    break;
                 default:
                     throw new RemoteSessionException($"收到未知的 VNC 消息（类型 {type}）");
             }
@@ -249,9 +266,12 @@ public sealed class VncSession(
 
     async Task ReadFramebufferUpdateAsync(ZrleDecoder zrle, CancellationToken ct)
     {
+        // 不等这一帧收完就请求下一帧，服务器可以趁我们接收和解码时先准备。
+        // 下一次请求要等处理完这一帧才会发，所以来不及显示时最多积压一帧
+        if (_mvs is null) RequestUpdate(incremental: true);
         await ReadSmallAsync(1, ct);
         int count = await ReadUInt16Async(ct);
-        bool resized = false;
+        bool refresh = false; // 尺寸变了或画面有误，要重新取整个画面
         for (int i = 0; i < count; i++)
         {
             var header = (await ReadSmallAsync(12, ct)).Span;
@@ -261,13 +281,13 @@ public sealed class VncSession(
 
             if (encoding == EncodingExtendedDesktopSize)
             {
-                resized |= await ReadDesktopSizeAsync(status: y, w, h, ct);
+                refresh |= await ReadDesktopSizeAsync(status: y, w, h, ct);
                 continue;
             }
             if (encoding == EncodingDesktopSize)
             {
                 Framebuffer.Resize(w, h);
-                resized = true;
+                refresh = true;
                 continue;
             }
             if (encoding == EncodingCursor)
@@ -293,13 +313,39 @@ public sealed class VncSession(
                     lock (Framebuffer.Gate)
                         zrle.Decode(data, MemoryMarshal.Cast<byte, uint>(Framebuffer.Pixels.AsSpan()), Framebuffer.Width, x, y, w, h);
                     break;
+                case EncodingMvs:
+                    byte[] mvs = await ReadAsync(CheckLength(await ReadUInt32Async(ct), MaxMessage), ct);
+                    refresh |= !DecodeMvs(mvs, region);
+                    break;
                 default:
                     throw new RemoteSessionException($"服务器使用了未协商的编码 {encoding}");
             }
             Framebuffer.MarkDirty(region);
         }
         Raise(new FrameUpdated());
-        RequestUpdate(incremental: !resized);
+        Volatile.Write(ref _lastUpdate, Environment.TickCount64);
+        if (refresh) RequestAll();
+    }
+
+    /// <summary>
+    /// 苹果没有公开这种编码，系统升级后可能变化。解不出来时返回 false，并让服务器改用其他编码；改过来之前收到的不再处理。
+    /// </summary>
+    bool DecodeMvs(byte[] data, PixelRegion r)
+    {
+        if (_mvs is null) return true;
+        try
+        {
+            lock (Framebuffer.Gate)
+                _mvs.Decode(data, MemoryMarshal.Cast<byte, uint>(Framebuffer.Pixels.AsSpan()), Framebuffer.Width, Framebuffer.Height, r.X, r.Y, r.Width, r.Height);
+            return true;
+        }
+        catch (Exception e) when (e is RemoteSessionException or IndexOutOfRangeException or ArgumentException)
+        {
+            _mvs = null;
+            Push(false);
+            Send(SetEncodings());
+            return false;
+        }
     }
 
     /// <summary>桌面尺寸和屏幕布局。收到它也说明服务器允许改尺寸。</summary>
@@ -360,7 +406,7 @@ public sealed class VncSession(
     async Task ReadRawAsync(PixelRegion r, CancellationToken ct)
     {
         // 按行带读取：网络等待期间不能占着画面锁
-        int rowBytes = r.Width * 4;
+        int rowBytes = r.Width * PixelBytes;
         if (rowBytes == 0) return;
         int band = Math.Max(1, 256 * 1024 / rowBytes);
         for (int done = 0; done < r.Height;)
@@ -369,10 +415,23 @@ public sealed class VncSession(
             byte[] data = await ReadAsync(rows * rowBytes, ct);
             lock (Framebuffer.Gate)
                 for (int row = 0; row < rows; row++)
-                    data.AsSpan(row * rowBytes, rowBytes)
-                        .CopyTo(Framebuffer.Pixels.AsSpan((r.Y + done + row) * Framebuffer.Stride + r.X * 4));
+                    CopyPixels(data.AsSpan(row * rowBytes, rowBytes), Framebuffer.Pixels.AsSpan((r.Y + done + row) * Framebuffer.Stride + r.X * 4));
             done += rows;
         }
+    }
+
+    int PixelBytes => highColor ? 2 : 4;
+
+    /// <summary>把线上格式的像素写成 B G R X。</summary>
+    void CopyPixels(ReadOnlySpan<byte> source, Span<byte> target)
+    {
+        if (!highColor)
+        {
+            source.CopyTo(target);
+            return;
+        }
+        for (int i = 0; i * 2 < source.Length; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(target[(i * 4)..], ZrleDecoder.Expand(BinaryPrimitives.ReadUInt16LittleEndian(source[(i * 2)..])));
     }
 
     void CopyRect(int sx, int sy, PixelRegion r)
@@ -393,7 +452,8 @@ public sealed class VncSession(
     async Task ReadCursorAsync(int hotX, int hotY, int w, int h, CancellationToken ct)
     {
         if (w > 512 || h > 512) throw new RemoteSessionException("远端光标尺寸无效");
-        byte[] pixels = await ReadAsync(w * h * 4, ct);
+        var pixels = new byte[w * h * 4];
+        CopyPixels(await ReadAsync(w * h * PixelBytes, ct), pixels);
         int maskStride = (w + 7) / 8;
         byte[] mask = await ReadAsync(maskStride * h, ct);
         for (int y = 0; y < h; y++)
@@ -474,6 +534,38 @@ public sealed class VncSession(
     void Send(byte[] message)
     {
         if (_ready) _outgoing.Writer.TryWrite(message);
+    }
+
+    /// <summary>重新取整个画面。</summary>
+    void RequestAll()
+    {
+        RequestUpdate(incremental: false);
+        if (_mvs is not null) Push(true);
+    }
+
+    /// <summary>
+    /// 苹果的扩展消息：让服务器有变化就主动发，不用逐帧请求。自适应编码只有这样才会补上细节，逐帧请求时画面一直偏软。
+    /// </summary>
+    void Push(bool enabled)
+    {
+        var m = new byte[16];
+        m[0] = 9;
+        m[3] = enabled ? (byte)1 : (byte)0;
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(12), (ushort)Framebuffer.Width);
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(14), (ushort)Framebuffer.Height);
+        Send(m);
+    }
+
+    /// <summary>锁屏等情况下服务器可能停止主动发送，所以安静一段时间就重新要一次。</summary>
+    async Task KeepPushingAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(PushTimeout);
+        while (_mvs is not null && await timer.WaitForNextTickAsync(ct))
+        {
+            if (_mvs is null || Environment.TickCount64 - Volatile.Read(ref _lastUpdate) < PushTimeout.TotalMilliseconds) continue;
+            RequestUpdate(incremental: true);
+            Push(true);
+        }
     }
 
     void RequestUpdate(bool incremental)

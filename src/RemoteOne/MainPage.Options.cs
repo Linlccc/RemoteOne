@@ -22,7 +22,7 @@ public sealed partial class MainPage
         ("print-screen", "Print Screen", [("PrintScreen", "PrintScreen")]),
     ];
 
-    readonly State<bool> _transferFiles = new(false), _useMicrophone = new(false), _lowBandwidth = new(false), _resizeRemote = new(false),
+    readonly State<bool> _transferFiles = new(false), _useMicrophone = new(false), _lowBandwidth = new(false), _resizeRemote = new(false), _preferSmoothness = new(false),
         _requireEncryption = new(false), _viewOnly = new(false), _commandAsControl = new(false), _autoReconnect = new(true);
     readonly State<string> _kerberosKdc = new(""), _macAddress = new(""), _message = new("");
     readonly State<(int Width, int Height)> _desktopSize = new((0, 0));
@@ -36,6 +36,7 @@ public sealed partial class MainPage
         _useMicrophone.Value = profile.UseMicrophone;
         _lowBandwidth.Value = profile.LowBandwidth;
         _resizeRemote.Value = profile.ResizeRemote;
+        _preferSmoothness.Value = profile.PreferSmoothness;
         _requireEncryption.Value = profile.RequireEncryption;
         _viewOnly.Value = profile.ViewOnly;
         _commandAsControl.Value = profile.CommandAsControl;
@@ -59,6 +60,7 @@ public sealed partial class MainPage
             DesktopWidth = rdp ? _desktopSize.Value.Width : 0,
             DesktopHeight = rdp ? _desktopSize.Value.Height : 0,
             ResizeRemote = vnc && _resizeRemote.Value,
+            PreferSmoothness = vnc && _preferSmoothness.Value,
             RequireEncryption = vnc && _requireEncryption.Value,
             ViewOnly = (rdp || vnc) && _viewOnly.Value,
             CommandAsControl = _commandAsControl.Value,
