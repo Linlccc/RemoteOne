@@ -724,6 +724,29 @@ public sealed partial class MainPageTests : IDisposable
     }
 
     [Fact]
+    public void Mac_fingerprint_is_confirmed_before_logging_in()
+    {
+        using var key = System.Security.Cryptography.RSA.Create(2048);
+        using var server = new FakeVncServer { MacKey = key, Security = 30, Username = "lin", Password = "password" };
+        Click("new-profile");
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", server.Port.ToString());
+        Fill("username", "lin");
+        Fill("password", "password");
+        Click("connect");
+        Until(() => Find("cert-trust") is not null, "确认指纹");
+        Screenshot("mac-fingerprint");
+        Assert.False(server.ReceivedCredentials);
+        Click("cert-trust");
+        Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
+        Assert.Empty(server.PlainMessages);
+        Click("disconnect");
+        Until(() => Find("nav-connections") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
     public void Imports_new_connections_and_skips_known_ones()
     {
         var page = _app.Page;

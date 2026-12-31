@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
 
@@ -15,13 +16,14 @@ public sealed class VncSession(
     string host, int port, Credentials credentials, bool syncClipboard = true,
     ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false, bool highColor = false) : DesktopSession(PixelOrder.Bgra)
 {
-    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingMvs = 1011, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
+    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingMvs = 1011, EncodingAppleKey = 1103, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
         EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE);
-    const byte SecurityNone = 1, SecurityVnc = 2, SecurityVeNCrypt = 19, SecurityApple = 30;
+    const byte SecurityNone = 1, SecurityVnc = 2, SecurityVeNCrypt = 19, SecurityApple = 30, SecurityAppleRsa = 33;
     // VeNCrypt 的子类型。只用带证书的 X509 系列：TLS 系列（257-259）是匿名握手，.NET 不支持，也防不了冒充
     const int VeNCryptPlain = 256, VeNCryptX509None = 260, VeNCryptX509Vnc = 261, VeNCryptX509Plain = 262;
     const int MaxMessage = 64 << 20, MaxText = 1 << 20, MaxClipboard = 8 << 20;
     const int WheelNotch = 120, MinDesktop = 200, MaxDesktop = 8192;
+    static readonly TimeSpan ReasonTimeout = TimeSpan.FromSeconds(1);
     static readonly TimeSpan PushTimeout = TimeSpan.FromSeconds(2);
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400);
 
@@ -29,6 +31,7 @@ public sealed class VncSession(
     readonly byte[] _small = new byte[16];
     volatile MvsDecoder? _mvs; // 对方是 Mac 时才有值；解码出错后去掉，改用其他编码
     long _lastUpdate;
+    byte[]? _loginKey, _sessionKey; // Mac 的加密：登录时商定的密钥；服务器用它加密后发来的会话密钥
     Stream _stream = Stream.Null, _output = Stream.Null;
     bool _tryEncryption = identity is not null;
     readonly Lock _resizeGate = new();
@@ -64,10 +67,11 @@ public sealed class VncSession(
         (_stream, _output) = (new BufferedStream(network, 64 * 1024), network);
 
         string name;
+        using var zrle = new ZrleDecoder(highColor);
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             timeout.CancelAfter(ConnectTimeout);
-            try { name = await HandshakeAsync(timeout, cancellationToken); }
+            try { name = await HandshakeAsync(timeout, zrle, cancellationToken); }
             catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
             {
                 throw new RemoteSessionException("VNC 握手超时，对方可能不是 VNC 服务", e);
@@ -81,7 +85,7 @@ public sealed class VncSession(
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var pushes = KeepPushingAsync(stop.Token);
         var writer = WriteLoopAsync(_output, stop.Token);
-        var reader = ReadLoopAsync(stop.Token);
+        var reader = ReadLoopAsync(zrle, stop.Token);
         try { await await Task.WhenAny(reader, writer); }
         finally
         {
@@ -93,7 +97,7 @@ public sealed class VncSession(
 
     // ---------------------------------------------------------------- 握手
 
-    async Task<string> HandshakeAsync(CancellationTokenSource timeout, CancellationToken sessionToken)
+    async Task<string> HandshakeAsync(CancellationTokenSource timeout, ZrleDecoder zrle, CancellationToken sessionToken)
     {
         var ct = timeout.Token;
         string banner = Encoding.ASCII.GetString(await ReadAsync(12, ct));
@@ -105,7 +109,7 @@ public sealed class VncSession(
         int version = major > 3 || minor >= 8 ? 8 : minor == 7 ? 7 : 3;
         await _output.WriteAsync(Encoding.ASCII.GetBytes($"RFB 003.00{version}\n"), ct);
 
-        int security = await NegotiateSecurityAsync(version, ct);
+        int security = await NegotiateSecurityAsync(version, timeout);
         if (security == SecurityVeNCrypt) security = await StartEncryptionAsync(timeout, sessionToken);
         switch (security)
         {
@@ -122,6 +126,9 @@ public sealed class VncSession(
                 byte[] challenge = await ReadAsync(16, ct);
                 await _output.WriteAsync(VncAuthentication.EncryptChallenge(challenge, credentials.Password), ct);
                 break;
+            case SecurityAppleRsa:
+                await AuthenticateMacAsync(timeout, sessionToken);
+                break;
             case SecurityApple:
                 int generator = await ReadUInt16Async(ct);
                 int keyLength = await ReadUInt16Async(ct);
@@ -133,7 +140,7 @@ public sealed class VncSession(
 
         if ((security != SecurityNone || version == 8) && await ReadUInt32Async(ct) != 0)
         {
-            string reason = version == 8 ? await ReadTextAsync(ct) : "";
+            string reason = version == 8 ? await ReadFailureReasonAsync(ct) : "";
             throw new RemoteSessionException(reason.Length > 0 ? $"认证失败：{reason}" : "认证失败，请检查用户名和密码");
         }
 
@@ -150,13 +157,62 @@ public sealed class VncSession(
         byte[] setFormat = [0, 0, 0, 0, .. format]; // SetPixelFormat
         await _output.WriteAsync(setFormat, ct);
         await _output.WriteAsync(SetEncodings(), ct);
+        if (_loginKey is not null) await StartMacEncryptionAsync(zrle, ct, sessionToken);
         return name;
+    }
+
+    /// <summary>登录失败的原因。Mac 不按协议发送原因，也不断开，所以只等一小会儿。</summary>
+    async Task<string> ReadFailureReasonAsync(CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(ReasonTimeout);
+        try { return await ReadTextAsync(limit.Token); }
+        catch (Exception e) when (e is IOException || e is OperationCanceledException && !ct.IsCancellationRequested) { return ""; }
+    }
+
+    /// <summary>核对 Mac 的公钥后登录。返回前没有经过用户信任的服务器收不到密码。</summary>
+    async Task AuthenticateMacAsync(CancellationTokenSource timeout, CancellationToken sessionToken)
+    {
+        var ct = timeout.Token;
+        await _output.WriteAsync(VncAuthentication.AppleRsaRequest, ct);
+        byte[] reply = await ReadAsync(CheckLength(await ReadUInt32Async(ct), MaxText), ct);
+        int length = reply.Length < 6 ? 0 : BinaryPrimitives.ReadUInt16BigEndian(reply.AsSpan(4));
+        if (length == 0 || length > reply.Length - 6) throw new RemoteSessionException("Mac 给出的公钥无效");
+        byte[] publicKey = reply[6..(6 + length)];
+        using var rsa = RSA.Create();
+        try { rsa.ImportSubjectPublicKeyInfo(publicKey, out _); }
+        catch (CryptographicException e) { throw new RemoteSessionException("Mac 给出的公钥无效", e); }
+
+        timeout.CancelAfter(Timeout.Infinite); // 等用户核对指纹，不能算进握手时限
+        await identity!.VerifyMacKeyAsync(host, port, publicKey);
+        timeout.CancelAfter(ConnectTimeout);
+
+        await _output.WriteAsync(VncAuthentication.AppleRsaResponse(rsa, credentials.Username, credentials.Password, out _loginKey), ct);
+        await SkipAsync(CheckLength(await ReadUInt32Async(ct), MaxText), ct);
+    }
+
+    /// <summary>
+    /// 让 Mac 加密整个连接，完成后才开始传画面、按键和剪贴板。会话密钥由登录密钥保护，冒充者解不出登录密钥，也就通不过后面每个包的校验。
+    /// </summary>
+    async Task StartMacEncryptionAsync(ZrleDecoder zrle, CancellationToken ct, CancellationToken sessionToken)
+    {
+        await _output.WriteAsync(new byte[] { 18, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1 }, ct); // 请求加密全部数据，只有 AES-128 一种
+        try { while (_sessionKey is null) await ReadMessageAsync(zrle, ct); }
+        catch (OperationCanceledException e) when (!sessionToken.IsCancellationRequested)
+        {
+            throw new RemoteSessionException("Mac 没有启用加密，已取消连接", e);
+        }
+        await _output.WriteAsync(new byte[] { 18, 0, 0, 2, 0, 1, 0, 0 }, ct); // 确认，之后双方都用密文
+        var (key, iv) = VncAuthentication.OpenSessionKey(_loginKey!, _sessionKey);
+        _stream = _output = new AppleSecureStream(_stream, _output, key, iv);
+        _loginKey = _sessionKey = null;
     }
 
     byte[] SetEncodings()
     {
         // 按优先顺序排列
         int[] encodings = [.. _mvs is null ? Array.Empty<int>() : [EncodingMvs],
+            .. _loginKey is null ? Array.Empty<int>() : [EncodingAppleKey],
             EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize, EncodingExtendedDesktopSize,
             .. syncClipboard ? [EncodingExtendedClipboard] : Array.Empty<int>()];
         var set = new byte[4 + encodings.Length * 4];
@@ -166,8 +222,9 @@ public sealed class VncSession(
         return set;
     }
 
-    async Task<byte> NegotiateSecurityAsync(int version, CancellationToken ct)
+    async Task<byte> NegotiateSecurityAsync(int version, CancellationTokenSource timeout)
     {
+        var ct = timeout.Token;
         byte[] offered;
         if (version == 3)
         {
@@ -181,6 +238,13 @@ public sealed class VncSession(
         if (offered.Length == 0) throw new RemoteSessionException("服务器拒绝连接：" + await ReadTextAsync(ct));
 
         byte chosen = ChooseSecurity(offered);
+        if (chosen == SecurityAppleRsa) return chosen; // 选择要和后面的请求一起发，Mac 才会回应
+        if (chosen != SecurityVeNCrypt && identity?.KnowsMac(host, port) == true)
+        {
+            timeout.CancelAfter(Timeout.Infinite);
+            await identity.ConfirmWithoutEncryptionAsync(host, port);
+            timeout.CancelAfter(ConnectTimeout);
+        }
         if (version != 3) await _output.WriteAsync(new[] { chosen }, ct);
         return chosen;
     }
@@ -219,8 +283,11 @@ public sealed class VncSession(
     byte ChooseSecurity(byte[] offered)
     {
         if (_tryEncryption && offered.Contains(SecurityVeNCrypt)) return SecurityVeNCrypt;
-        if (requireEncryption) throw new RemoteSessionException("服务器不支持加密，已取消连接");
         bool hasUser = credentials.Username.Length > 0, hasPassword = credentials.Password.Length > 0;
+        bool encryptedMac = identity is not null && _mvs is not null && offered.Contains(SecurityAppleRsa);
+        if (encryptedMac && hasUser && hasPassword) return SecurityAppleRsa;
+        if (requireEncryption)
+            throw new RemoteSessionException(encryptedMac ? "加密连接 Mac 需要用户名和密码（Mac 的登录账户）" : "服务器不支持加密，已取消连接");
         if (offered.Contains(SecurityApple) && hasUser && hasPassword) return SecurityApple;
         if (offered.Contains(SecurityVnc) && hasPassword) return SecurityVnc;
         if (offered.Contains(SecurityNone)) return SecurityNone;
@@ -231,36 +298,37 @@ public sealed class VncSession(
 
     // ---------------------------------------------------------------- 接收
 
-    async Task ReadLoopAsync(CancellationToken ct)
+    async Task ReadLoopAsync(ZrleDecoder zrle, CancellationToken ct)
     {
-        using var zrle = new ZrleDecoder(highColor);
-        while (true)
+        while (true) await ReadMessageAsync(zrle, ct);
+    }
+
+    async Task ReadMessageAsync(ZrleDecoder zrle, CancellationToken ct)
+    {
+        byte type = (await ReadSmallAsync(1, ct)).Span[0];
+        switch (type)
         {
-            byte type = (await ReadSmallAsync(1, ct)).Span[0];
-            switch (type)
-            {
-                case 0:
-                    await ReadFramebufferUpdateAsync(zrle, ct);
-                    break;
-                case 1: // SetColourMapEntries：真彩模式下没有意义
-                    await ReadSmallAsync(3, ct);
-                    await SkipAsync(await ReadUInt16Async(ct) * 6, ct);
-                    break;
-                case 2: // Bell
-                    break;
-                case 3:
-                    await ReadSmallAsync(3, ct);
-                    await ReadCutTextAsync((int)await ReadUInt32Async(ct), ct);
-                    break;
-                case 4 or 7: // 苹果的应答和空消息，没有内容
-                    break;
-                case 20: // 苹果的状态变化，例如空闲
-                    await ReadSmallAsync(1, ct);
-                    await SkipAsync(await ReadUInt16Async(ct), ct);
-                    break;
-                default:
-                    throw new RemoteSessionException($"收到未知的 VNC 消息（类型 {type}）");
-            }
+            case 0:
+                await ReadFramebufferUpdateAsync(zrle, ct);
+                break;
+            case 1: // SetColourMapEntries：真彩模式下没有意义
+                await ReadSmallAsync(3, ct);
+                await SkipAsync(await ReadUInt16Async(ct) * 6, ct);
+                break;
+            case 2: // Bell
+                break;
+            case 3:
+                await ReadSmallAsync(3, ct);
+                await ReadCutTextAsync((int)await ReadUInt32Async(ct), ct);
+                break;
+            case 4 or 7: // 苹果的应答和空消息，没有内容
+                break;
+            case 20: // 苹果的状态变化，例如空闲
+                await ReadSmallAsync(1, ct);
+                await SkipAsync(await ReadUInt16Async(ct), ct);
+                break;
+            default:
+                throw new RemoteSessionException($"收到未知的 VNC 消息（类型 {type}）");
         }
     }
 
@@ -307,6 +375,10 @@ public sealed class VncSession(
                     int sx = await ReadUInt16Async(ct), sy = await ReadUInt16Async(ct);
                     CheckBounds(region with { X = sx, Y = sy });
                     CopyRect(sx, sy, region);
+                    break;
+                case EncodingAppleKey when _loginKey is not null:
+                    if (await ReadUInt32Async(ct) != 1) throw new RemoteSessionException("Mac 使用了不支持的加密方式");
+                    _sessionKey = await ReadAsync(32, ct);
                     break;
                 case EncodingZrle:
                     byte[] data = await ReadAsync(CheckLength(await ReadUInt32Async(ct), MaxMessage), ct);

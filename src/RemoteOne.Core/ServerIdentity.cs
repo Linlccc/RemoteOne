@@ -54,8 +54,30 @@ public sealed class ServerIdentity(CertificateTrustStore trustStore, Func<Certif
     internal async Task ConfirmHostKeyAsync(string host, int port, string keyType, string fingerprint)
     {
         bool changed = FindHostKey(host, port) is not null;
-        if (!await confirm(new(CertificateTrustStore.Endpoint(host, port), keyType, fingerprint, changed, IsHostKey: true)))
+        if (!await confirm(new(CertificateTrustStore.Endpoint(host, port), keyType, fingerprint, changed, IdentityKind.SshKey)))
             throw new RemoteSessionException("未信任服务器的指纹，已取消连接");
         trustStore.Trust(CertificateTrustStore.SshEndpoint(host, port), fingerprint);
+    }
+
+    /// <summary>核对 Mac“屏幕共享”的公钥，没见过或变了就由用户确认并记住；用户拒绝时抛 <see cref="RemoteSessionException"/>。</summary>
+    internal async Task VerifyMacKeyAsync(string host, int port, byte[] publicKey)
+    {
+        string endpoint = CertificateTrustStore.MacEndpoint(host, port), fingerprint = Convert.ToHexString(SHA256.HashData(publicKey));
+        string? known = trustStore.Find(endpoint);
+        if (known == fingerprint) return;
+        if (!await confirm(new(CertificateTrustStore.Endpoint(host, port), "Mac 屏幕共享", fingerprint, Changed: known is not null, IdentityKind.MacKey)))
+            throw new RemoteSessionException("未信任这台 Mac 的指纹，已取消连接");
+        trustStore.Trust(endpoint, fingerprint);
+    }
+
+    /// <summary>这里以前是一台会加密的 Mac。</summary>
+    internal bool KnowsMac(string host, int port) => trustStore.Find(CertificateTrustStore.MacEndpoint(host, port)) is not null;
+
+    /// <summary>以前会加密的 Mac 这次不加密：由用户决定是否继续，同意后不再当它是那台 Mac。</summary>
+    internal async Task ConfirmWithoutEncryptionAsync(string host, int port)
+    {
+        if (!await confirm(new(CertificateTrustStore.Endpoint(host, port), "没有加密", "", Changed: true, IdentityKind.MacWithoutEncryption)))
+            throw new RemoteSessionException("对方这次没有提供加密，已取消连接");
+        trustStore.Remove(CertificateTrustStore.MacEndpoint(host, port));
     }
 }

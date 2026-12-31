@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
+using RemoteOne.Core.Vnc;
 
 namespace RemoteOne.Tests;
 
@@ -24,7 +25,11 @@ sealed class FakeVncServer : IDisposable
         _listener.Start();
         Completion = Task.Run(async () =>
         {
-            for (int i = 0; i == 0 || i < MaxClients; i++) await ServeAsync();
+            for (int i = 0; i == 0 || i < MaxClients; i++)
+            {
+                try { await ServeAsync(); }
+                catch (IOException) when (i < MaxClients - 1) { } // 客户端中途断开，等下一个
+            }
         });
     }
 
@@ -40,6 +45,16 @@ sealed class FakeVncServer : IDisposable
 
     /// <summary>设置后额外提供 VeNCrypt（类型 19）和这些子类型，X509 子类型用自签名证书。</summary>
     public int[]? VeNCrypt { get; init; }
+
+    /// <summary>设置后像 Mac 一样报 003.889，并额外提供类型 33，用这把密钥登录和加密。</summary>
+    public RSA? MacKey { get; init; }
+    /// <summary>为 false 时收到加密请求不理会。</summary>
+    public bool AnswersEncryption { get; init; } = true;
+    /// <summary>收到过用户名和密码。</summary>
+    public bool ReceivedCredentials { get; private set; }
+    /// <summary>加密之前收到的其他消息的类型。</summary>
+    public ConcurrentQueue<byte> PlainMessages { get; } = [];
+    byte[] _loginKey = [];
 
     /// <summary>加密握手的结果：null 表示客户端没有选择加密。</summary>
     public int? ChosenSubtype { get; private set; }
@@ -68,7 +83,7 @@ sealed class FakeVncServer : IDisposable
         _current = client;
         Connections++;
         Stream s = client.GetStream();
-        await s.WriteAsync(Encoding.ASCII.GetBytes($"RFB {Version}\n"));
+        await s.WriteAsync(Encoding.ASCII.GetBytes($"RFB {(MacKey is null ? Version : "003.889")}\n"));
         string reply = Encoding.ASCII.GetString(await Read(s, 12));
         int minor = reply[10] - '0';
 
@@ -93,6 +108,11 @@ sealed class FakeVncServer : IDisposable
                 security = ChosenSubtype switch { 260 => 1, 261 => 2, _ => 0 };
             }
         }
+        else if (MacKey is not null)
+        {
+            await s.WriteAsync(new byte[] { 2, Security, 33 });
+            security = (await Read(s, 1))[0];
+        }
         else if (minor == 3) await s.WriteAsync(new byte[] { 0, 0, 0, Security });
         else
         {
@@ -105,6 +125,7 @@ sealed class FakeVncServer : IDisposable
             0 => await CheckPlainCredentials(s),
             2 => await CheckVncPassword(s),
             30 => await CheckAppleCredentials(s),
+            33 => await CheckMacCredentials(s),
             _ => true,
         };
         if (security != 1 || minor == 8)
@@ -112,6 +133,11 @@ sealed class FakeVncServer : IDisposable
             await s.WriteAsync(new byte[] { 0, 0, 0, accepted ? (byte)0 : (byte)1 });
             if (!accepted)
             {
+                if (security == 33) // 和真的 Mac 一样，不给原因也不断开
+                {
+                    await s.ReadAtLeastAsync(new byte[1], 1, throwOnEndOfStream: false);
+                    return;
+                }
                 if (minor == 8) await s.WriteAsync(new byte[] { 0, 0, 0, 3, (byte)'b', (byte)'a', (byte)'d' });
                 return;
             }
@@ -124,14 +150,38 @@ sealed class FakeVncServer : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(init.AsSpan(20), 4);
         "test"u8.CopyTo(init.AsSpan(24));
         await s.WriteAsync(init);
-        _client.TrySetResult(s);
+        bool encrypts = security == 33;
+        if (!encrypts) _client.TrySetResult(s);
 
         try
         {
             while (true)
             {
-                switch ((await Read(s, 1))[0])
+                byte type = (await Read(s, 1))[0];
+                if (encrypts && s is not AppleSecureStream && type is not (0 or 2 or 18)) PlainMessages.Enqueue(type);
+                switch (type)
                 {
+                    case 18 when encrypts:
+                        byte[] request = await Read(s, 7);
+                        if (request[2] == 1)
+                        {
+                            Assert.Equal(new byte[] { 0, 0, 1, 0, 1, 0, 1 }, request);
+                            Assert.Equal(new byte[] { 0, 0, 0, 1 }, await Read(s, 4));
+                            Assert.Contains(1103, Encodings.Take());
+                            if (!AnswersEncryption) break;
+                            using var aes = Aes.Create();
+                            aes.Key = _loginKey;
+                            _session = RandomNumberGenerator.GetBytes(32);
+                            await s.WriteAsync(new byte[] { 0, 0, 0, 1 });
+                            await s.WriteAsync(Rect(0, 0, 0, 0, 1103, [0, 0, 0, 1, .. aes.EncryptEcb(_session, PaddingMode.None)]));
+                        }
+                        else
+                        {
+                            Assert.Equal(new byte[] { 0, 0, 2, 0, 1, 0, 0 }, request);
+                            s = new AppleSecureStream(s, s, _session[..16], _session[16..]);
+                            _client.TrySetResult(s);
+                        }
+                        break;
                     case 0: PixelFormats.Add((await Read(s, 19))[3..]); break;
                     case 2:
                         int n = BinaryPrimitives.ReadUInt16BigEndian((await Read(s, 3)).AsSpan(1));
@@ -162,6 +212,28 @@ sealed class FakeVncServer : IDisposable
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException) { }
     }
+
+    byte[] _session = [];
+
+    async Task<bool> CheckMacCredentials(Stream s)
+    {
+        Assert.Equal(new byte[] { 0, 0, 0, 10, 1, 0, (byte)'R', (byte)'S', (byte)'A', (byte)'1', 0, 0, 0, 0 }, await Read(s, 14));
+        byte[] key = MacKey!.ExportSubjectPublicKeyInfo();
+        await s.WriteAsync((byte[])[0, 0, (byte)((key.Length + 7) >> 8), (byte)(key.Length + 7), 0, 1, 0, 0, (byte)(key.Length >> 8), (byte)key.Length, .. key, 0]);
+        int length = BinaryPrimitives.ReadInt32BigEndian(await Read(s, 4));
+        byte[] body = await Read(s, length);
+        ReceivedCredentials = true;
+        Assert.Equal(new byte[] { 1, 0, (byte)'R', (byte)'S', (byte)'A', (byte)'1', 0, 1 }, body[..8]);
+        Assert.Equal(length - 138, BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(136)));
+        _loginKey = MacKey.Decrypt(body[138..], RSAEncryptionPadding.Pkcs1);
+        using var aes = Aes.Create();
+        aes.Key = _loginKey;
+        byte[] plain = aes.DecryptEcb(body[8..136], PaddingMode.None);
+        await s.WriteAsync(new byte[] { 0, 0, 0, 2, 0, 0 });
+        return Field(plain.AsSpan(0, 64)) == Username && Field(plain.AsSpan(64)) == Password;
+    }
+
+    static string Field(ReadOnlySpan<byte> f) => Encoding.UTF8.GetString(f[..f.IndexOf((byte)0)]);
 
     static async Task<byte[]> Read(Stream s, int n)
     {
@@ -208,7 +280,6 @@ sealed class FakeVncServer : IDisposable
         byte[] plain = aes.DecryptEcb(cipher, PaddingMode.None);
         return Field(plain.AsSpan(0, 64)) == Username && Field(plain.AsSpan(64)) == Password;
 
-        static string Field(ReadOnlySpan<byte> f) => Encoding.UTF8.GetString(f[..f.IndexOf((byte)0)]);
         static byte[] Pad(BigInteger v, int n)
         {
             byte[] b = v.ToByteArray(true, true);
