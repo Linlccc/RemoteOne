@@ -89,21 +89,19 @@
                 <div class="dialog">
                     <div class="dialog-head">
                         <div class="tile warn"><Icon Document="@Icons.Warning" Size="20px" /></div>
-                        <text class="dialog-title">@(prompt.IsHostKey ? prompt.Changed ? "服务器的指纹变了" : "第一次连接这台服务器" : prompt.Changed ? "服务器证书变了" : "无法验证服务器身份")</text>
+                        <text class="dialog-title">@SessionTab.PromptTitle(prompt)</text>
                     </div>
-                    <text>@(prompt.IsHostKey ? prompt.Changed
-                        ? "这台服务器的指纹和你上次信任的不同。可能是对方重装了系统，也可能有人在冒充它。确认之前不会登录。"
-                        : "请和服务器上的指纹核对，一致再继续。确认之前不会登录，以后指纹变化会再次提醒。"
-                        : prompt.Changed
-                        ? "这台服务器的证书和你上次信任的不同。可能是对方重装系统或证书到期更换，也可能有人在冒充它。确认之前不会发送密码。"
-                        : "这台服务器用的是自签名证书，第一次连接 Windows 电脑时很常见。确认之前不会发送密码。")</text>
+                    <text>@SessionTab.PromptText(prompt)</text>
                     <div class="certificate">
                         <text class="muted">@($"{prompt.Endpoint} · {prompt.Subject}")</text>
-                        <text class="fingerprint">@(prompt.IsHostKey ? prompt.Fingerprint : $"SHA-256 {prompt.Fingerprint}")</text>
+                        @if (prompt.Fingerprint.Length > 0)
+                        {
+                            <text class="fingerprint">@(prompt.Kind == IdentityKind.SshKey ? prompt.Fingerprint : $"SHA-256 {prompt.Fingerprint}")</text>
+                        }
                     </div>
                     <div class="row end">
                         <Button id="cert-cancel" IsAccent="@prompt.Changed" @onclick="() => active.AnswerPrompt(false)">取消</Button>
-                        <Button id="cert-trust" IsAccent="@(!prompt.Changed)" @onclick="() => active.AnswerPrompt(true)">信任并连接</Button>
+                        <Button id="cert-trust" IsAccent="@(!prompt.Changed)" @onclick="() => active.AnswerPrompt(true)">@(prompt.Kind == IdentityKind.MacWithoutEncryption ? "不加密，继续连接" : "信任并连接")</Button>
                     </div>
                 </div>
             </div>

@@ -438,6 +438,28 @@ internal sealed class SessionTab(
         _stop?.Cancel();
     }
 
+    internal static string PromptTitle(CertificatePrompt prompt) => (prompt.Kind, prompt.Changed) switch
+    {
+        (IdentityKind.SshKey, true) => "服务器的指纹变了",
+        (IdentityKind.SshKey, false) => "第一次连接这台服务器",
+        (IdentityKind.MacKey, true) => "这台 Mac 的指纹变了",
+        (IdentityKind.MacKey, false) => "第一次加密连接这台 Mac",
+        (IdentityKind.MacWithoutEncryption, _) => "这次连接没有加密",
+        (_, true) => "服务器证书变了",
+        _ => "无法验证服务器身份",
+    };
+
+    internal static string PromptText(CertificatePrompt prompt) => (prompt.Kind, prompt.Changed) switch
+    {
+        (IdentityKind.SshKey, true) => "这台服务器的指纹和你上次信任的不同。可能是对方重装了系统，也可能有人在冒充它。确认之前不会登录。",
+        (IdentityKind.SshKey, false) => "请和服务器上的指纹核对，一致再继续。确认之前不会登录，以后指纹变化会再次提醒。",
+        (IdentityKind.MacKey, true) => "这台 Mac 的指纹和你上次信任的不同。可能是对方重装了系统，或者这个地址换了一台 Mac，也可能有人在冒充它。确认之前不会发送密码。",
+        (IdentityKind.MacKey, false) => "最好在可信的网络里做第一次连接。确认后会记住这个指纹，以后变化会再次提醒。确认之前不会发送密码。",
+        (IdentityKind.MacWithoutEncryption, _) => "以前这里是一台会加密的 Mac，这次对方没有提供加密。可能是这个地址换了一台电脑，也可能有人在冒充它。继续的话，画面和按键都可能被同一网络里的人看到。",
+        (_, true) => "这台服务器的证书和你上次信任的不同。可能是对方重装系统或证书到期更换，也可能有人在冒充它。确认之前不会发送密码。",
+        _ => "这台服务器用的是自签名证书，第一次连接 Windows 电脑时很常见。确认之前不会发送密码。",
+    };
+
     public void AnswerPrompt(bool accept)
     {
         _prompt.Value = null;

@@ -66,7 +66,7 @@ CI 会打包并检查六种安装包，全部通过后自动发布到 GitHub Rel
 ## 结构
 
 - `src/RemoteOne.Core`：会话、协议和存储，不依赖界面框架。
-  - `Vnc/`：自己实现的 RFB 客户端。认证支持无密码、VNC 密码、Apple 账户，以及 VeNCrypt 的证书加密（X509 系列）；编码支持 ZRLE、CopyRect、Raw；连接 Mac 时用苹果“屏幕共享”的自适应编码（`MvsDecoder`），格式来自公开的逆向资料（[noVNC-ARD](https://github.com/peetinc/noVNC-ARD)），苹果没有公开规格。收到解不出来的数据会自动改用 ZRLE。
+  - `Vnc/`：自己实现的 RFB 客户端。认证支持无密码、VNC 密码、Apple 账户，以及 VeNCrypt 的证书加密（X509 系列）；连接 Mac 时用苹果“屏幕共享”自己的方式加密整个连接（`AppleSecureStream`，AES-128 和 SHA-1）；编码支持 ZRLE、CopyRect、Raw；连接 Mac 时用苹果“屏幕共享”的自适应编码（`MvsDecoder`），这两种格式都来自公开的逆向资料（[noVNC-ARD](https://github.com/peetinc/noVNC-ARD)），苹果没有公开规格。收到解不出来的数据会自动改用 ZRLE。
   - `Rdp/`：基于 [IronRDP](https://github.com/Devolutions/IronRDP)，支持 NLA（NTLM，或填写域控制器后用 Kerberos）登录；对方不支持 NLA 时（如 xrdp）用 TLS。GNOME 自带的远程桌面（Ubuntu、Fedora 等）只用图形管线传画面，IronRDP 的 .NET 接口没有提供，由 `GraphicsPipeline` 自己处理。
   - `Ssh/`：基于 [SSH.NET](https://github.com/sshnet/SSH.NET)。
 - `src/RemoteOne`：AwAUI 界面，终端用 AwAUI.Arc.Terminal。
@@ -142,7 +142,7 @@ CI 会打包并检查六种安装包，全部通过后自动发布到 GitHub Rel
 | Windows | `%APPDATA%\RemoteOne` |
 | Linux | `~/.config/RemoteOne` |
 
-目录里有 `connections.json`（连接）、`credentials.json`（凭证的名称、用户名和密钥文件的位置）、`trusted-certificates.json`（信任过的证书和 SSH 服务器指纹）和 `view.json`（分组的折叠状态和命令行的字号），都不含密码。密码加密后在 `passwords.json`，密钥在 `passwords.key`；缺了任何一个，密码都要重新填写。
+目录里有 `connections.json`（连接）、`credentials.json`（凭证的名称、用户名和密钥文件的位置）、`trusted-certificates.json`（信任过的证书、SSH 服务器和 Mac 的指纹）和 `view.json`（分组的折叠状态和命令行的字号），都不含密码。密码加密后在 `passwords.json`，密钥在 `passwords.key`；缺了任何一个，密码都要重新填写。
 
 ## 其他选项
 
@@ -176,7 +176,8 @@ RDP 默认在本机播放远端的声音，可以在每个连接里关掉。麦�
 - 密码默认只留在内存里，标签关闭后不再保留。选择保存时，密码用 AES-256-GCM 加密后写进数据目录，三个系统都一样，不使用系统的密码库。密钥也在这个目录里，所以能读取整个目录的人或程序可以解出密码；不要把它分享或同步给别人。在 macOS 和 Linux 上，这两个文件只允许当前用户读取。
 - SSH 全程加密。服务器的指纹和上次不同时会提醒，不会直接登录。
 - RDP 服务器的证书无法验证时会先让你确认指纹，确认前不发送密码；以后证书变化会再次提醒。
-- VNC 服务器提供证书加密时会自动使用，证书的确认方式和 RDP 相同；否则画面、按键和剪贴板都不加密，只应在可信局域网或 VPN 里使用。打开“必须加密”后，不能加密就不连接。TigerVNC 默认的匿名 TLS 不能防冒充，也不受 .NET 支持，按不加密处理。
+- 用 VNC 连接 Mac 时，填写 Mac 的登录账户后会自动加密整个连接。第一次连接要确认指纹，确认前不发送密码；以后指纹变了会再次提醒。Mac 上没有现成的地方查看这个指纹，所以第一次最好在可信的网络里连接。信任过的 Mac 如果不再提供加密，会先问你要不要继续。算法由苹果规定，比不上现在的 TLS，不建议直接暴露到公网。
+- 其他 VNC 服务器提供证书加密时会自动使用，证书的确认方式和 RDP 相同；否则画面、按键和剪贴板都不加密，只应在可信局域网或 VPN 里使用。打开“必须加密”后，不能加密就不连接。TigerVNC 默认的匿名 TLS 不能防冒充，也不受 .NET 支持，按不加密处理。
 
 ## 还不支持
 

@@ -58,7 +58,7 @@ public sealed class SshSessionTests : IDisposable
         }
         var prompt = Assert.Single(_prompts);
         Assert.Equal(server.Fingerprint, prompt.Fingerprint);
-        Assert.True(prompt is { IsHostKey: true, Changed: false });
+        Assert.True(prompt is { Kind: IdentityKind.SshKey, Changed: false });
     }
 
     [SshdFact]

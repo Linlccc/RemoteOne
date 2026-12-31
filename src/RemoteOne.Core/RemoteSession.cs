@@ -11,8 +11,20 @@ public sealed class RemoteSessionException(string message, Exception? inner = nu
 /// <param name="KeyFile">SSH 私钥文件；填写时 <paramref name="Password"/> 是它的口令。</param>
 public sealed record Credentials(string Username, string Password, string Domain = "", string KeyFile = "");
 
-/// <param name="IsHostKey">是 SSH 服务器的密钥，不是证书。</param>
-public sealed record CertificatePrompt(string Endpoint, string Subject, string Fingerprint, bool Changed, bool IsHostKey = false);
+public enum IdentityKind
+{
+    /// <summary>TLS 证书。</summary>
+    Certificate,
+    /// <summary>SSH 服务器的密钥。</summary>
+    SshKey,
+    /// <summary>Mac“屏幕共享”的密钥。</summary>
+    MacKey,
+    /// <summary>以前信任过的 Mac 这次不提供加密，没有指纹。</summary>
+    MacWithoutEncryption,
+}
+
+/// <param name="Changed">和上次信任的不同。</param>
+public sealed record CertificatePrompt(string Endpoint, string Subject, string Fingerprint, bool Changed, IdentityKind Kind = IdentityKind.Certificate);
 
 /// <summary>远端光标：预乘 Alpha 的 BGRA 像素。尺寸为 0 表示隐藏。</summary>
 public sealed record CursorImage(int Width, int Height, int HotspotX, int HotspotY, byte[] Pixels);
