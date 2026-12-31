@@ -39,9 +39,13 @@ public partial class MainPage
 
     /// <summary>当前标签的命令行内容，供测试查看。</summary>
     internal Terminal? ActiveTerminal => _active.Value?.Terminal;
+    internal FileBrowser? ActiveFiles => _active.Value?.Files;
 
     /// <summary>让用户选择保存位置（参数是建议的文件名），取消时返回 null。为 null 时用框架自带的保存面板。</summary>
     public Func<string, Task<string?>>? PickSavePath { get; set; }
+
+    /// <summary>把服务器上的文件拖到别的程序；null 表示这个系统上不支持。</summary>
+    public Func<IReadOnlyList<DraggedFile>, bool>? StartFileDrag { get; set; }
 
     protected override void OnMount()
     {

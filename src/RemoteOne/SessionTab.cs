@@ -40,6 +40,9 @@ internal sealed class SessionTab(
     /// <summary>命令行会话的屏幕内容；其他协议为 null。</summary>
     public Terminal? Terminal { get; private set; }
 
+    /// <summary>在界面上区分各个标签。</summary>
+    internal Guid Key { get; } = Guid.NewGuid();
+
     /// <summary>SSH 会话的文件面板，没有打开时为 null。</summary>
     public FileBrowser? Files => _files.Value;
 
@@ -48,6 +51,16 @@ internal sealed class SessionTab(
         _wantsFiles = Files is null;
         if (_wantsFiles) OpenFiles();
         else CloseFiles();
+    }
+
+    /// <summary>拖到这个会话里的文件会传到哪个文件夹。</summary>
+    public string UploadTarget => Files is { IsReady: true } files ? files.Path : _filesPath ?? "登录后所在的文件夹";
+
+    /// <summary>上传拖进来的文件，面板没有打开时先打开。</summary>
+    public void Upload(List<string> paths)
+    {
+        if (Files is null) ToggleFiles();
+        Files?.Upload(paths);
     }
 
     void OpenFiles()

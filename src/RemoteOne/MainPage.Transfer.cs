@@ -129,24 +129,26 @@ public sealed partial class MainPage
     {
         var options = new FilePickerOptions { Title = "导入", AllowMultiple = true };
         options.FileTypes.Add(new FilePickerFileType("连接文件") { Patterns = { "*.rdp", "*.json" } });
-        List<(string Name, byte[] Content)> files = [];
-        try
-        {
-            foreach (var file in await Root!.Host!.Platform.Files.OpenFilesAsync(options))
-            {
-                await using var stream = await file.OpenReadAsync();
-                using var content = new MemoryStream();
-                var chunk = new byte[64 * 1024];
-                for (int read; (read = await stream.ReadAsync(chunk)) > 0;)
-                {
-                    content.Write(chunk, 0, read);
-                    if (content.Length > ConnectionFiles.MaxFileSize) throw new RemoteSessionException($"{file.Name} 太大，不是连接文件");
-                }
-                files.Add((file.Name, content.ToArray()));
-            }
-            if (files.Count > 0) Import(files);
-        }
+        try { await Import(await Root!.Host!.Platform.Files.OpenFilesAsync(options)); }
         catch (Exception e) { (_error.Value, _message.Value) = ("导入失败：" + e.Message, ""); }
+    }
+
+    async Task Import(IReadOnlyList<StorageFile> picked)
+    {
+        List<(string Name, byte[] Content)> files = [];
+        foreach (var file in picked)
+        {
+            await using var stream = await file.OpenReadAsync();
+            using var content = new MemoryStream();
+            var chunk = new byte[64 * 1024];
+            for (int read; (read = await stream.ReadAsync(chunk)) > 0;)
+            {
+                content.Write(chunk, 0, read);
+                if (content.Length > ConnectionFiles.MaxFileSize) throw new RemoteSessionException($"{file.Name} 太大，不是连接文件");
+            }
+            files.Add((file.Name, content.ToArray()));
+        }
+        if (files.Count > 0) Import(files);
     }
 
     void ImportEncrypted()

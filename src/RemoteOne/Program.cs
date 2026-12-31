@@ -24,6 +24,7 @@ public sealed class App : Application
     {
         DataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RemoteOne"),
         PickSavePath = OperatingSystem.IsMacOS() ? MacSavePanel.PickAsync : null,
+        StartFileDrag = OperatingSystem.IsMacOS() ? MacFileDrag.Start : null,
     };
 
     protected override void ConfigureMainWindow(WindowOptions options)

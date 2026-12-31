@@ -108,17 +108,239 @@ public sealed partial class MainPageTests
         Click("disconnect");
         Assert.Empty(_errors);
 
-        void Drop(string path)
+        void Drop(string path) => DropOn("files", path);
+    }
+
+    static Point Center(Element e)
+    {
+        var r = e.GetBoundingClientRect();
+        return new Point(r.X + r.Width / 2, r.Y + r.Height / 2);
+    }
+
+    /// <summary>把本机的文件拖到控件中间，返回悬停时显示的效果。</summary>
+    DragDropEffects DropOn(string id, string path, string? hovering = null)
+    {
+        using var context = AwAUI.Threading.DispatcherSynchronizationContext.Install(_platform.Dispatcher);
+        var center = Center(Find(id)!);
+        var data = Directory.Exists(path)
+            ? new DataTransfer { Uris = [new Uri(path)] }
+            : new DataTransfer { Files = [Storage.TryGetFileFromPathAsync(path).GetAwaiter().GetResult()!] };
+        _window.SendDragEnter(data, center, DragDropEffects.Copy, KeyModifiers.None);
+        var effect = _window.SendDragOver(data, center, DragDropEffects.Copy, KeyModifiers.None);
+        Frames();
+        if (hovering is not null) Screenshot(hovering);
+        _window.SendDrop(data, center, DragDropEffects.Copy, KeyModifiers.None);
+        Frames();
+        return effect;
+    }
+
+    [SshdFact]
+    public void Files_dropped_on_the_terminal_or_a_folder_are_uploaded()
+    {
+        using var server = new LocalSshd();
+        string docs = server.PathOf("docs"), local = Path.Combine(_directory, "a.txt");
+        Directory.CreateDirectory(docs);
+        File.WriteAllText(local, "one");
+        OpenSsh(server);
+        Assert.Equal(DragDropEffects.Copy, DropOn("terminal", local, "drop-terminal")); // 面板还没打开
+        Assert.Null(Find("drop-hint"));
+        Until(() => Find("file-a.txt") is not null, "打开面板并上传");
+        Assert.Equal("one", File.ReadAllText(server.PathOf("a.txt")));
+
+        DropOn("file-docs", local, "drop-folder");
+        Until(() => File.Exists(Path.Combine(docs, "a.txt")) && File.ReadAllText(Path.Combine(docs, "a.txt")) == "one", "传进文件夹");
+        Assert.NotNull(Find("file-docs")); // 留在原来的目录
+        File.WriteAllText(local, "two!");
+        DropOn("file-docs", local);
+        Until(() => Find("files-overwrite") is not null, "文件夹里有同名文件时询问");
+        Assert.Contains("docs", TextOf(Find("files-overwrite")!));
+        Click("files-overwrite-ok");
+        Until(() => File.ReadAllText(Path.Combine(docs, "a.txt")) == "two!", "覆盖");
+        Assert.Equal("one", File.ReadAllText(server.PathOf("a.txt")));
+
+        DropOn("terminal", local);
+        Until(() => Find("files-overwrite") is not null, "当前目录有同名文件时询问");
+        Click("files-overwrite-cancel");
+        Assert.Equal("one", File.ReadAllText(server.PathOf("a.txt")));
+        Click("disconnect");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Connection_files_dropped_on_the_list_are_imported()
+    {
+        string rdp = Path.Combine(_directory, "新电脑.RDP"), other = Path.Combine(_directory, "a.txt");
+        File.WriteAllText(rdp, "full address:s:10.0.0.9");
+        File.WriteAllText(other, "x");
+        Assert.Equal(DragDropEffects.Copy, DropOn("main", rdp, "drop-import"));
+        Until(() => Find("message") is not null, "导入");
+        Assert.Contains(Profiles.Load(), p => p.Host == "10.0.0.9");
+        DropOn("main", other);
+        Until(() => Find("error") is not null, "说明不能导入");
+        Assert.Contains("a.txt", TextOf(Find("error")!));
+
+        Click("new-profile");
+        Assert.Equal(DragDropEffects.None, DropOn("main", rdp)); // 正在填表单时不接收
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Tabs_are_reordered_by_dragging()
+    {
+        using FakeVncServer a = new(), b = new(), c = new();
+        foreach (var (server, name) in new[] { (a, "A"), (b, "名字很长的一台电脑"), (c, "C") })
         {
-            using var context = AwAUI.Threading.DispatcherSynchronizationContext.Install(_platform.Dispatcher);
-            var list = Find("files")!.GetBoundingClientRect();
-            var file = Storage.TryGetFileFromPathAsync(path).GetAwaiter().GetResult()!;
-            var center = new Point(list.X + list.Width / 2, list.Y + list.Height / 2);
-            var data = new DataTransfer { Files = [file] };
-            _window.SendDragEnter(data, center, DragDropEffects.Copy, KeyModifiers.None);
-            _window.SendDrop(data, center, DragDropEffects.Copy, KeyModifiers.None);
-            Frames();
+            if (Find("new-tab") is not null) Click("new-tab");
+            Click("new-profile");
+            Click("protocol-vnc");
+            Fill("host", "127.0.0.1");
+            Fill("port", server.Port.ToString());
+            Fill("name", name);
+            Click("connect");
+            Until(() => server.UpdateRequests.Count > 0, "连上");
         }
+        Assert.Equal(["A", "名字很长的一台电脑", "C"], Titles());
+
+        Drag("tab-0", Center(Find("tab-2")!).X + 30, "drag-tab");
+        Assert.Equal(["名字很长的一台电脑", "C", "A"], Titles());
+        Assert.Contains("selected", Find("tab-1")!.Parent!.ClassName); // 拖动不切换标签
+
+        Drag("tab-close-0", 900); // 从关闭按钮开始拖也不会关掉
+        Assert.Equal(["C", "A", "名字很长的一台电脑"], Titles());
+        Drag("tab-2", 0);
+        Assert.Equal(["名字很长的一台电脑", "C", "A"], Titles());
+
+        var near = Center(Find("tab-2")!);
+        Drag("tab-2", near.X + 3); // 手抖仍然算点击
+        Assert.Contains("selected", Find("tab-2")!.Parent!.ClassName);
+        for (int i = 0; i < 3; i++) Click("tab-close-0");
+        Assert.Empty(_errors);
+
+        List<string> Titles() => [.. Enumerable.Range(0, 3).Select(i => TextOf(Find($"tab-{i}")!))];
+
+        void Drag(string id, float x, string? screenshot = null) => DragMouse(id, new Point(x, Center(Find(id)!).Y), screenshot);
+    }
+
+    /// <summary>按住控件中间拖到 <paramref name="to"/> 再松手。</summary>
+    void DragMouse(string id, Point to, string? screenshot = null, bool release = true)
+    {
+        using var context = AwAUI.Threading.DispatcherSynchronizationContext.Install(_platform.Dispatcher);
+        var from = Center(Find(id)!);
+        Send(RawPointerEventType.Move, from, PointerButtons.None, PointerButtons.None);
+        Send(RawPointerEventType.Down, from, PointerButtons.Left, PointerButtons.Left);
+        for (int i = 1; i <= 20; i++) Send(RawPointerEventType.Move, new Point(from.X + (to.X - from.X) * i / 20, from.Y + (to.Y - from.Y) * i / 20), PointerButtons.None, PointerButtons.Left);
+        if (screenshot is not null) Screenshot(screenshot);
+        if (release) Send(RawPointerEventType.Up, to, PointerButtons.Left, PointerButtons.None);
+
+        void Send(RawPointerEventType type, Point at, PointerButtons changed, PointerButtons held)
+        {
+            _window.SendPointer(new RawPointerEvent(type, PointerType.Mouse, 1, at, changed, held, KeyModifiers.None, _clock.Now));
+            Frames(2);
+        }
+    }
+
+    [SshdFact]
+    public void Files_dragged_out_are_downloaded_when_dropped()
+    {
+        using var server = new LocalSshd();
+        Directory.CreateDirectory(server.PathOf("docs/inner"));
+        File.WriteAllText(server.PathOf("docs/inner/in.txt"), "inner");
+        File.WriteAllText(server.PathOf("notes.txt"), "from server");
+        List<DraggedFile> dragged = [];
+        _app.Page.StartFileDrag = files => { dragged = [.. files]; return true; };
+        OpenSsh(server);
+        Click("toggle-files");
+        Until(() => Find("file-notes.txt") is not null, "列出文件");
+
+        // 真实的拖动里系统会接管鼠标，框架收不到松开
+        DragMouse("file-notes.txt", new Point(100, 300), release: false);
+        var file = Assert.Single(dragged);
+        Assert.Equal(("notes.txt", false), (file.Name, file.IsDirectory));
+        string saved = Path.Combine(_directory, "notes 2.txt"); // 名字由系统定
+        var writing = file.WriteAsync(saved);
+        Until(() => writing.IsCompleted, "下载");
+        Assert.True(writing.Result);
+        Assert.Equal("from server", File.ReadAllText(saved));
+        Assert.Contains("notes 2.txt", TextOf(Find("files")!));
+
+        // 下一次按下要算到新的那一行；拖选中的文件时一起拖
+        dragged = [];
+        DragMouse("file-docs", new Point(100, 300), release: false);
+        Assert.Equal("docs", Assert.Single(dragged).Name);
+        _app.Page.ActiveFiles!.Select(_app.Page.ActiveFiles.Matches.Find(f => f.Name == "notes.txt")!, add: true);
+        Frames();
+        DragMouse("file-docs", new Point(100, 300), release: false);
+        Assert.Equal(["docs", "notes.txt"], dragged.Select(f => f.Name));
+        string folder = Path.Combine(_directory, "docs");
+        writing = dragged[0].WriteAsync(folder);
+        Until(() => writing.IsCompleted, "下载文件夹");
+        Assert.Equal("inner", File.ReadAllText(Path.Combine(folder, "inner", "in.txt")));
+
+        // 失败时不抛异常，也不留下文件
+        File.Delete(server.PathOf("notes.txt"));
+        string missing = Path.Combine(_directory, "missing.txt");
+        writing = dragged[1].WriteAsync(missing);
+        Until(() => writing.IsCompleted, "失败");
+        Assert.False(writing.Result);
+        Assert.Empty(Directory.GetFiles(_directory, "missing*"));
+
+        dragged = [];
+        var near = Center(Find("file-docs")!);
+        DragMouse("file-docs", new Point(near.X + 2, near.Y)); // 手抖仍然算点击
+        Assert.Empty(dragged);
+        Click("disconnect");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Cards_are_moved_between_groups_by_dragging()
+    {
+        Add("甲", "公司");
+        Add("乙", "家");
+        Add("丙", "家");
+        Click("profile-star-3");
+
+        DragMouse("profile-connect-1", Center(Find("group-家")!), "drag-card");
+        Assert.Equal("家", Get("甲").Group);
+        Assert.Null(Find("disconnect")); // 没有当成点击去连接
+        Assert.Null(Find("group-公司"));
+
+        DragMouse("profile-connect-2", Center(Find("group- 收藏")!)); // 收藏保留原来的分组
+        Assert.Equal(("家", true), (Get("乙").Group, Get("乙").IsFavorite));
+        DragMouse("profile-connect-3", Center(Find("group-家")!)); // 拖出收藏就是取消收藏
+        Assert.Equal(("家", false), (Get("丙").Group, Get("丙").IsFavorite));
+
+        DragMouse("profile-connect-3", new Point(20, 690)); // 放到别处不变
+        DragMouse("profile-connect-3", Center(Find("profile-connect-1")!)); // 同一组不变
+        Assert.Equal(("家", false), (Get("丙").Group, Get("丙").IsFavorite));
+        Click("profile-star-3"); // 拖完之后照常能点
+        Assert.True(Get("丙").IsFavorite);
+        Assert.Empty(_errors);
+
+        void Add(string name, string group)
+        {
+            Click("new-profile");
+            Fill("host", "10.0.0.1");
+            Fill("name", name);
+            Fill("group", group);
+            Click("save");
+        }
+
+        ConnectionProfile Get(string name) => Profiles.Load().First(p => p.Name == name);
+    }
+
+    [Fact]
+    public void Key_files_dropped_on_the_field_are_used()
+    {
+        string key = Path.Combine(_directory, "my_key");
+        File.WriteAllText(key, "x");
+        Click("new-profile");
+        Click("protocol-ssh");
+        Assert.NotEqual(DragDropEffects.None, DropOn("key-file", key, "drop-key"));
+        Assert.Equal(key, ((InputElement)Find("key-file")!).Value);
+        Assert.Equal(DragDropEffects.None, DropOn("key-file", _directory));
+        Assert.Equal(key, ((InputElement)Find("key-file")!).Value);
+        Assert.Empty(_errors);
     }
 
     [SshdFact]

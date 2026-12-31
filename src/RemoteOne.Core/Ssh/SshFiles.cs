@@ -85,12 +85,19 @@ public sealed class SshFiles : IDisposable
     /// <summary>下载到本机目录，目录连同里面的内容一起下载。重名时另取名字，不覆盖已有的文件。</summary>
     /// <param name="progress">新收到的字节数，在网络线程上调用。</param>
     /// <returns>实际保存的位置。</returns>
-    public Task<string> DownloadAsync(RemoteFile file, string directory, Action<long> progress, CancellationToken ct) => Run(async () =>
+    public async Task<string> DownloadAsync(RemoteFile file, string directory, Action<long> progress, CancellationToken ct)
+    {
+        string path = UniquePath(directory, LocalName(file.Name));
+        await DownloadToAsync(file, path, progress, ct);
+        return path;
+    }
+
+    /// <summary>下载成 <paramref name="path"/>，它还不能存在。</summary>
+    public Task DownloadToAsync(RemoteFile file, string path, Action<long> progress, CancellationToken ct) => Run(async () =>
     {
         if (!file.IsDirectory && !file.IsRegular) throw new RemoteSessionException(file.IsLink ? "链接指向的文件不存在" : "这不是普通文件，不能下载");
-        string path = UniquePath(directory, LocalName(file.Name));
         await DownloadCoreAsync(file, path, progress, ct);
-        return path;
+        return true;
     }, ct);
 
     async Task DownloadCoreAsync(RemoteFile file, string path, Action<long> progress, CancellationToken ct)
@@ -154,7 +161,7 @@ public sealed class SshFiles : IDisposable
     }
 
     /// <summary>服务器给的名字不能带路径，否则能写到选定目录的外面；本机不允许的字符换掉。</summary>
-    internal static string LocalName(string name)
+    public static string LocalName(string name)
     {
         char[] invalid = System.IO.Path.GetInvalidFileNameChars();
         string safe = string.Concat(name.Select(c => c is '/' or '\\' || invalid.Contains(c) ? '_' : c));
