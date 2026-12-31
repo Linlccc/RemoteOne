@@ -27,7 +27,7 @@ public partial class MainPage
 
     ProfileStore _store = null!;
     ViewSettingsStore _viewSettings = null!;
-    IDisposable? _appearance;
+    IDisposable? _appearance, _dropTarget;
     CertificateTrustStore _trust = null!;
     CredentialVault _vault = null!;
 
@@ -40,16 +40,25 @@ public partial class MainPage
     /// <summary>当前标签的命令行内容，供测试查看。</summary>
     internal Terminal? ActiveTerminal => _active.Value?.Terminal;
     internal FileBrowser? ActiveFiles => _active.Value?.Files;
-    internal RemoteScreen? ActiveScreen => _active.Value is null ? null : _screen;
+    internal RemoteScreen? ActiveScreen => _active.Value?.Screen;
 
     /// <summary>让用户选择保存位置（参数是建议的文件名），取消时返回 null。为 null 时用框架自带的保存面板。</summary>
     public Func<string, Task<string?>>? PickSavePath { get; set; }
 
-    /// <summary>把服务器上的文件拖到别的程序；null 表示这个系统上不支持。</summary>
-    public Func<IReadOnlyList<DraggedFile>, bool>? StartFileDrag { get; set; }
+    /// <summary>开始拖服务器上的文件，拖完时完成；null 表示这个系统上只能在自己的窗口之间拖。</summary>
+    public Func<IReadOnlyList<DraggedFile>, Element, Task<DragDropEffects>>? StartFileDrag { get; set; }
 
     protected override void OnMount()
     {
+        Root!.Host!.WindowStateChanged += OnWindowStateChanged;
+        if (OperatingSystem.IsMacOS()) _appearance = MacAppearance.Follow(Root.Host);
+        if (OperatingSystem.IsMacOS()) MacFilePromises.Accept(Root.Host);
+        if (OperatingSystem.IsWindows()) _dropTarget = WindowsDropTarget.Attach(Root.Host);
+        Root.Input.PreviewKeyDown += CancelDragOnEscape;
+        Root.Input.PreviewPointerDown += ClickPane;
+        Root.Input.PreviewPointerUp += _ => { if (_ignoreClick) ForgetClickLater(); };
+        if (Main is not null) { MountDetached(); return; }
+        if (HostWindow is { } window) window.ClosingRequested += AskBeforeClosing;
         _store = new ProfileStore(Path.Combine(DataDirectory, "connections.json"));
         _trust = new CertificateTrustStore(Path.Combine(DataDirectory, "trusted-certificates.json"));
         _vault = new CredentialVault(DataDirectory);
@@ -57,8 +66,6 @@ public partial class MainPage
         var view = _viewSettings.Load();
         _collapsed.Value = view.CollapsedGroups;
         if (view.TerminalFontSize > 0) _fontSize.Value = Math.Clamp(view.TerminalFontSize, MinFontSize, MaxFontSize);
-        Root!.Host!.WindowStateChanged += OnWindowStateChanged;
-        if (OperatingSystem.IsMacOS()) _appearance = MacAppearance.Follow(Root.Host);
         try
         {
             _vault.Load();
@@ -75,7 +82,11 @@ public partial class MainPage
     {
         if (Root?.Host is { } host) host.WindowStateChanged -= OnWindowStateChanged;
         _appearance?.Dispose();
+        _dropTarget?.Dispose();
+        _hover.Cancel();
+        _scroller.Stop();
         foreach (var tab in _tabs.Value) tab.Disconnect();
+        if (Main is not null) Main._windows.Value = [.. Main._windows.Value.Where(p => p != this)];
     }
 
     // ---------------------------------------------------------------- 编辑
@@ -113,19 +124,19 @@ public partial class MainPage
     }
 
     /// <summary>面板打开后可以直接输入，Esc 也才能收到。</summary>
-    static void FocusField(FocusScopeAutoFocusEvent e, string id)
+    internal static void FocusField(FocusScopeAutoFocusEvent e, string id)
     {
-        if (Search(e.Container) is not { } field) return;
+        if (Search(e.Container, id) is not { } field) return;
         e.PreventDefault();
         field.Focus();
+    }
 
-        Element? Search(Element parent)
-        {
-            if (parent.Id == id) return parent;
-            foreach (var child in parent.Children)
-                if (Search(child) is { } found) return found;
-            return null;
-        }
+    static Element? Search(Element parent, string id)
+    {
+        if (parent.Id == id) return parent;
+        foreach (var child in parent.Children)
+            if (Search(child, id) is { } found) return found;
+        return null;
     }
 
     void ClosePanelOnEscape(KeyEvent e)
@@ -247,8 +258,14 @@ public partial class MainPage
     {
         if (TabOf(profile) is { } tab)
         {
-            if (tab.Session is not null) { Activate(tab); return; }
-            Close(tab); // 断开的重新连一次，用现在保存的内容
+            var page = Pages.Find(p => p._tabs.Value.Contains(tab))!; // 可能在独立窗口里
+            if (tab.Session is not null)
+            {
+                page.Activate(tab);
+                if (page != this) page.HostWindow?.Activate();
+                return;
+            }
+            page.Close(tab); // 断开的重新连一次，用现在保存的内容
         }
         Edit(profile);
         bool asks = profile.Protocol switch
@@ -354,7 +371,7 @@ public partial class MainPage
         a.Protocol == b.Protocol && a.Port == b.Port && a.Username == b.Username && a.Domain == b.Domain
         && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase);
 
-    void Reconnect(SessionTab tab)
+    internal void Reconnect(SessionTab tab)
     {
         var (width, height) = ScreenSize();
         tab.Connect(width, height);
@@ -364,32 +381,56 @@ public partial class MainPage
     void Activate(SessionTab? tab)
     {
         if (ReferenceEquals(_active.Value, tab)) return;
+        bool visible = tab is not null && _active.Value is { } shown && LayoutOf(shown).Items.Contains(tab);
         if (_active.Value is { } previous) previous.IsActive = false;
-        if (tab != _active.Value && _searching.Value) CloseSearch();
+        if (_searching.Value) CloseSearch();
         _active.Value = tab;
         _showBar.Value = false;
-        if (tab is not null) tab.IsActive = true;
+        if (tab is null) return;
+        tab.IsActive = true;
+        ShowTitle();
+        // 已经显示着的不会重新出现，焦点要自己给；点在画面里切过来时，点到什么就由什么拿焦点
+        if (visible) Root?.Host?.Dispatcher?.Post(() => { if (_active.Value == tab && !_clickedPane) tab.FocusRemote(); });
     }
 
-    void Close(SessionTab tab)
+    bool _clickedPane;
+
+    /// <summary>点分屏里的另一格就切换过去；画面和命令行自己会处理点击，所以要先看到。</summary>
+    void ClickPane(PointerEvent e)
     {
-        int index = _tabs.Value.IndexOf(tab);
-        if (index < 0) return; // 用户已经关掉，这是会话随后的结束通知
-        List<SessionTab> rest = [.. _tabs.Value.Where(t => t != tab)];
-        if (ReferenceEquals(_active.Value, tab)) Activate(rest.Count > 0 ? rest[Math.Min(index, rest.Count - 1)] : null);
-        _tabs.Value = rest;
-        tab.Disconnect();
+        if (_active.Value is not { } active) return;
+        SessionTab? tab = null;
+        for (var element = e.Target as Element; element is not null && tab is null; element = element.Parent)
+            if (element.Id is { } id && id.StartsWith("pane-tab-item-", StringComparison.Ordinal)) tab = _tabs.Value.Find(t => "pane-" + TabId(t) == id);
+        if (tab is null || tab == active) return;
+        _clickedPane = true;
+        Activate(tab);
+        Root?.Host?.Dispatcher?.Post(() => _clickedPane = false);
     }
 
-    /// <summary>连接失败后回到表单修改，密码一并带回去。</summary>
-    void EditFailed(SessionTab tab)
+    internal void Close(SessionTab tab)
+    {
+        if (!_tabs.Value.Contains(tab)) return; // 用户已经关掉，这是会话随后的结束通知
+        Take(tab);
+        tab.Disconnect();
+        CloseIfEmpty();
+    }
+
+    /// <summary>连接失败后回到表单修改，密码一并带回去。表单在主窗口里。</summary>
+    internal void EditFailed(SessionTab tab)
+    {
+        Owner.EditAgain(tab);
+        Close(tab);
+    }
+
+    void EditAgain(SessionTab tab)
     {
         Edit(tab.Profile, saved: _profiles.Value.Any(p => p.Id == tab.Profile.Id));
         if (tab.Profile.CredentialId is null) _password.Value = tab.Password;
         _managing.Value = false;
         _panel.Value = Panel.Edit;
         Activate(null);
-        Close(tab);
+        HostWindow?.Activate();
     }
 
     /// <summary>全屏显示远程画面时工具栏收起来，由顶部的小按钮叫出。</summary>
@@ -404,7 +445,7 @@ public partial class MainPage
     void ToggleBar()
     {
         _showBar.Value = !_showBar.Value;
-        _focusScreen?.Invoke();
+        _active.Value?.FocusRemote();
     }
 
     void ToggleFullScreen()

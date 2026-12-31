@@ -114,19 +114,26 @@ public sealed partial class MainPage
     readonly State<int> _fontSize = new(DefaultFontSize);
     readonly State<bool> _searching = new(false);
     readonly State<string> _terminalSearch = new("");
+    internal bool Searching => _searching.Value;
+    internal string SearchText => _terminalSearch.Value;
+    internal bool ShowsKeys => _showKeys.Value && (!IsImmersive || _showBar.Value);
+
+    /// <summary>全屏时叫出了工具栏，它盖在画面上面。</summary>
+    internal bool HasFloatingBar => IsImmersive && _showBar.Value;
+
     readonly State<int> _searchStep = new(0); // 结果的序号在终端里，换了一个后用它触发重画
 
     void SaveView() => _viewSettings.Save(new() { CollapsedGroups = _collapsed.Value, TerminalFontSize = _fontSize.Value });
 
     void SetFontSize(int size)
     {
-        _fontSize.Value = Math.Clamp(size, MinFontSize, MaxFontSize);
-        SaveView();
-        if (!_searching.Value) _focusScreen?.Invoke(); // 点了工具栏上的按钮后继续打字
+        FontSize.Value = Math.Clamp(size, MinFontSize, MaxFontSize);
+        Owner.SaveView();
+        if (!_searching.Value) _active.Value?.FocusRemote(); // 点了工具栏上的按钮后继续打字
     }
 
     /// <summary>终端里的快捷键：Mac 用 Command，其他系统用 Ctrl（查找要加 Shift，因为 Ctrl+F 是命令行自己的按键）。</summary>
-    bool TerminalShortcut(KeyEvent e)
+    internal bool TerminalShortcut(KeyEvent e)
     {
         var modifiers = e.Modifiers & (KeyModifiers.Control | KeyModifiers.Alt | KeyModifiers.Meta | KeyModifiers.Shift);
         var main = OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control;
@@ -135,8 +142,8 @@ public sealed partial class MainPage
         switch (e.Key.ToLowerInvariant())
         {
             case "f" when OperatingSystem.IsMacOS() ? modifiers == main : modifiers == (main | KeyModifiers.Shift): OpenSearch(); return true;
-            case "=" or "+": SetFontSize(_fontSize.Value + 1); return true;
-            case "-" when modifiers == main: SetFontSize(_fontSize.Value - 1); return true;
+            case "=" or "+": SetFontSize(FontSize.Value + 1); return true;
+            case "-" when modifiers == main: SetFontSize(FontSize.Value - 1); return true;
             case "0" when modifiers == main: SetFontSize(DefaultFontSize); return true;
             default: return false;
         }
@@ -144,29 +151,29 @@ public sealed partial class MainPage
 
     void OpenSearch() => _searching.Value = true;
 
-    void CloseSearch()
+    internal void CloseSearch()
     {
         _searching.Value = false;
         _terminalSearch.Value = "";
         foreach (var tab in _tabs.Value) tab.Terminal?.Screen.Search("");
-        _focusScreen?.Invoke();
+        _active.Value?.FocusRemote();
     }
 
-    void SearchTerminal(string text)
+    internal void SearchTerminal(string text)
     {
         _terminalSearch.Value = text;
         _active.Value?.Terminal?.Screen.Search(text);
         _searchStep.Value++;
     }
 
-    void NextResult(bool forward)
+    internal void NextResult(bool forward)
     {
         if (_active.Value?.Terminal?.Screen is not { } screen) return;
         if (forward) screen.NextMatch(); else screen.PreviousMatch();
         _searchStep.Value++;
     }
 
-    void SearchKey(KeyEvent e)
+    internal void SearchKey(KeyEvent e)
     {
         if (e.Key == "Escape") CloseSearch();
         else if (e.Key == "Enter") NextResult(forward: (e.Modifiers & KeyModifiers.Shift) != 0);
@@ -174,7 +181,7 @@ public sealed partial class MainPage
         e.PreventDefault();
     }
 
-    string SearchCount(Terminal terminal)
+    internal string SearchCount(Terminal terminal)
     {
         _ = _searchStep.Value;
         if (_terminalSearch.Value.Length == 0) return "";

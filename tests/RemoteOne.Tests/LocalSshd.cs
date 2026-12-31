@@ -44,7 +44,7 @@ internal sealed class LocalSshd : IDisposable
             #!/bin/bash
             export HOME='{_directory}' HISTFILE=/dev/null LC_ALL={(OperatingSystem.IsMacOS() ? "en_US.UTF-8" : "C.UTF-8")} PS1='ready> ' BASH_SILENCE_DEPRECATION_WARNING=1
             cd "$HOME"
-            [ -n "$SSH_ORIGINAL_COMMAND" ] && exec $SSH_ORIGINAL_COMMAND
+            [ -n "$SSH_ORIGINAL_COMMAND" ] && exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"
             exec /bin/bash --noprofile --norc -i
             """);
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(PathOf("shell.sh"), UnixFileMode.UserRead | UnixFileMode.UserExecute);

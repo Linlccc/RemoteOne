@@ -1,0 +1,174 @@
+@{ var active = Tab; }
+<div class="pane">
+    @if (IsSplit)
+    {
+        <div class="@(IsActive ? "pane-head active" : "pane-head")">
+            <text class="pane-title">@Tab.Profile.DisplayName</text>
+            <AwAUI.UI.Button id="@($"pane-single-{Tab.Profile.Id}")" class="mini" aria-label="移出分屏" @onclick="() => Page.Unsplit(Tab)"><Icon Document="@Icons.FullScreen" Size="13px" /></AwAUI.UI.Button>
+            <AwAUI.UI.Button class="mini" aria-label="@($"关闭 {Tab.Profile.DisplayName}")" @onclick="() => Page.Close(Tab)"><Icon Document="@Icons.Close" Size="13px" /></AwAUI.UI.Button>
+        </div>
+    }
+    <div class="pane-body">
+        @if (active.Session is { } session)
+        {
+            @if (active.Terminal is { } terminal)
+            {
+                <div id="terminal" class="terminal" @ondragenter="DragOverCommand" @ondragover="DragOverCommand" @ondragleave="_ => EndDrag()" @ondrop="DropOnCommand">
+                    @(new TerminalScreen(terminal, Page.FontSize, screen => active.CommandLine = screen, Page.TerminalShortcut, () => active.IsActive) { Key = session })
+                    @if (_commandDrop.Value)
+                    {
+                        <div id="drop-hint" class="drop-hint">
+                            <Icon Document="@Icons.Export" Size="22px" />
+                            <text id="drop-hint-text" class="drop-title">@(active.CommandHint(_lastDrag!) ?? "")</text>
+                        </div>
+                    }
+                    @if (IsActive && Page.Searching)
+                    {
+                        <div class="@(Page.HasFloatingBar ? "finder lowered" : "finder")" @onkeydown="Page.SearchKey">
+                            <FocusScope OnMountAutoFocus="@(e => MainPage.FocusField(e, "terminal-search-text"))">
+                            <div class="row">
+                                <input id="terminal-search-text" class="input finder-text" aria-label="查找" placeholder="查找" value="@Page.SearchText" @oninput="e => Page.SearchTerminal(e.Value)" />
+                                <text id="terminal-search-count" class="muted finder-count">@Page.SearchCount(terminal)</text>
+                                <AwAUI.UI.Button id="search-previous" class="mini" aria-label="上一个" @onclick="() => Page.NextResult(false)"><Icon Document="@Icons.Hide" Size="15px" /></AwAUI.UI.Button>
+                                <AwAUI.UI.Button id="search-next" class="mini" aria-label="下一个" @onclick="() => Page.NextResult(true)"><Icon Document="@Icons.Expanded" Size="15px" /></AwAUI.UI.Button>
+                                <AwAUI.UI.Button id="search-close" class="mini" aria-label="关闭查找" @onclick="Page.CloseSearch"><Icon Document="@Icons.Close" Size="14px" /></AwAUI.UI.Button>
+                            </div>
+                            </FocusScope>
+                        </div>
+                    }
+                </div>
+            }
+            @if (session is DesktopSession desktop)
+            {
+                <div id="desktop" class="terminal" @ondragenter="DragOverScreen" @ondragover="DragOverScreen" @ondragleave="_ => EndDrag()" @ondrop="DropOnScreen">
+                    @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => active.Screen = screen, () => active.IsActive) { Key = session })
+                    @if ((_screenDrop.Value ?? active.Notice) is { Length: > 0 } note)
+                    {
+                        <div class="@(_screenDrop.Value is null ? "drop-note" : "drop-note over")"><text id="drop-note" @key="note" class="drop-note-text">@note</text></div>
+                    }
+                </div>
+            }
+            @if (active.Files is { } browser)
+            {
+                <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" StartDrag="@Page.StartFileDrag" />
+            }
+            @if (session is DesktopSession target && IsActive && Page.ShowsKeys && !active.Profile.ViewOnly)
+            {
+                <div class="@(Page.HasFloatingBar ? "keys lowered" : "keys")">
+                    @foreach (var special in MainPage.SpecialKeys.Skip(1))
+                    {
+                        <AwAUI.UI.Button @key="special.Id" id="@($"key-{special.Id}")" class="key" @onclick="() => Page.SendKeys(target, special.Keys)">@special.Label</AwAUI.UI.Button>
+                    }
+                </div>
+            }
+        }
+        else
+        {
+            <div class="ended">
+                <div class="dialog">
+                    <div class="dialog-head">
+                        <div class="tile warn"><Icon Document="@Icons.Offline" Size="20px" /></div>
+                        <text class="dialog-title">@($"未连接到 {active.Profile.DisplayName}")</text>
+                    </div>
+                    <text id="session-error" class="error">@active.Error</text>
+                    @if (active.Retry.Length > 0)
+                    {
+                        <text id="retry" class="muted">@active.Retry</text>
+                    }
+                    <div class="row end">
+                        <Button id="close-failed" @onclick="() => Page.Close(active)">关闭</Button>
+                        <Button id="edit-failed" @onclick="() => Page.EditFailed(active)">修改连接</Button>
+                        <Button id="reconnect" IsAccent="true" @onclick="() => Page.Reconnect(active)">重新连接</Button>
+                    </div>
+                </div>
+            </div>
+        }
+        @if (active.Prompt is { } prompt)
+        {
+            <div class="overlay center">
+                <div class="dialog">
+                    <div class="dialog-head">
+                        <div class="tile warn"><Icon Document="@Icons.Warning" Size="20px" /></div>
+                        <text class="dialog-title">@(prompt.IsHostKey ? prompt.Changed ? "服务器的指纹变了" : "第一次连接这台服务器" : prompt.Changed ? "服务器证书变了" : "无法验证服务器身份")</text>
+                    </div>
+                    <text>@(prompt.IsHostKey ? prompt.Changed
+                        ? "这台服务器的指纹和你上次信任的不同。可能是对方重装了系统，也可能有人在冒充它。确认之前不会登录。"
+                        : "请和服务器上的指纹核对，一致再继续。确认之前不会登录，以后指纹变化会再次提醒。"
+                        : prompt.Changed
+                        ? "这台服务器的证书和你上次信任的不同。可能是对方重装系统或证书到期更换，也可能有人在冒充它。确认之前不会发送密码。"
+                        : "这台服务器用的是自签名证书，第一次连接 Windows 电脑时很常见。确认之前不会发送密码。")</text>
+                    <div class="certificate">
+                        <text class="muted">@($"{prompt.Endpoint} · {prompt.Subject}")</text>
+                        <text class="fingerprint">@(prompt.IsHostKey ? prompt.Fingerprint : $"SHA-256 {prompt.Fingerprint}")</text>
+                    </div>
+                    <div class="row end">
+                        <Button id="cert-cancel" IsAccent="@prompt.Changed" @onclick="() => active.AnswerPrompt(false)">取消</Button>
+                        <Button id="cert-trust" IsAccent="@(!prompt.Changed)" @onclick="() => active.AnswerPrompt(true)">信任并连接</Button>
+                    </div>
+                </div>
+            </div>
+        }
+        @if (active.PendingText is { } text)
+        {
+            <div class="overlay center">
+                <div class="dialog">
+                    <div class="dialog-head">
+                        <div class="tile warn"><Icon Document="@Icons.Warning" Size="20px" /></div>
+                        <text class="dialog-title">@($"粘贴 {text.Split('\n').Length} 行文字？")</text>
+                    </div>
+                    <text>里面有多行，命令行可能会立刻逐行执行。</text>
+                    <text id="paste-preview" class="preview">@Preview(text)</text>
+                    <div class="row end">
+                        <Button id="paste-cancel" @onclick="() => active.AnswerPaste(false)">取消</Button>
+                        <Button id="paste-ok" IsAccent="true" @onclick="() => active.AnswerPaste(true)">粘贴</Button>
+                    </div>
+                </div>
+            </div>
+        }
+    </div>
+</div>
+
+<style>
+    /* 样式只在各自的组件里有效，下面这些和主页的一致 */
+    .muted { font-size: 12px; color: var(--aw-text-muted); }
+    .grow { flex: 1; min-width: 0; }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .row.end { justify-content: flex-end; }
+    .error { font-size: 13px; color: var(--aw-danger); }
+    .terminal { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
+    .drop-hint { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border: 3px solid var(--aw-accent); background-color: rgba(0, 0, 0, 0.72); color: #ffffff; pointer-events: none; }
+    .drop-title { max-width: 90%; font-size: 16px; font-weight: 600; word-break: break-all; }
+    .drop-note { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: flex-start; justify-content: center; padding: 14px; pointer-events: none; }
+    .drop-note.over { border: 3px solid var(--aw-accent); padding: 11px; }
+    .drop-note-text { max-width: 90%; padding: 8px 14px; border-radius: 8px; background-color: rgba(0, 0, 0, 0.82); color: #ffffff; }
+    .finder { position: absolute; width: 370px; right: 18px; top: 10px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); color: var(--aw-text); }
+    .finder.lowered { top: 54px; }
+    .finder-text { flex: 1; height: 28px; }
+    .finder-count { flex-shrink: 0; white-space: nowrap; }
+    .keys { position: absolute; right: 12px; top: 12px; display: flex; flex-direction: column; gap: 2px; padding: 6px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); }
+    .keys.lowered { top: 56px; }
+    .key { height: 32px; padding: 0 14px; border: none; border-radius: 5px; background-color: transparent; color: var(--aw-text); font-size: 13px; text-align: left; }
+    .key:hover { background-color: var(--aw-control-pressed); }
+    .tile { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 8px; background-color: rgba(0, 120, 212, 0.14); color: var(--aw-accent); }
+    .tile.warn { background-color: rgba(200, 120, 0, 0.16); color: var(--aw-warning); }
+    .mini { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: none; border-radius: 5px; background-color: transparent; color: var(--aw-text-muted); }
+    .mini:hover { background-color: var(--aw-control-pressed); color: var(--aw-text); }
+    .overlay { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: flex; background-color: rgba(0, 0, 0, 0.35); }
+    .overlay.center { align-items: center; justify-content: center; }
+    .input { width: 100%; min-width: 0; box-sizing: border-box; height: 34px; padding: 0 10px; font-size: 14px; border: 1px solid var(--aw-control-edge); border-radius: 6px; background-color: var(--aw-control); color: var(--aw-text); }
+    .input::placeholder { color: var(--aw-text-muted); }
+    .input:focus { border-color: var(--aw-accent); }
+    .ended { flex: 1; display: flex; align-items: center; justify-content: center; background-color: var(--aw-bg); }
+    .dialog { display: flex; flex-direction: column; gap: 14px; width: 440px; max-width: 92%; box-sizing: border-box; padding: 22px; border-radius: 10px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); color: var(--aw-text); }
+    .dialog-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .dialog-title { flex: 1; min-width: 0; font-size: 17px; line-height: 24px; font-weight: 600; }
+    .certificate { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 6px; background-color: var(--aw-bg); }
+    .fingerprint { font-size: 12px; font-family: monospace; word-break: break-all; }
+
+    .pane { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; }
+    .pane-head { display: flex; align-items: center; gap: 4px; flex-shrink: 0; height: 30px; padding: 0 4px 0 12px; background-color: var(--aw-bg); color: var(--aw-text-muted); border-bottom: 2px solid var(--aw-border); }
+    .pane-head.active { color: var(--aw-text); border-bottom-color: var(--aw-accent); }
+    .pane-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pane-body { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; background-color: #000000; }
+    .preview { max-height: 180px; padding: 10px 12px; border-radius: 6px; background-color: var(--aw-bg); font-size: 12px; font-family: monospace; white-space: pre-wrap; word-break: break-all; overflow: hidden; }
+</style>

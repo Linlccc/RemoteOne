@@ -14,13 +14,19 @@ namespace RemoteOne;
 /// </summary>
 /// <param name="filesTarget">画面会话传文件用的 SSH 连接，用到时才求值；没有选用时为 null。</param>
 internal sealed class SessionTab(
-    ConnectionProfile profile, Credentials credentials, UIHost host, IDispatcher dispatcher, CertificateTrustStore trust, SshTarget? jump = null,
+    ConnectionProfile profile, Credentials credentials, UIHost initialHost, IDispatcher dispatcher, CertificateTrustStore trust, SshTarget? jump = null,
     Func<SshTarget>? filesTarget = null)
 {
     static readonly int[] RetrySeconds = [1, 2, 5, 10, 15, 30];
 
     /// <summary>连上之后稳定这么久才重新计数；两台电脑抢同一个账户时不会没完没了地互相顶掉。</summary>
     static readonly TimeSpan StableTime = TimeSpan.FromMinutes(1);
+
+    /// <summary>远端这么久没有再来取，就当作它不取了。</summary>
+    static readonly TimeSpan PasteIdle = TimeSpan.FromSeconds(30);
+
+    /// <summary>取完之后再等等：远端可能还会回头读一遍，这时换掉剪贴板会让它粘贴失败。</summary>
+    static readonly TimeSpan RestoreDelay = TimeSpan.FromSeconds(3);
 
     static readonly TimeSpan OfferTimeout = TimeSpan.FromSeconds(3), NoticeTime = TimeSpan.FromSeconds(6);
 
@@ -31,6 +37,7 @@ internal sealed class SessionTab(
     readonly State<FileBrowser?> _files = new(null);
     readonly State<CertificatePrompt?> _prompt = new(null);
     readonly State<string> _status = new(""), _error = new(""), _retry = new(""), _notice = new("");
+    readonly State<string?> _directory = new(null), _pendingText = new(null);
     ServerIdentity? _identity;
     RdpClipboard? _rdpClipboard;
     CancellationTokenSource? _stop;
@@ -40,6 +47,31 @@ internal sealed class SessionTab(
     int _attempt, _width, _height;
     string? _filesPath;
     bool _hasConnected, _isActive, _wantsFiles;
+
+    /// <summary>标签所在的窗口。</summary>
+    public UIHost Host
+    {
+        get => field;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            if (_textSync is null || Session is not DesktopSession desktop) return;
+            _textSync.Dispose();
+            _textSync = new(desktop, value, dispatcher, () => _isActive, connected: Status.Length == 0);
+        }
+    } = initialHost;
+
+    /// <summary>正在显示它的画面或命令行，由界面设置。</summary>
+    internal RemoteScreen? Screen { get; set; }
+    internal TerminalScreen? CommandLine { get; set; }
+
+    /// <summary>让键盘输入回到远端。</summary>
+    internal void FocusRemote()
+    {
+        if (Terminal is not null) CommandLine?.Focus();
+        else Screen?.Focus();
+    }
 
     public ConnectionProfile Profile => profile;
     public string Password => credentials.Password;
@@ -67,13 +99,88 @@ internal sealed class SessionTab(
     }
 
     /// <summary>拖到这个会话里的文件会传到哪个文件夹。</summary>
-    public string UploadTarget => Files is { IsReady: true } files ? files.Path : _filesPath ?? "登录后所在的文件夹";
+    public string UploadTarget => _directory.Value ?? (Files is { IsReady: true } files ? files.Path : _filesPath ?? "登录后所在的文件夹");
 
-    /// <summary>上传拖进来的文件，面板没有打开时先打开。</summary>
-    public void Upload(List<string> paths)
+    /// <summary>把拖进来的文件交给文件面板，没有打开时先打开。</summary>
+    void ToFiles(Action<FileBrowser, string?> place, string? directory)
     {
-        if (Files is null) ToggleFiles();
-        Files?.Upload(paths);
+        if (Files is null)
+        {
+            _filesPath = directory ?? _filesPath;
+            ToggleFiles();
+        }
+        if (Files is { } files) place(files, directory);
+    }
+
+    // ---------------------------------------------------------------- 拖到命令行
+
+    Task<string?>? _asking;
+
+    /// <summary>开始拖到命令行上时问一次它当前在哪个文件夹；同一次拖动不重复问。</summary>
+    Task<string?> AskDirectory()
+    {
+        return _asking ??= Ask();
+
+        async Task<string?> Ask() => Session is SshSession ssh ? _directory.Value = await ssh.GetDirectoryAsync() : null;
+    }
+
+    public void ForgetDirectory() => (_asking, _directory.Value) = (null, null);
+
+    bool DragsOwnFiles => Files is not null && RemoteDrag.Current?.Browser == Files;
+
+    /// <summary>拖到命令行上时的说明；不能放下时为 null。</summary>
+    public string? CommandHint(DragEvent e)
+    {
+        if (Status.Length > 0 || Terminal is null) return null;
+        if (DragsOwnFiles) return "松开后填入路径";
+        if (Dragged.Text(e.Data) is not null) return "松开后粘贴到命令行";
+        if (!HasFiles || !Dragged.HasFiles(e.Data)) return null;
+        _ = AskDirectory();
+        return $"把{Dragged.Describe(e.Data)}{(RemoteDrag.Current is null ? "上传到" : "复制到")} {UploadTarget}";
+    }
+
+    public async void DropOnCommand(DragEvent e)
+    {
+        if (CommandHint(e) is null) return;
+        if (DragsOwnFiles) CommandLine?.Paste(string.Join(' ', RemoteDrag.Current!.Files.Select(f => SshFiles.Quote(f.Path))) + " ");
+        else if (Dragged.Text(e.Data) is { } text) PasteText(text);
+        else
+        {
+            var place = FileBrowser.Capture(e);
+            string? directory = await AskDirectory(); // 不抛异常
+            ForgetDirectory();
+            if (Session is not null) ToFiles(place, directory);
+        }
+        CommandLine?.Focus();
+    }
+
+    /// <summary>文件能不能直接放到标签上。</summary>
+    public bool AcceptsOnTab(DragEvent e) => Status.Length == 0 && Session is not null && HasFiles && Dragged.HasFiles(e.Data) && !DragsOwnFiles;
+
+    public void DropOnTab(DragEvent e)
+    {
+        if (Terminal is not null) DropOnCommand(e);
+        else ToFiles(FileBrowser.Capture(e), null);
+    }
+
+    /// <summary>等用户确认的多行文字；没有时为 null。</summary>
+    public string? PendingText => _pendingText.Value;
+
+    /// <summary>多行的粘贴进去可能立刻逐行执行，先让用户看一眼。</summary>
+    void PasteText(string text)
+    {
+        // 控制字符会被当成按键，例如 Esc
+        text = string.Concat(text.ReplaceLineEndings("\n").Where(c => c is '\n' or '\t' || !char.IsControl(c))).TrimEnd('\n');
+        if (text.Contains('\n')) _pendingText.Value = text;
+        else if (text.Length > 0) CommandLine?.Paste(text);
+    }
+
+    public void AnswerPaste(bool accept)
+    {
+        string? text = _pendingText.Value;
+        _pendingText.Value = null;
+        if (accept && text is not null) CommandLine?.Paste(text);
+        CommandLine?.Focus();
     }
 
     void OpenFiles()
@@ -90,61 +197,105 @@ internal sealed class SessionTab(
 
     // ---------------------------------------------------------------- 拖到远程画面
 
-    /// <summary>文件拖到画面上时的说明；<paramref name="accepts"/> 为 false 时是不能放下的原因。</summary>
-    public string DropHint(out bool accepts)
+    /// <summary>文件拖到画面上时的说明，没有文件时为 null；<paramref name="accepts"/> 为 false 时是不能放下的原因。</summary>
+    public string? ScreenHint(DragEvent e, out bool accepts)
     {
         accepts = false;
+        if (Status.Length > 0 || !Dragged.HasFiles(e.Data)) return null;
         if (profile.ViewOnly) return "这条连接设成了只看，不能传文件";
         if (HasFiles)
         {
-            accepts = true;
-            return $"松开后经 SSH 上传到 {UploadTarget}";
+            accepts = !DragsOwnFiles;
+            return accepts ? $"把{Dragged.Describe(e.Data)}经 SSH {(RemoteDrag.Current is null ? "上传到" : "复制到")} {UploadTarget}" : null;
         }
         if (profile.Protocol == RemoteProtocol.Vnc) return "VNC 本身不能传文件。请在这条连接的“其他选项”里选一条传文件用的 SSH 连接";
         if (OperatingSystem.IsLinux()) return "Linux 上不能粘贴文件到 RDP。请在这条连接的“其他选项”里选一条传文件用的 SSH 连接";
         if (!profile.SyncClipboard || !profile.TransferFiles) return "请先在这条连接里打开“同步剪贴板”和“复制粘贴文件”，再重新连接";
         if (_rdpClipboard is null) return "系统剪贴板打不开，不能传文件";
         accepts = true;
-        return "松开后点一下鼠标所在的位置，再粘贴文件";
+        return $"松开后点一下鼠标所在的位置，再粘贴{Dragged.Describe(e.Data)}";
+    }
+
+    public async void DropOnScreen(DragEvent e)
+    {
+        ScreenHint(e, out bool accepts);
+        if (!accepts) return;
+        if (HasFiles) { ToFiles(FileBrowser.Capture(e), null); return; }
+        var position = e.Position;
+        void Paste() => Screen?.PasteAt(position);
+        if (RemoteDrag.Current is { } drag)
+        {
+            Notify($"正在从服务器取回{Dragged.Describe(e.Data)}…", NoticeTime * 100);
+            if (await drag.Browser.DownloadTemporary(drag.Files) is { } fetched) PasteFiles(fetched, Paste);
+            else Notify("取回文件失败，原因见那台服务器的传输列表");
+        }
+        else if (FileBrowser.LocalPaths(e.Data) is { Count: > 0 } paths) PasteFiles(paths, Paste);
+        else
+        {
+            try { PasteFiles(await PromisedFiles.ReceiveAsync(), Paste); }
+            catch (Exception error) { Notify("收不到拖进来的文件：" + error.Message); }
+        }
     }
 
     /// <summary>传文件的进展，过几秒消失。</summary>
     public string Notice => _notice.Value;
 
-    async void Notify(string text)
+    async void Notify(string text, TimeSpan? time = null)
     {
         _notice.Value = text;
-        await Task.Delay(NoticeTime);
+        await Task.Delay(time ?? NoticeTime);
         if (_notice.Value == text) _notice.Value = "";
     }
 
-    /// <summary>经剪贴板把文件交给 RDP 远端，它收到后调用 <paramref name="paste"/>。文件会留在本机剪贴板里。</summary>
+    int _pasting;
+
+    /// <summary>
+    /// 经剪贴板把文件交给 RDP 远端，它收到后调用 <paramref name="paste"/>。
+    /// 远端取完之后，本机剪贴板恢复成原来的内容。
+    /// </summary>
     public async void PasteFiles(List<string> paths, Action paste)
     {
         if (_rdpClipboard is not { } remote || paths.Count == 0) return;
         var session = Session;
+        int number = ++_pasting;
         try
         {
+            var before = await ClipboardSnapshot.TakeAsync(Host.Window.Clipboard);
+            var (total, count) = await Task.Run(() => Measure(paths));
             var offered = remote.WaitForFilesOffered();
-            if (host.Window.Clipboard is not { } system || !await system.SetFilesAsync([.. paths.Select(p => new LocalItem(p))]))
+            if (Host.Window.Clipboard is not { } system || !await system.SetFilesAsync([.. paths.Select(p => new LocalItem(p))]))
                 throw new RemoteSessionException("写不进系统剪贴板");
+            var ours = await ClipboardSnapshot.TakeAsync(system);
             await offered.WaitAsync(OfferTimeout);
             await Task.Delay(PasteDelay);
             if (Session != session || !_isActive) return; // 这几百毫秒里切走了
+            long start = remote.BytesServed, last = 0, needed = total - 8L * count; // 恰好 8 字节的内容不会计入，见 BytesServed
             paste();
             Notify("已经粘贴。没有出现的话，在远端的文件夹里再按一次 Ctrl+V");
+            for (long changed = Environment.TickCount64; ;)
+            {
+                await Task.Delay(200);
+                if (Session != session || number != _pasting) return;
+                long served = remote.BytesServed - start, idle = Environment.TickCount64 - changed;
+                if (served != last)
+                {
+                    (last, changed) = (served, Environment.TickCount64);
+                    if (served < needed) Notify($"正在传给远端：{FileBrowser.SizeText(served)} / {FileBrowser.SizeText(total)}");
+                    else Notify(count == 1 ? "远端已经取走文件" : $"远端已经取走 {count} 个文件");
+                }
+                else if (idle > PasteIdle.TotalMilliseconds) return; // 没有粘贴，或在远端跳过了一些；剪贴板留着，还能再粘贴
+                else if (last > 0 && served >= needed && idle > RestoreDelay.TotalMilliseconds) break;
+            }
+            if (before is not null && ours is not null) await before.RestoreAsync(system, ours);
         }
         catch (TimeoutException) { Notify("远端没有接受文件，可能禁用了剪贴板里的文件"); }
         catch (Exception e) { Notify("传不了文件：" + e.Message); } // async void：任何异常都要变成提示
     }
 
-    /// <summary>放进剪贴板只需要位置，文件夹也一样。</summary>
-    sealed class LocalItem(string path) : StorageFile
+    static (long Bytes, int Files) Measure(List<string> paths)
     {
-        public override string Name => System.IO.Path.GetFileName(path);
-        public override string Path => path;
-        public override Task<Stream> OpenReadAsync() => Task.FromResult<Stream>(File.OpenRead(path));
-        public override Task<Stream> OpenWriteAsync() => throw new NotSupportedException();
+        var options = new EnumerationOptions { RecurseSubdirectories = true };
+        return (paths.Sum(SshFiles.LocalSize), paths.Sum(p => Directory.Exists(p) ? Directory.EnumerateFiles(p, "*", options).Count() : 1));
     }
 
     void CloseFiles()
@@ -237,7 +388,7 @@ internal sealed class SessionTab(
         }
 
         var terminal = Terminal = session is TerminalSession commands ? new Terminal(commands, dispatcher) : null;
-        var textSync = _textSync = session is DesktopSession { SyncsClipboardText: true } desktop ? new ClipboardTextSync(desktop, host, dispatcher, () => _isActive) : null;
+        _textSync = session is DesktopSession { SyncsClipboardText: true } desktop ? new ClipboardTextSync(desktop, Host, dispatcher, () => _isActive) : null;
         long? connectedAt = null;
         session.EventRaised += e =>
         {
@@ -262,8 +413,10 @@ internal sealed class SessionTab(
         }
         dispatcher.Post(() =>
         {
-            textSync?.Dispose();
-            if (rdpClipboard is not null) _ = ReleaseAsync(rdpClipboard, host);
+            _textSync?.Dispose();
+            _pendingText.Value = null;
+            ForgetDirectory();
+            if (rdpClipboard is not null) _ = ReleaseAsync(rdpClipboard, Host);
             AnswerPrompt(false);
             (_stop, _textSync, _rdpClipboard) = (null, null, null);
             CloseFiles();

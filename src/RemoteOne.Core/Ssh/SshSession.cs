@@ -11,11 +11,13 @@ namespace RemoteOne.Core.Ssh;
 public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadOnlyList<PortForward>? forwards = null) : TerminalSession
 {
     internal static readonly TimeSpan KeepAlive = TimeSpan.FromSeconds(15);
+    static readonly TimeSpan DirectoryTimeout = TimeSpan.FromSeconds(3);
 
     readonly Lock _gate = new();
     Channel<Action<ShellStream>>? _input; // 连上之后才有；由一个任务按顺序发送
     int _columns = 80, _rows = 24;
     SshRoute? _route; // 连上之后才有
+    SshClient? _client; // 同上
 
     public override void Write(byte[] input)
     {
@@ -68,7 +70,7 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
             var input = Channel.CreateUnbounded<Action<ShellStream>>(new() { SingleReader = true });
             lock (_gate)
             {
-                (_input, _route) = (input, route);
+                (_input, _route, _client) = (input, route, client);
                 if ((columns, rows) != (_columns, _rows)) // 连接期间窗口又变了
                     input.Writer.TryWrite(s => s.ChangeWindowSize((uint)_columns, (uint)_rows, 0, 0));
             }
@@ -80,7 +82,7 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
             }
             finally
             {
-                lock (_gate) (_input, _route) = (null, null);
+                lock (_gate) (_input, _route, _client) = (null, null, null);
                 input.Writer.Complete();
             }
             await sending;
@@ -105,6 +107,47 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
         SshRoute? route;
         lock (_gate) route = _route;
         return route is null ? throw new RemoteSessionException("还没有连接") : SshFiles.OpenAsync(route, null, ct);
+    }
+
+    /// <summary>
+    /// 在同一条连接上另开一个通道，找到和它同一个 sshd 进程下面、带终端的那个 shell，看它在哪个文件夹。
+    /// 只有类 Unix 的服务器才行得通。
+    /// </summary>
+    const string FindDirectory = """
+        sh -c 's=$$
+        while [ "$s" -gt 1 ]; do
+          set -- $(ps -o ppid= -o comm= -p "$s")
+          case "$2" in *sshd*) break ;; esac
+          s=$1
+        done
+        ps -A -o pid= -o ppid= -o tpgid= -o tty= | while read -r p pp g t; do
+          [ "$pp" = "$s" ] || continue
+          case "$t" in \?*|-|"") continue ;; esac
+          for q in "$g" "$p"; do
+            d=$(readlink "/proc/$q/cwd" 2>/dev/null || lsof -a -p "$q" -d cwd -Fn 2>/dev/null | sed -n "s/^n//p")
+            case "$d" in /*) printf %s "$d"; exit ;; esac
+          done
+        done'
+        """;
+
+    /// <summary>命令行当前所在的文件夹；问不出来时返回 null，不抛异常。</summary>
+    public async Task<string?> GetDirectoryAsync(CancellationToken ct = default)
+    {
+        SshClient? client;
+        lock (_gate) client = _client;
+        if (client is null) return null;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        stop.CancelAfter(DirectoryTimeout);
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                using var command = client.CreateCommand(FindDirectory.ReplaceLineEndings("\n"));
+                await command.ExecuteAsync(stop.Token);
+                return command.Result is ['/', ..] and var path && !path.Contains('\n') ? path : null;
+            }, stop.Token);
+        }
+        catch (Exception) { return null; } // 服务器不允许执行命令、不是类 Unix 系统，或连接刚好断了
     }
 
     void Show(string text, CancellationToken ct) => _ = ReceiveAsync(Encoding.UTF8.GetBytes(text.ReplaceLineEndings("\r\n")), ct);
