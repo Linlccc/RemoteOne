@@ -29,6 +29,7 @@ public sealed partial class MainPage
     readonly State<List<string>> _knownKeys = new([]);
     readonly State<bool> _needsPassphrase = new(false);
     Action? _focusScreen;
+    RemoteScreen? _screen; // 当前显示的远程画面
     readonly State<bool> _moreOptions = new(false), _showKeys = new(false);
 
     void EditOptions(ConnectionProfile profile)
@@ -65,6 +66,7 @@ public sealed partial class MainPage
             CommandAsControl = _commandAsControl.Value,
             AutoReconnect = _autoReconnect.Value,
             JumpId = ssh ? _jumpId.Value : null,
+            FilesId = ssh ? null : _filesId.Value,
             Forwards = ssh ? _forwards.Value : [],
             MacAddress = _macAddress.Value.Trim(),
         };

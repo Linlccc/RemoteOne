@@ -117,14 +117,16 @@ public sealed partial class MainPageTests
         return new Point(r.X + r.Width / 2, r.Y + r.Height / 2);
     }
 
+    DataTransfer Dropped(string path) => Directory.Exists(path)
+        ? new() { Uris = [new Uri(path)] }
+        : new() { Files = [Storage.TryGetFileFromPathAsync(path).GetAwaiter().GetResult()!] };
+
     /// <summary>把本机的文件拖到控件中间，返回悬停时显示的效果。</summary>
     DragDropEffects DropOn(string id, string path, string? hovering = null)
     {
         using var context = AwAUI.Threading.DispatcherSynchronizationContext.Install(_platform.Dispatcher);
         var center = Center(Find(id)!);
-        var data = Directory.Exists(path)
-            ? new DataTransfer { Uris = [new Uri(path)] }
-            : new DataTransfer { Files = [Storage.TryGetFileFromPathAsync(path).GetAwaiter().GetResult()!] };
+        var data = Dropped(path);
         _window.SendDragEnter(data, center, DragDropEffects.Copy, KeyModifiers.None);
         var effect = _window.SendDragOver(data, center, DragDropEffects.Copy, KeyModifiers.None);
         Frames();
@@ -350,9 +352,7 @@ public sealed partial class MainPageTests
         OpenSsh(server);
         _window.TypeText("printf 'nee''dle %s\\n' 1 2 3");
         _window.TypeKey(PhysicalKey.Enter);
-        Frames(30);
-        Thread.Sleep(300);
-        Frames(30);
+        Until(() => Lines().Contains("needle 3"), "命令输出");
         var main = OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control;
         _window.TypeKey(PhysicalKey.KeyF, OperatingSystem.IsMacOS() ? main : main | KeyModifiers.Shift);
         Frames();
@@ -439,6 +439,100 @@ public sealed partial class MainPageTests
         Click("disconnect");
         Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
+    }
+
+    [SshdFact]
+    public void Files_dropped_on_a_vnc_screen_go_through_the_linked_ssh_connection()
+    {
+        using var ssh = new LocalSshd();
+        using var vnc = new FakeVncServer { Width = 500, Height = 328 };
+        string local = Path.Combine(_directory, "a.txt"), folder = Path.Combine(_directory, "图片");
+        File.WriteAllText(local, "one");
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "p.txt"), "inner");
+        var files = SshProfile(ssh, "文件");
+        Import([files, new() { Name = "桌面", Protocol = RemoteProtocol.Vnc, Host = "127.0.0.1", Port = vnc.Port, FilesId = files.Id },
+            new() { Name = "失效", Protocol = RemoteProtocol.Vnc, Host = "10.0.0.8", Port = 1, FilesId = Guid.NewGuid() }]);
+        var stored = Profiles.Load();
+        Assert.Equal(stored.Single(p => p.Name == "文件").Id, stored.Single(p => p.Name == "桌面").FilesId);
+        Assert.Null(stored.Single(p => p.Name == "失效").FilesId); // 不会用上本机的其他连接
+
+        Click($"profile-{stored.FindIndex(p => p.Name == "桌面")}");
+        ClickInForm("more-options");
+        Screenshot("vnc-files-link");
+        ClickInForm("save"); // 保存之后关联还在
+        Assert.Equal(stored.Single(p => p.Name == "文件").Id, Profiles.Load().Single(p => p.Name == "桌面").FilesId);
+
+        Click($"profile-connect-{stored.FindIndex(p => p.Name == "桌面")}");
+        Until(() => vnc.UpdateRequests.Count > 0, "客户端请求画面");
+        Until(() => Find("toggle-files") is not null, "有文件按钮");
+        Assert.Equal(DragDropEffects.Copy, DropOn("desktop", local, "drop-vnc"));
+        Until(() => Find("cert-trust") is not null, "询问指纹");
+        Click("cert-trust");
+        Until(() => Find("file-a.txt") is not null, "打开面板并上传");
+        Assert.Equal("one", File.ReadAllText(ssh.PathOf("a.txt")));
+        DropOn("desktop", folder);
+        Until(() => Find("file-图片") is not null, "上传文件夹");
+        Until(() => File.Exists(ssh.PathOf("图片/p.txt")), "文件夹里的文件");
+        Screenshot("vnc-files");
+        Click("toggle-files");
+        Assert.Null(Find("files"));
+        Click("disconnect");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Dropping_on_a_vnc_screen_without_a_link_explains_why_not()
+    {
+        using var vnc = new FakeVncServer { Width = 500, Height = 328 };
+        string local = Path.Combine(_directory, "a.txt");
+        File.WriteAllText(local, "one");
+        Click("new-profile");
+        Click("protocol-vnc");
+        Fill("host", "127.0.0.1");
+        Fill("port", vnc.Port.ToString());
+        Click("connect");
+        Until(() => vnc.UpdateRequests.Count > 0, "客户端请求画面");
+        _ = vnc.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0xFF0000u));
+        Until(() => _window.Framebuffer!.GetPixel(100, 400) == Color.FromRgb(255, 0, 0), "画面显示");
+        Assert.Null(Find("toggle-files"));
+
+        using (var context = AwAUI.Threading.DispatcherSynchronizationContext.Install(_platform.Dispatcher))
+        {
+            var data = Dropped(local);
+            var center = Center(Find("desktop")!);
+            _window.SendDragEnter(data, center, DragDropEffects.Copy, KeyModifiers.None);
+            Assert.Equal(DragDropEffects.None, _window.SendDragOver(data, center, DragDropEffects.Copy, KeyModifiers.None));
+            Frames();
+            Assert.Contains("SSH", TextOf(Find("drop-note")!));
+            Screenshot("drop-refused");
+            _window.SendDragLeave();
+            Frames();
+            Assert.Null(Find("drop-note"));
+        }
+
+        // RDP 收到文件之后的动作：点一下放下的位置，再按 Ctrl+V
+        while (vnc.Pointers.TryTake(out _)) { }
+        _app.Page.ActiveScreen!.PasteAt(new Point(600, 44 + 200));
+        Assert.Equal([(0, 300, 100), (1, 300, 100), (0, 300, 100)], Enumerable.Range(0, 3).Select(_ => vnc.Pointers.Take()));
+        Assert.Equal([(0xFFE3u, true), (0x76u, true), (0x76u, false), (0xFFE3u, false)], Enumerable.Range(0, 4).Select(_ => vnc.Keys.Take()));
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Files_are_only_offered_to_rdp_when_allowed()
+    {
+        ConnectionProfile rdp = new() { Protocol = RemoteProtocol.Rdp, Host = "h" };
+        Assert.Contains(OperatingSystem.IsLinux() ? "Linux" : "复制粘贴文件", Refused(rdp));
+        Assert.Contains("只看", Refused(rdp with { ViewOnly = true, TransferFiles = true }));
+        Assert.NotEmpty(Refused(rdp with { SyncClipboard = false, TransferFiles = true }));
+
+        static string Refused(ConnectionProfile profile)
+        {
+            string hint = new SessionTab(profile, new("", ""), null!, null!, null!).DropHint(out bool accepts);
+            Assert.False(accepts);
+            return hint;
+        }
     }
 
     void Import(List<ConnectionProfile> connections)

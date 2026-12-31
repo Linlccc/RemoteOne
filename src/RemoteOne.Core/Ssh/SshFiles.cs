@@ -20,10 +20,12 @@ public sealed record RemoteFile(string Name, string Path, bool IsDirectory, bool
 public sealed class SshFiles : IDisposable
 {
     readonly SftpClient _client;
+    readonly SshRoute? _ownRoute;
 
-    internal SshFiles(SftpClient client)
+    /// <param name="ownRoute">只为传输文件而连的路，用完一起断开。</param>
+    SshFiles(SftpClient client, SshRoute? ownRoute)
     {
-        _client = client;
+        (_client, _ownRoute) = (client, ownRoute);
         client.KeepAliveInterval = SshSession.KeepAlive;
         Home = client.WorkingDirectory;
     }
@@ -31,7 +33,32 @@ public sealed class SshFiles : IDisposable
     /// <summary>登录后所在的目录。</summary>
     public string Home { get; }
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose()
+    {
+        _client.Dispose();
+        _ownRoute?.Dispose();
+    }
+
+    /// <summary>只登录文件传输，不打开命令行。</summary>
+    public static async Task<SshFiles> ConnectAsync(SshTarget target, ServerIdentity identity, CancellationToken ct)
+    {
+        var route = new SshRoute(target, identity);
+        try { return await OpenAsync(route, route, ct); }
+        catch
+        {
+            route.Dispose();
+            throw;
+        }
+    }
+
+    internal static async Task<SshFiles> OpenAsync(SshRoute route, SshRoute? ownRoute, CancellationToken ct)
+    {
+        try { return new SshFiles(await route.ConnectAsync(info => new SftpClient(info), null, ct), ownRoute); }
+        catch (RemoteSessionException e) when (e.InnerException is SshException and not (SshConnectionException or SshAuthenticationException or SshOperationTimeoutException))
+        {
+            throw new RemoteSessionException("服务器没有打开文件传输（SFTP）", e);
+        }
+    }
 
     public static string Combine(string directory, string name) => directory.TrimEnd('/') + "/" + name;
 

@@ -25,6 +25,28 @@ public sealed partial class MainPage
         if (tab.Status.Length == 0) tab.Upload(FileBrowser.LocalPaths(e.Data));
     }
 
+    readonly State<string?> _screenDrop = new(null);
+
+    /// <summary>不能放下时也说明原因。</summary>
+    void DragToScreen(DragEvent e, SessionTab tab)
+    {
+        bool accepts = false;
+        string? hint = tab.Status.Length > 0 || FileBrowser.LocalPaths(e.Data).Count == 0 ? null : tab.DropHint(out accepts);
+        e.Effect = accepts ? DragDropEffects.Copy : DragDropEffects.None;
+        _screenDrop.Value = hint;
+    }
+
+    void DropOnScreen(DragEvent e, SessionTab tab)
+    {
+        _screenDrop.Value = null;
+        if (tab.Status.Length > 0) return;
+        tab.DropHint(out bool accepts);
+        if (!accepts) return;
+        var (paths, position) = (FileBrowser.LocalPaths(e.Data), e.Position);
+        if (tab.HasFiles) tab.Upload(paths);
+        else tab.PasteFiles(paths, () => _screen?.PasteAt(position));
+    }
+
     /// <summary>侧边面板或对话框开着时不接收，免得填到一半的内容被导入的结果打断。</summary>
     bool CanImport(DragEvent e) => _panel.Value == Panel.None && !_credentialOpen.Value && e.Data.Files.Count > 0;
 

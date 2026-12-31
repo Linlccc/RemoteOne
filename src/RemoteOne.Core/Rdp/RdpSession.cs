@@ -26,6 +26,9 @@ public sealed class RdpSession(
     readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
     readonly SemaphoreSlim _writeLock = new(1, 1);
     readonly Lock _stageLock = new(), _inputLock = new();
+    ushort _userChannel;
+    ushort? _clipboardChannel;
+    bool _clipboardStarted;
     readonly InputDatabase _input = InputDatabase.New();
     volatile bool _ready;
     ActiveStage? _stage;
@@ -59,6 +62,7 @@ public sealed class RdpSession(
         try
         {
             ResetImage(result.DesktopSize);
+            _userChannel = result.UserChannelId;
             _stage = ActiveStage.New(result);
             _ready = true;
             Raise(new SessionConnected(profile.Host));
@@ -210,6 +214,7 @@ public sealed class RdpSession(
         {
             var (action, payload) = await framed.ReadPdu(ct);
             ActiveStageOutputIterator outputs;
+            _clipboardChannel ??= ClipboardHandshake.ChannelOf(payload);
             lock (_stageLock)
             {
                 outputs = _stage!.Process(_image!, action, payload);
@@ -342,23 +347,43 @@ public sealed class RdpSession(
                 {
                     while (source.Messages.TryRead(out var message))
                         using (message)
-                            Submit(stage => stage.SubmitClipboardMessage(message));
+                            await HandleAsync(message);
                     next = source.Messages.WaitToReadAsync(ct).AsTask();
                 }
             }
         }
 
-        void Submit(Func<ActiveStage, VecU8> encode)
+        async Task HandleAsync(ClipboardMessage message)
+        {
+            bool offersFiles = message.MessageType == ClipboardMessageType.SendInitiateFileCopy;
+            if (offersFiles && !_clipboardStarted)
+            {
+                if (_clipboardChannel is not { } channel) return;
+                _clipboardStarted = true;
+                _outgoing.Writer.TryWrite(ClipboardHandshake.EmptyOffer(_userChannel, channel));
+                // 服务器答复后才能通告文件；正常只要几十毫秒，一直不答复就是不支持剪贴板
+                for (int i = 0; source.TransfersFiles && i < 50; i++)
+                {
+                    await Task.Delay(100, ct);
+                    if (Submit(stage => stage.SubmitClipboardMessage(message), offersFiles)) return;
+                }
+            }
+            else if (!offersFiles || source.TransfersFiles)
+                _clipboardStarted |= Submit(stage => stage.SubmitClipboardMessage(message), offersFiles);
+        }
+
+        bool Submit(Func<ActiveStage, VecU8> encode, bool offersFiles = false)
         {
             try
             {
                 lock (_stageLock)
                 {
                     using var frame = encode(_stage!);
-                    if (frame.Size > 0) _outgoing.Writer.TryWrite(ToBytes(frame));
+                    if (frame.Size > 0) _outgoing.Writer.TryWrite(offersFiles ? FileOffer.AddContents(ToBytes(frame)) : ToBytes(frame));
                 }
+                return true;
             }
-            catch (IronRdpException) { } // 只是这一次复制或粘贴失败（例如服务器禁用了剪贴板），会话继续
+            catch (IronRdpException) { return false; } // 只是这一次复制或粘贴失败（例如服务器禁用了剪贴板），会话继续
         }
     }
 

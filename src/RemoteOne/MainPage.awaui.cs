@@ -40,6 +40,7 @@ public partial class MainPage
     /// <summary>当前标签的命令行内容，供测试查看。</summary>
     internal Terminal? ActiveTerminal => _active.Value?.Terminal;
     internal FileBrowser? ActiveFiles => _active.Value?.Files;
+    internal RemoteScreen? ActiveScreen => _active.Value is null ? null : _screen;
 
     /// <summary>让用户选择保存位置（参数是建议的文件名），取消时返回 null。为 null 时用框架自带的保存面板。</summary>
     public Func<string, Task<string?>>? PickSavePath { get; set; }
@@ -332,7 +333,8 @@ public partial class MainPage
         Store(profile);
         string error = _error.Value;
 
-        var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain, keyFile), host, dispatcher, _trust, jump);
+        var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain, keyFile), host, dispatcher, _trust, jump,
+            profile.FilesId is { } files ? () => ResolveLink(files, "传文件用的连接") : null);
         tab.Ended += Close;
         ClosePanel(); // 密码已交给标签
         _error.Value = error;

@@ -215,8 +215,9 @@ public sealed partial class MainPage
             }
             else skipped++;
         }
-        // 跳板机也只在同一个文件里找，不会因为碰巧相同就用上本机的其他连接
-        next = [.. next.Select(p => isNew.Contains(p.Id) && p.JumpId is { } jump ? p with { JumpId = ids.TryGetValue(jump, out var id) ? id : null } : p)];
+        // 跳板机和传文件用的连接也只在同一个文件里找，不会因为碰巧相同就用上本机的其他连接
+        next = [.. next.Select(p => isNew.Contains(p.Id) ? p with { JumpId = Linked(p.JumpId), FilesId = Linked(p.FilesId) } : p)];
+        Guid? Linked(Guid? old) => old is { } known && ids.TryGetValue(known, out var id) ? id : null;
         if (added + linked > 0 && !Store(next)) return;
         CloseTransfer();
         (_error.Value, _message.Value) = ("", $"导入了 {added} 个连接、{newCredentials} 份凭证"

@@ -46,13 +46,16 @@
                         </AwAUI.UI.Button>
                     </ToolTip>
                 }
-                @if (_active.Value!.Terminal is not null)
+                @if (_active.Value!.HasFiles)
                 {
                     <ToolTip Content="@("文件")" Side="@Side.Bottom">
                         <AwAUI.UI.Button id="toggle-files" class="@(_active.Value!.Files is null ? "icon-button" : "icon-button on")" aria-label="文件" disabled="@(_active.Value!.Status.Length > 0)" @onclick="_active.Value!.ToggleFiles">
                             <Icon Document="@Icons.Folder" Size="17px" />
                         </AwAUI.UI.Button>
                     </ToolTip>
+                }
+                @if (_active.Value!.Terminal is not null)
+                {
                     <ToolTip Content="@(OperatingSystem.IsMacOS() ? "查找（⌘F）" : "查找（Ctrl+Shift+F）")" Side="@Side.Bottom">
                         <AwAUI.UI.Button id="terminal-search" class="@(_searching.Value ? "icon-button on" : "icon-button")" aria-label="查找" @onclick="() => { if (_searching.Value) CloseSearch(); else OpenSearch(); }">
                             <Icon Document="@Icons.Search" Size="16px" />
@@ -110,14 +113,20 @@
                             </div>
                         }
                     </div>
-                    @if (active.Files is { } browser)
-                    {
-                        <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" StartDrag="@StartFileDrag" />
-                    }
                 }
                 @if (session is DesktopSession desktop)
                 {
-                    @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => _focusScreen = screen.Focus) { Key = session })
+                    <div id="desktop" class="terminal" @ondragenter="e => DragToScreen(e, active)" @ondragover="e => DragToScreen(e, active)" @ondragleave="_ => _screenDrop.Value = null" @ondrop="e => DropOnScreen(e, active)">
+                        @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => (_screen, _focusScreen) = (screen, screen.Focus)) { Key = session })
+                        @if ((_screenDrop.Value ?? active.Notice) is { Length: > 0 } note)
+                        {
+                            <div class="@(_screenDrop.Value is null ? "drop-note" : "drop-note over")"><text id="drop-note" class="drop-note-text">@note</text></div>
+                        }
+                    </div>
+                }
+                @if (active.Files is { } browser)
+                {
+                    <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" StartDrag="@StartFileDrag" />
                 }
                 @if (session is DesktopSession target && _showKeys.Value && !active.Profile.ViewOnly && (!IsImmersive || _showBar.Value))
                 {
@@ -688,11 +697,18 @@
                                         <input id="kerberos-kdc" class="input" @bind="_kerberosKdc" placeholder="dc.example.com" @onsubmit="Connect" />
                                     </div>
                                 }
-                                @if (_protocol.Value == RemoteProtocol.Ssh)
+                                @if (_protocol.Value != RemoteProtocol.Ssh)
+                                {
+                                    <div class="field">
+                                        <text class="label">传文件用的 SSH 连接（要能登录到同一台电脑）</text>
+                                        <ComboBox id="files-link" aria-label="传文件用的 SSH 连接" ItemsSource="@LinkChoices(_filesId, "不使用")" SelectedIndex="@LinkIndex(_filesId)" SelectedIndexChanged="@(index => SelectLink(_filesId, index))" />
+                                    </div>
+                                }
+                                else
                                 {
                                     <div class="field">
                                         <text class="label">跳板机（先登录它，再由它去连这台）</text>
-                                        <ComboBox id="jump" aria-label="跳板机" ItemsSource="@JumpChoices" SelectedIndex="@JumpIndex" SelectedIndexChanged="@(index => SelectJump(index))" />
+                                        <ComboBox id="jump" aria-label="跳板机" ItemsSource="@LinkChoices(_jumpId, "直接连接")" SelectedIndex="@LinkIndex(_jumpId)" SelectedIndexChanged="@(index => SelectLink(_jumpId, index))" />
                                     </div>
                                     <div class="field">
                                         <text class="label">端口转发</text>
@@ -807,6 +823,9 @@
     .drop-hint { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border: 3px solid var(--aw-accent); background-color: rgba(0, 0, 0, 0.72); color: #ffffff; pointer-events: none; }
     .drop-title { font-size: 16px; font-weight: 600; }
     .drop-path { max-width: 90%; color: #c8c8c8; word-break: break-all; }
+    .drop-note { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: flex-start; justify-content: center; padding: 14px; pointer-events: none; }
+    .drop-note.over { border: 3px solid var(--aw-accent); padding: 11px; }
+    .drop-note-text { max-width: 90%; padding: 8px 14px; border-radius: 8px; background-color: rgba(0, 0, 0, 0.82); color: #ffffff; }
     .finder { position: absolute; width: 370px; right: 18px; top: 10px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); color: var(--aw-text); }
     .finder.lowered { top: 54px; }
     .finder-text { flex: 1; height: 28px; }

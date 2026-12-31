@@ -27,10 +27,10 @@ public sealed class FileTransfer(string name, bool isUpload, long total)
 }
 
 /// <summary>
-/// 一个 SSH 会话的文件面板的内容。它属于标签而不是界面：切到别的标签时传输照常进行。
+/// 一个标签的文件面板的内容。它属于标签而不是界面：切到别的标签时传输照常进行。
 /// 只在界面线程上使用。
 /// </summary>
-public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisposable
+public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect, Action<Action> post) : IDisposable
 {
     /// <summary>一次最多显示这么多，文件再多时用筛选。</summary>
     public const int MaxShown = 500;
@@ -78,7 +78,7 @@ public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisp
         _isBusy.Value = true;
         try
         {
-            var files = await session.OpenFilesAsync(_stop.Token);
+            var files = await connect(_stop.Token);
             if (_stop.IsCancellationRequested) { _ = Task.Run(files.Dispose); return; }
             _files = files;
         }
