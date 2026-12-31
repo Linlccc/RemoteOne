@@ -17,11 +17,11 @@ public sealed class RdpClipboard : IDisposable
     readonly CliprdrBackendFactory _factory;
     readonly System.Action? _poll;
     readonly IDisposable _backend;
-    readonly bool _transferFiles;
+    TaskCompletionSource? _filesOffered;
     bool _disposed;
 
     RdpClipboard(IDisposable backend, CliprdrBackendFactory factory, Func<ClipboardMessage?> next, bool transferFiles, System.Action? poll = null) =>
-        (_backend, _factory, _next, _transferFiles, _poll) = (backend, factory, next, transferFiles, poll);
+        (_backend, _factory, _next, TransfersFiles, _poll) = (backend, factory, next, transferFiles, poll);
 
     /// <summary>系统剪贴板打不开时返回 null，此时会话照常进行，只是不同步。Linux 后端不支持文件。</summary>
     public static RdpClipboard? TryCreate(bool transferFiles)
@@ -31,7 +31,8 @@ public sealed class RdpClipboard : IDisposable
             if (OperatingSystem.IsMacOS())
             {
                 var mac = MacCliprdr.New();
-                return new(mac, mac.BackendFactory(), mac.NextClipboardMessage, transferFiles, mac.Poll);
+                var pasteboard = new MacPasteboard();
+                return new(mac, mac.BackendFactory(), mac.NextClipboardMessage, transferFiles, () => { if (!pasteboard.JustChanged()) mac.Poll(); });
             }
             if (OperatingSystem.IsWindows())
             {
@@ -48,9 +49,17 @@ public sealed class RdpClipboard : IDisposable
         return null;
     }
 
+    internal bool TransfersFiles { get; }
+
     internal ChannelReader<ClipboardMessage> Messages => _messages.Reader;
 
     internal Cliprdr BuildChannel() => _factory.BuildCliprdr();
+
+    /// <summary>
+    /// 下一次把本机剪贴板里的文件通告给远端时完成；要在写入剪贴板之前调用。
+    /// 远端没有启用文件剪贴板时不会完成，由调用者限定等待的时间。
+    /// </summary>
+    public Task WaitForFilesOffered() => (_filesOffered = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
 
     public void Poll()
     {
@@ -60,9 +69,11 @@ public sealed class RdpClipboard : IDisposable
             _poll?.Invoke();
             while (_next() is { } message)
             {
-                // 用户没有允许时，列表和内容都要拦下，因为远端可以不等通告就直接索取内容
-                bool exposesLocalFiles = message.MessageType is ClipboardMessageType.SendInitiateFileCopy or ClipboardMessageType.SendFileContentsResponse;
-                if ((exposesLocalFiles && !_transferFiles) || !_messages.Writer.TryWrite(message)) message.Dispose();
+                bool offersFiles = message.MessageType == ClipboardMessageType.SendInitiateFileCopy;
+                // 用户没有允许时，列表（由会话处理）和内容都要拦下，因为远端可以不等通告就直接索取内容
+                bool blocked = !TransfersFiles && message.MessageType == ClipboardMessageType.SendFileContentsResponse;
+                if (blocked || !_messages.Writer.TryWrite(message)) { message.Dispose(); continue; }
+                if (offersFiles) _filesOffered?.TrySetResult();
             }
         }
         catch (IronRdpException) { } // 其他程序正占用剪贴板，下次再试

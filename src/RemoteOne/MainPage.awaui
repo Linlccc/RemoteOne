@@ -7,13 +7,13 @@
                     <Icon Document="@Icons.Home" Size="17px" />
                 </AwAUI.UI.Button>
             </ToolTip>
-            <div class="tabs">
+            <div id="tabs" class="tabs" @onpointermove="MoveTab" @onpointerup="DropTab" @onpointercancel="DropTab">
                 @for (int i = 0; i < _tabs.Value.Count; i++)
                 {
                     int index = i;
                     var tab = _tabs.Value[i];
-                    <div @key="tab" class="@(tab == _active.Value ? "tab selected" : "tab")">
-                        <AwAUI.UI.Button id="@($"tab-{index}")" class="tab-name" @onclick="() => Activate(tab)">
+                    <div @key="tab" id="@TabId(tab)" class="@TabClass(tab)" @onpointerdown="e => GrabTab(e, tab)">
+                        <AwAUI.UI.Button id="@($"tab-{index}")" class="tab-name" @onclick="() => { if (!WasDragged()) Activate(tab); }">
                             <div class="@DotClass(tab)"></div>
                             <text class="tab-title">@tab.Profile.DisplayName</text>
                             @if (tab.Status.Length > 0)
@@ -21,7 +21,7 @@
                                 <text class="muted">@tab.Status</text>
                             }
                         </AwAUI.UI.Button>
-                        <AwAUI.UI.Button id="@($"tab-close-{index}")" class="tab-close" aria-label="@($"关闭 {tab.Profile.DisplayName}")" @onclick="() => Close(tab)">
+                        <AwAUI.UI.Button id="@($"tab-close-{index}")" class="tab-close" aria-label="@($"关闭 {tab.Profile.DisplayName}")" @onclick="() => { if (!WasDragged()) Close(tab); }">
                             <Icon Document="@Icons.Close" Size="13px" />
                         </AwAUI.UI.Button>
                     </div>
@@ -46,13 +46,16 @@
                         </AwAUI.UI.Button>
                     </ToolTip>
                 }
-                @if (_active.Value!.Terminal is not null)
+                @if (_active.Value!.HasFiles)
                 {
                     <ToolTip Content="@("文件")" Side="@Side.Bottom">
                         <AwAUI.UI.Button id="toggle-files" class="@(_active.Value!.Files is null ? "icon-button" : "icon-button on")" aria-label="文件" disabled="@(_active.Value!.Status.Length > 0)" @onclick="_active.Value!.ToggleFiles">
                             <Icon Document="@Icons.Folder" Size="17px" />
                         </AwAUI.UI.Button>
                     </ToolTip>
+                }
+                @if (_active.Value!.Terminal is not null)
+                {
                     <ToolTip Content="@(OperatingSystem.IsMacOS() ? "查找（⌘F）" : "查找（Ctrl+Shift+F）")" Side="@Side.Bottom">
                         <AwAUI.UI.Button id="terminal-search" class="@(_searching.Value ? "icon-button on" : "icon-button")" aria-label="查找" @onclick="() => { if (_searching.Value) CloseSearch(); else OpenSearch(); }">
                             <Icon Document="@Icons.Search" Size="16px" />
@@ -85,8 +88,16 @@
             {
                 @if (active.Terminal is { } terminal)
                 {
-                    <div class="terminal">
+                    <div id="terminal" class="terminal" @ondragenter="e => DragUpload(e, active)" @ondragover="e => DragUpload(e, active)" @ondragleave="_ => _uploadTarget.Value = false" @ondrop="e => DropUpload(e, active)">
                         @(new TerminalScreen(terminal, _fontSize, screen => _focusScreen = screen.Focus, TerminalShortcut) { Key = session })
+                        @if (_uploadTarget.Value)
+                        {
+                            <div id="drop-hint" class="drop-hint">
+                                <Icon Document="@Icons.Export" Size="22px" />
+                                <text class="drop-title">松开后上传</text>
+                                <text class="muted drop-path">@($"到 {active.UploadTarget}")</text>
+                            </div>
+                        }
                         @if (_searching.Value)
                         {
                             <div class="@(IsImmersive && _showBar.Value ? "finder lowered" : "finder")" @onkeydown="SearchKey">
@@ -102,14 +113,20 @@
                             </div>
                         }
                     </div>
-                    @if (active.Files is { } browser)
-                    {
-                        <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" />
-                    }
                 }
                 @if (session is DesktopSession desktop)
                 {
-                    @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => _focusScreen = screen.Focus) { Key = session })
+                    <div id="desktop" class="terminal" @ondragenter="e => DragToScreen(e, active)" @ondragover="e => DragToScreen(e, active)" @ondragleave="_ => _screenDrop.Value = null" @ondrop="e => DropOnScreen(e, active)">
+                        @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => (_screen, _focusScreen) = (screen, screen.Focus)) { Key = session })
+                        @if ((_screenDrop.Value ?? active.Notice) is { Length: > 0 } note)
+                        {
+                            <div class="@(_screenDrop.Value is null ? "drop-note" : "drop-note over")"><text id="drop-note" class="drop-note-text">@note</text></div>
+                        }
+                    </div>
+                }
+                @if (active.Files is { } browser)
+                {
+                    <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" StartDrag="@StartFileDrag" />
                 }
                 @if (session is DesktopSession target && _showKeys.Value && !active.Profile.ViewOnly && (!IsImmersive || _showBar.Value))
                 {
@@ -197,7 +214,7 @@
                 </AwAUI.UI.Button>
             </div>
 
-            <div class="main">
+            <div id="main" class="@(_importTarget.Value ? "main drop" : "main")" @ondragenter="DragImport" @ondragover="DragImport" @ondragleave="_ => _importTarget.Value = false" @ondrop="DropImport">
                 @if (_managing.Value)
                 {
                 <div class="header">
@@ -270,11 +287,11 @@
                 {
                     <text id="message" class="banner">@_message.Value</text>
                 }
-                <div class="content">
+                <div id="groups" class="content" @onpointermove="MoveCard" @onpointerup="DropCard" @onpointercancel="CancelCard">
                     @{ var groups = VisibleGroups; bool titled = groups.Count > 1 || groups is [{ Name.Length: > 0 }]; }
                     @foreach (var group in groups)
                     {
-                        <div @key="group.Name" class="group">
+                        <div @key="group.Name" id="@GroupBoxId(group.Name)" class="@(_cardTarget.Value == group.Name ? "group target" : "group")">
                             @if (titled)
                             {
                                 <AwAUI.UI.Button id="@($"group-{group.Name}")" class="group-header" aria-expanded="@(IsExpanded(group.Name) ? "true" : "false")" @onclick="() => ToggleGroup(group.Name)">
@@ -289,8 +306,8 @@
                                 @foreach (var (i, item) in group.Items)
                                 {
                                     var open = TabOf(item);
-                                    <div @key="item.Id" class="card">
-                                        <AwAUI.UI.Button id="@($"profile-connect-{i}")" class="card-main" aria-label="@($"连接 {item.DisplayName}")" @onclick="() => ConnectTo(item)">
+                                    <div @key="item.Id" class="@(_draggingCard.Value == item.Id ? "card dragging" : "card")" @onpointerdown="e => GrabCard(e, item, titled, group.Name)">
+                                        <AwAUI.UI.Button id="@($"profile-connect-{i}")" class="card-main" aria-label="@($"连接 {item.DisplayName}")" @onclick="() => { if (!WasDragged()) ConnectTo(item); }">
                                             <div class="@TileClass(item.Protocol)"><Icon Document="@(item.Protocol == RemoteProtocol.Ssh ? Icons.Command : Icons.Monitor)" Size="20px" /></div>
                                             <div class="card-text">
                                                 <text class="card-name with-actions">@item.DisplayName</text>
@@ -305,10 +322,10 @@
                                             </div>
                                         </AwAUI.UI.Button>
                                         <div class="card-actions">
-                                            <AwAUI.UI.Button id="@($"profile-star-{i}")" class="@(item.IsFavorite ? "mini starred" : "mini")" aria-label="@(item.IsFavorite ? $"取消收藏 {item.DisplayName}" : $"收藏 {item.DisplayName}")" @onclick="() => ToggleFavorite(item)">
+                                            <AwAUI.UI.Button id="@($"profile-star-{i}")" class="@(item.IsFavorite ? "mini starred" : "mini")" aria-label="@(item.IsFavorite ? $"取消收藏 {item.DisplayName}" : $"收藏 {item.DisplayName}")" @onclick="() => { if (!WasDragged()) ToggleFavorite(item); }">
                                                 <Icon Document="@(item.IsFavorite ? Icons.StarFilled : Icons.Star)" Size="15px" />
                                             </AwAUI.UI.Button>
-                                            <AwAUI.UI.Button id="@($"profile-{i}")" class="mini" aria-label="@($"修改 {item.DisplayName}")" @onclick="() => OpenProfile(item)">
+                                            <AwAUI.UI.Button id="@($"profile-{i}")" class="mini" aria-label="@($"修改 {item.DisplayName}")" @onclick="() => { if (!WasDragged()) OpenProfile(item); }">
                                                 <Icon Document="@Icons.Edit" Size="14px" />
                                             </AwAUI.UI.Button>
                                         </div>
@@ -440,7 +457,7 @@
                             </div>
                             <div class="field">
                                 <text class="label">SSH 密钥文件（可选，留空时用密码登录）</text>
-                                <div class="row">
+                                <div class="@KeyRowClass(_credentialKeyFile)" @ondragenter="e => DragKey(e, _credentialKeyFile)" @ondragover="e => DragKey(e, _credentialKeyFile)" @ondragleave="_ => _keyTarget.Value = null" @ondrop="e => DropKey(e, _credentialKeyFile)">
                                     <input id="credential-key-file" class="input grow" @bind="_credentialKeyFile" placeholder="~/.ssh/id_ed25519" @onsubmit="SaveCredential" />
                                     <Button id="credential-pick-key" @onclick="() => PickKeyFile(_credentialKeyFile)">选择</Button>
                                 </div>
@@ -581,7 +598,7 @@
                             {
                                 <div class="field">
                                     <text class="label">SSH 密钥文件（可选，留空时用密码登录）</text>
-                                    <div class="row">
+                                    <div class="@KeyRowClass(_keyFile)" @ondragenter="e => DragKey(e, _keyFile)" @ondragover="e => DragKey(e, _keyFile)" @ondragleave="_ => _keyTarget.Value = null" @ondrop="e => DropKey(e, _keyFile)">
                                         <input id="key-file" class="input grow" @bind="_keyFile" placeholder="~/.ssh/id_ed25519" @onsubmit="Connect" />
                                         <Button id="pick-key" @onclick="() => PickKeyFile(_keyFile)">选择</Button>
                                     </div>
@@ -680,11 +697,18 @@
                                         <input id="kerberos-kdc" class="input" @bind="_kerberosKdc" placeholder="dc.example.com" @onsubmit="Connect" />
                                     </div>
                                 }
-                                @if (_protocol.Value == RemoteProtocol.Ssh)
+                                @if (_protocol.Value != RemoteProtocol.Ssh)
+                                {
+                                    <div class="field">
+                                        <text class="label">传文件用的 SSH 连接（要能登录到同一台电脑）</text>
+                                        <ComboBox id="files-link" aria-label="传文件用的 SSH 连接" ItemsSource="@LinkChoices(_filesId, "不使用")" SelectedIndex="@LinkIndex(_filesId)" SelectedIndexChanged="@(index => SelectLink(_filesId, index))" />
+                                    </div>
+                                }
+                                else
                                 {
                                     <div class="field">
                                         <text class="label">跳板机（先登录它，再由它去连这台）</text>
-                                        <ComboBox id="jump" aria-label="跳板机" ItemsSource="@JumpChoices" SelectedIndex="@JumpIndex" SelectedIndexChanged="@(index => SelectJump(index))" />
+                                        <ComboBox id="jump" aria-label="跳板机" ItemsSource="@LinkChoices(_jumpId, "直接连接")" SelectedIndex="@LinkIndex(_jumpId)" SelectedIndexChanged="@(index => SelectLink(_jumpId, index))" />
                                     </div>
                                     <div class="field">
                                         <text class="label">端口转发</text>
@@ -765,6 +789,7 @@
     .grow { flex: 1; min-width: 0; }
     .half { flex: 1 1 0; }
     .row { display: flex; gap: 10px; align-items: center; }
+    .key-target .input { border-color: var(--aw-accent); background-color: rgba(0, 120, 212, 0.25); }
     .row.top { align-items: flex-start; }
     .row.end { justify-content: flex-end; }
     .notice { font-size: 13px; color: var(--aw-warning); }
@@ -780,6 +805,7 @@
     .tabs { display: flex; gap: 4px; min-width: 0; flex-shrink: 1; overflow-x: auto; }
     .tab { display: flex; align-items: center; flex-shrink: 0; height: 32px; border-radius: 6px; }
     .tab:hover { background-color: var(--aw-control-pressed); }
+    .tab.dragging { opacity: 0.6; }
     .tab.selected { background-color: var(--aw-control); }
     .tab-name { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 4px 0 12px; border: none; background-color: transparent; color: var(--aw-text); }
     .tab-title { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -794,6 +820,12 @@
 
     .screen { position: relative; display: flex; flex: 1; min-height: 0; width: 100%; background-color: #000000; }
     .terminal { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
+    .drop-hint { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border: 3px solid var(--aw-accent); background-color: rgba(0, 0, 0, 0.72); color: #ffffff; pointer-events: none; }
+    .drop-title { font-size: 16px; font-weight: 600; }
+    .drop-path { max-width: 90%; color: #c8c8c8; word-break: break-all; }
+    .drop-note { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; display: flex; align-items: flex-start; justify-content: center; padding: 14px; pointer-events: none; }
+    .drop-note.over { border: 3px solid var(--aw-accent); padding: 11px; }
+    .drop-note-text { max-width: 90%; padding: 8px 14px; border-radius: 8px; background-color: rgba(0, 0, 0, 0.82); color: #ffffff; }
     .finder { position: absolute; width: 370px; right: 18px; top: 10px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--aw-border); background-color: var(--aw-surface); color: var(--aw-text); }
     .finder.lowered { top: 54px; }
     .finder-text { flex: 1; height: 28px; }
@@ -818,6 +850,7 @@
     .nav.selected { background-color: var(--aw-control-pressed); color: var(--aw-accent); font-weight: 600; }
 
     .main { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+    .main.drop { background-color: rgba(0, 120, 212, 0.12); }
     .header { display: flex; align-items: center; gap: 8px; flex-shrink: 0; padding: 20px 28px 14px 28px; }
     .page-title { font-size: 24px; line-height: 32px; font-weight: 600; }
     .hint { flex-shrink: 0; padding: 0 28px 14px 28px; font-size: 13px; color: var(--aw-text-muted); }
@@ -825,11 +858,13 @@
     .banner { flex-shrink: 0; margin: 0 28px 14px 28px; padding: 9px 12px; border: 1px solid var(--aw-border); border-radius: 6px; background-color: var(--aw-surface); font-size: 13px; }
     .content { display: flex; flex-direction: column; gap: 18px; flex: 1; min-height: 0; overflow-y: auto; padding: 2px 28px 28px 28px; }
     .group { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+    .group.target { border-radius: 8px; background-color: rgba(0, 120, 212, 0.2); }
     .group-header { display: flex; align-items: center; gap: 6px; align-self: flex-start; height: 28px; padding: 0 8px 0 4px; border: none; border-radius: 6px; background-color: transparent; color: var(--aw-text); }
     .group-header:hover { background-color: var(--aw-control-pressed); }
     .group-name { font-size: 14px; font-weight: 600; }
     .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 12px; }
     .card { position: relative; display: flex; min-width: 0; border: 1px solid var(--aw-border); border-radius: 8px; background-color: var(--aw-surface); }
+    .card.dragging { opacity: 0.5; }
     .card:hover { border-color: var(--aw-accent); }
     .card-main { display: flex; align-items: flex-start; gap: 12px; flex: 1; min-width: 0; padding: 14px; border: none; border-radius: 8px; background-color: transparent; color: var(--aw-text); text-align: left; }
     .tile { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 8px; background-color: rgba(0, 120, 212, 0.14); color: var(--aw-accent); }

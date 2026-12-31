@@ -129,24 +129,26 @@ public sealed partial class MainPage
     {
         var options = new FilePickerOptions { Title = "导入", AllowMultiple = true };
         options.FileTypes.Add(new FilePickerFileType("连接文件") { Patterns = { "*.rdp", "*.json" } });
-        List<(string Name, byte[] Content)> files = [];
-        try
-        {
-            foreach (var file in await Root!.Host!.Platform.Files.OpenFilesAsync(options))
-            {
-                await using var stream = await file.OpenReadAsync();
-                using var content = new MemoryStream();
-                var chunk = new byte[64 * 1024];
-                for (int read; (read = await stream.ReadAsync(chunk)) > 0;)
-                {
-                    content.Write(chunk, 0, read);
-                    if (content.Length > ConnectionFiles.MaxFileSize) throw new RemoteSessionException($"{file.Name} 太大，不是连接文件");
-                }
-                files.Add((file.Name, content.ToArray()));
-            }
-            if (files.Count > 0) Import(files);
-        }
+        try { await Import(await Root!.Host!.Platform.Files.OpenFilesAsync(options)); }
         catch (Exception e) { (_error.Value, _message.Value) = ("导入失败：" + e.Message, ""); }
+    }
+
+    async Task Import(IReadOnlyList<StorageFile> picked)
+    {
+        List<(string Name, byte[] Content)> files = [];
+        foreach (var file in picked)
+        {
+            await using var stream = await file.OpenReadAsync();
+            using var content = new MemoryStream();
+            var chunk = new byte[64 * 1024];
+            for (int read; (read = await stream.ReadAsync(chunk)) > 0;)
+            {
+                content.Write(chunk, 0, read);
+                if (content.Length > ConnectionFiles.MaxFileSize) throw new RemoteSessionException($"{file.Name} 太大，不是连接文件");
+            }
+            files.Add((file.Name, content.ToArray()));
+        }
+        if (files.Count > 0) Import(files);
     }
 
     void ImportEncrypted()
@@ -213,8 +215,9 @@ public sealed partial class MainPage
             }
             else skipped++;
         }
-        // 跳板机也只在同一个文件里找，不会因为碰巧相同就用上本机的其他连接
-        next = [.. next.Select(p => isNew.Contains(p.Id) && p.JumpId is { } jump ? p with { JumpId = ids.TryGetValue(jump, out var id) ? id : null } : p)];
+        // 跳板机和传文件用的连接也只在同一个文件里找，不会因为碰巧相同就用上本机的其他连接
+        next = [.. next.Select(p => isNew.Contains(p.Id) ? p with { JumpId = Linked(p.JumpId), FilesId = Linked(p.FilesId) } : p)];
+        Guid? Linked(Guid? old) => old is { } known && ids.TryGetValue(known, out var id) ? id : null;
         if (added + linked > 0 && !Store(next)) return;
         CloseTransfer();
         (_error.Value, _message.Value) = ("", $"导入了 {added} 个连接、{newCredentials} 份凭证"

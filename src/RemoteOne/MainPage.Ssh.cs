@@ -6,45 +6,47 @@ using RemoteOne.Core.Ssh;
 
 namespace RemoteOne;
 
-/// <summary>SSH 专用的部分：跳板机、端口转发、终端的搜索和字号。</summary>
+/// <summary>SSH 专用的部分：关联的连接、端口转发、终端的搜索和字号。</summary>
 public sealed partial class MainPage
 {
     const int DefaultFontSize = 14, MinFontSize = 8, MaxFontSize = 40;
 
-    // ---------------------------------------------------------------- 跳板机
+    // ---------------------------------------------------------------- 关联的 SSH 连接：跳板机，以及给画面会话传文件的
 
-    readonly State<Guid?> _jumpId = new(null);
+    readonly State<Guid?> _jumpId = new(null), _filesId = new(null);
 
-    /// <summary>可以当跳板机的：列表里其他的 SSH 连接。</summary>
-    List<ConnectionProfile> JumpHosts => [.. _profiles.Value.Where(p => p.Protocol == RemoteProtocol.Ssh && p.Id != _editingId.Value)];
+    /// <summary>可以关联的：列表里其他的 SSH 连接。</summary>
+    List<ConnectionProfile> SshHosts => [.. _profiles.Value.Where(p => p.Protocol == RemoteProtocol.Ssh && p.Id != _editingId.Value)];
 
-    bool IsJumpMissing => _jumpId.Value is { } id && !JumpHosts.Exists(p => p.Id == id);
+    bool IsMissing(State<Guid?> link) => link.Value is { } id && !SshHosts.Exists(p => p.Id == id);
 
-    List<string> JumpChoices => ["直接连接", .. JumpHosts.Select(p => p.DisplayName), .. IsJumpMissing ? ["（已经从列表里删除）"] : Array.Empty<string>()];
+    List<string> LinkChoices(State<Guid?> link, string none) =>
+        [none, .. SshHosts.Select(p => p.DisplayName), .. IsMissing(link) ? ["（已经从列表里删除）"] : Array.Empty<string>()];
 
-    int JumpIndex => IsJumpMissing ? JumpHosts.Count + 1 : JumpHosts.FindIndex(p => p.Id == _jumpId.Value) + 1;
+    int LinkIndex(State<Guid?> link) => IsMissing(link) ? SshHosts.Count + 1 : SshHosts.FindIndex(p => p.Id == link.Value) + 1;
 
-    void SelectJump(int index)
+    void SelectLink(State<Guid?> link, int index)
     {
-        if (index >= 0 && index <= JumpHosts.Count) _jumpId.Value = index == 0 ? null : JumpHosts[index - 1].Id;
+        if (index >= 0 && index <= SshHosts.Count) link.Value = index == 0 ? null : SshHosts[index - 1].Id;
     }
 
-    /// <summary>跳板机用它自己保存的登录方式，连接时没有机会再问，缺什么要先说清楚。</summary>
-    SshTarget? ResolveJump(ConnectionProfile profile, params Guid[] visited)
+    SshTarget? ResolveJump(ConnectionProfile profile, params Guid[] visited) =>
+        profile is { Protocol: RemoteProtocol.Ssh, JumpId: { } id } ? ResolveLink(id, "跳板机", [.. visited, profile.Id]) : null;
+
+    /// <summary>关联的连接用它自己保存的登录方式，连接时没有机会再问，缺什么要先说清楚。</summary>
+    SshTarget ResolveLink(Guid id, string role, params Guid[] visited)
     {
-        if (profile is not { Protocol: RemoteProtocol.Ssh, JumpId: { } id }) return null;
-        visited = [.. visited, profile.Id];
         if (visited.Contains(id)) throw new RemoteSessionException("跳板机的设置绕了一圈又回到自己，请修改其中一条");
-        var jump = _profiles.Value.Find(p => p.Id == id && p.Protocol == RemoteProtocol.Ssh)
-            ?? throw new RemoteSessionException("选用的跳板机已经从列表里删除，请重新选择");
-        var credential = _credentials.Value.Find(c => c.Id == jump.CredentialId);
-        string username = credential?.Username ?? jump.Username, keyFile = credential?.KeyFile ?? jump.KeyFile;
+        var link = _profiles.Value.Find(p => p.Id == id && p.Protocol == RemoteProtocol.Ssh)
+            ?? throw new RemoteSessionException($"选用的{role}已经从列表里删除，请重新选择");
+        var credential = _credentials.Value.Find(c => c.Id == link.CredentialId);
+        string username = credential?.Username ?? link.Username, keyFile = credential?.KeyFile ?? link.KeyFile;
         string password = (credential is null ? null : _vault.GetPassword(credential.Id)) ?? "";
-        if (username.Length == 0) throw new RemoteSessionException($"跳板机“{jump.DisplayName}”没有填写用户名");
+        if (username.Length == 0) throw new RemoteSessionException($"{role}“{link.DisplayName}”没有填写用户名");
         if (keyFile.Length == 0 && password.Length == 0)
-            throw new RemoteSessionException($"跳板机“{jump.DisplayName}”没有保存密码。请先给它选一份凭证，或改用密钥登录");
-        if (NeedsPassphrase(keyFile, password)) throw new RemoteSessionException($"跳板机“{jump.DisplayName}”的密钥需要口令。请先把它存成凭证");
-        return new SshTarget(jump.Host, jump.Port, new(username, password, KeyFile: keyFile), ResolveJump(jump, visited));
+            throw new RemoteSessionException($"{role}“{link.DisplayName}”没有保存密码。请先给它选一份凭证，或改用密钥登录");
+        if (NeedsPassphrase(keyFile, password)) throw new RemoteSessionException($"{role}“{link.DisplayName}”的密钥需要口令。请先把它存成凭证");
+        return new SshTarget(link.Host, link.Port, new(username, password, KeyFile: keyFile), ResolveJump(link, visited));
     }
 
     /// <summary>有口令时在后台读，解开要花点时间；没有口令时在这里先看看要不要问。</summary>
@@ -70,7 +72,7 @@ public sealed partial class MainPage
 
     void EditSsh(ConnectionProfile profile)
     {
-        _jumpId.Value = profile.JumpId;
+        (_jumpId.Value, _filesId.Value) = (profile.JumpId, profile.FilesId);
         _forwards.Value = profile.Forwards ?? [];
         _forwardKind.Value = PortForwardKind.Local;
         _forwardListen.Value = _forwardTarget.Value = "";

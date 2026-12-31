@@ -28,6 +28,9 @@ public sealed record ConnectionProfile
     /// <summary>先登录这条 SSH 连接，再由它去连这台；null 表示直接连。</summary>
     public Guid? JumpId { get; init; }
 
+    /// <summary>经这条 SSH 连接传输文件，用于 RDP 和 VNC；null 表示不用。</summary>
+    public Guid? FilesId { get; init; }
+
     /// <summary>登录后打开的端口转发，只用于 SSH。</summary>
     public List<PortForward> Forwards { get; init; } = [];
 

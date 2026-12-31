@@ -223,6 +223,21 @@ public sealed partial class RemoteScreen : Component
 
     // ---------------------------------------------------------------- 输入
 
+    /// <summary>点一下这个位置，让那里的窗口成为当前窗口，再按 Ctrl+V。</summary>
+    public void PasteAt(Point position)
+    {
+        if (_viewOnly || ToRemote(position) is not var (x, y)) return;
+        Session.SendPointer(x, y, RemoteButtons.None);
+        Session.SendPointer(x, y, RemoteButtons.Left);
+        Session.SendPointer(x, y, RemoteButtons.None);
+        KeyInput control = new("ControlLeft", "Control", true), v = new("KeyV", "v", true);
+        Session.SendKey(control);
+        Session.SendKey(v);
+        Session.SendKey(v with { Down = false });
+        Session.SendKey(control with { Down = false });
+        Focus();
+    }
+
     (int X, int Y)? ToRemote(Point position)
     {
         if (_frame is null || _surface.Current is not { } element) return null;

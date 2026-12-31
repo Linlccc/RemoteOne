@@ -100,16 +100,11 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
     }
 
     /// <summary>另外登录一次用来传输文件。会话还没连上或已经断开时抛 <see cref="RemoteSessionException"/>。</summary>
-    public async Task<SshFiles> OpenFilesAsync(CancellationToken ct)
+    public Task<SshFiles> OpenFilesAsync(CancellationToken ct)
     {
         SshRoute? route;
         lock (_gate) route = _route;
-        if (route is null) throw new RemoteSessionException("还没有连接");
-        try { return new SshFiles(await route.ConnectAsync(info => new SftpClient(info), null, ct)); }
-        catch (RemoteSessionException e) when (e.InnerException is SshException and not (SshConnectionException or SshAuthenticationException or SshOperationTimeoutException))
-        {
-            throw new RemoteSessionException("服务器没有打开文件传输（SFTP）", e);
-        }
+        return route is null ? throw new RemoteSessionException("还没有连接") : SshFiles.OpenAsync(route, null, ct);
     }
 
     void Show(string text, CancellationToken ct) => _ = ReceiveAsync(Encoding.UTF8.GetBytes(text.ReplaceLineEndings("\r\n")), ct);

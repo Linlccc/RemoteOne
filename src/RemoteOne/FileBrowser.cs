@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using AwAUI.Platform;
 using AwAUI.UI;
 using RemoteOne.Core;
 using RemoteOne.Core.Ssh;
@@ -26,10 +27,10 @@ public sealed class FileTransfer(string name, bool isUpload, long total)
 }
 
 /// <summary>
-/// 一个 SSH 会话的文件面板的内容。它属于标签而不是界面：切到别的标签时传输照常进行。
+/// 一个标签的文件面板的内容。它属于标签而不是界面：切到别的标签时传输照常进行。
 /// 只在界面线程上使用。
 /// </summary>
-public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisposable
+public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect, Action<Action> post) : IDisposable
 {
     /// <summary>一次最多显示这么多，文件再多时用筛选。</summary>
     public const int MaxShown = 500;
@@ -41,11 +42,12 @@ public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisp
     readonly State<HashSet<string>> _selected = new([]);
     readonly State<bool> _isBusy = new(false);
     readonly State<List<FileTransfer>> _transfers = new([]);
-    readonly State<(List<string> Paths, string Question)?> _pendingUpload = new(null);
+    readonly State<(List<string> Paths, string Directory, string Question)?> _pendingUpload = new(null);
     readonly SemaphoreSlim _queue = new(1, 1);
     readonly CancellationTokenSource _stop = new();
     SshFiles? _files;
     int _request;
+    List<string> _dropped = []; // 还没连上时拖进来的，连上后再传
 
     public string Path => _path.Value;
     public string Error { get => _error.Value; private set => _error.Value = value; }
@@ -76,16 +78,21 @@ public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisp
         _isBusy.Value = true;
         try
         {
-            var files = await session.OpenFilesAsync(_stop.Token);
+            var files = await connect(_stop.Token);
             if (_stop.IsCancellationRequested) { _ = Task.Run(files.Dispose); return; }
             _files = files;
         }
         catch (Exception e)
         {
-            if (!_stop.IsCancellationRequested) (Error, _isBusy.Value) = ("打不开文件传输：" + e.Message, false);
+            if (!_stop.IsCancellationRequested) (Error, _isBusy.Value, _dropped) = ("打不开文件传输：" + e.Message, false, []);
             return;
         }
         if (string.IsNullOrEmpty(path) || !await Show(path)) await Show(_files.Home);
+        if (IsReady && _dropped is { Count: > 0 } dropped)
+        {
+            _dropped = [];
+            Upload(dropped);
+        }
     }
 
     public async void Go(string path) => await Show(path.Trim());
@@ -157,13 +164,31 @@ public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisp
 
     // ---------------------------------------------------------------- 传输
 
-    /// <summary>上传到当前目录；会覆盖已有的内容时先问。</summary>
-    public void Upload(List<string> paths)
+    /// <summary>拖进来的本机文件和文件夹。</summary>
+    public static List<string> LocalPaths(DataTransfer data) =>
+        [.. data.Files.Select(f => f.Path).Concat(data.Uris.Where(u => u.IsFile).Select(u => u.LocalPath)).OfType<string>().Where(p => p.Length > 0).Distinct()];
+
+    /// <summary>上传到当前文件夹或 <paramref name="folder"/>；会覆盖已有的内容时先问。</summary>
+    public async void Upload(List<string> paths, RemoteFile? folder = null)
     {
-        if (_files is null || paths.Count == 0) return;
-        List<string> existing = [.. paths.Select(NameOf).Where(n => _items.Value.Exists(f => f.Name == n))];
-        if (existing.Count == 0) StartUpload(paths);
-        else _pendingUpload.Value = (paths, existing.Count == 1 ? $"这里已经有“{existing[0]}”，要覆盖吗？" : $"这里已经有 {existing.Count} 个同名的文件或文件夹，要覆盖吗？");
+        paths = [.. paths.Where(p => File.Exists(p) || Directory.Exists(p))];
+        if (paths.Count == 0) return;
+        if (_files is null || !IsReady) { _dropped.AddRange(paths); return; }
+        string directory = folder?.Path ?? Path;
+        var items = _items.Value;
+        if (folder is not null)
+        {
+            try { items = await _files.ListAsync(directory, _stop.Token); }
+            catch (Exception e)
+            {
+                if (!_stop.IsCancellationRequested) Error = $"打不开 {directory}：{e.Message}";
+                return;
+            }
+        }
+        List<string> existing = [.. paths.Select(NameOf).Where(n => items.Exists(f => f.Name == n))];
+        string where = folder is null ? "这里" : $"“{folder.Name}”里";
+        if (existing.Count == 0) StartUpload(paths, directory);
+        else _pendingUpload.Value = (paths, directory, existing.Count == 1 ? $"{where}已经有“{existing[0]}”，要覆盖吗？" : $"{where}已经有 {existing.Count} 个同名的文件或文件夹，要覆盖吗？");
     }
 
     static string NameOf(string path) => System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(path));
@@ -172,14 +197,13 @@ public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisp
     {
         var pending = _pendingUpload.Value;
         _pendingUpload.Value = null;
-        if (overwrite && pending is { } upload) StartUpload(upload.Paths);
+        if (overwrite && pending is { } upload) StartUpload(upload.Paths, upload.Directory);
     }
 
-    async void StartUpload(List<string> paths)
+    async void StartUpload(List<string> paths, string directory)
     {
-        string directory = Path;
         foreach (string path in paths)
-            Transfer(new(NameOf(path), isUpload: true, await Task.Run(() => SshFiles.LocalSize(path))), async (files, progress, ct) =>
+            _ = Transfer(new(NameOf(path), isUpload: true, await Task.Run(() => SshFiles.LocalSize(path))), async (files, progress, ct) =>
             {
                 await files.UploadAsync(path, directory, progress, ct);
                 return "已上传";
@@ -189,16 +213,25 @@ public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisp
     public void Download(List<RemoteFile> targets, string directory)
     {
         foreach (var file in targets)
-            Transfer(new(file.Name, isUpload: false, file.IsDirectory ? 0 : file.Size), async (files, progress, ct) =>
+            _ = Transfer(new(file.Name, isUpload: false, file.IsDirectory ? 0 : file.Size), async (files, progress, ct) =>
                 "已保存为 " + System.IO.Path.GetFileName(await files.DownloadAsync(file, directory, progress, ct)));
     }
 
-    async void Transfer(FileTransfer transfer, Func<SshFiles, Action<long>, CancellationToken, Task<string>> run, string? refresh = null)
+    /// <summary>可以拖到别的程序里的文件，松手后才下载，进度和取消跟普通下载一样。</summary>
+    public List<DraggedFile> ForDragging(List<RemoteFile> targets) => [.. targets.Select(file => new DraggedFile(SshFiles.LocalName(file.Name), file.IsDirectory,
+        path => Transfer(new(file.Name, isUpload: false, file.IsDirectory ? 0 : file.Size), async (files, progress, ct) =>
+        {
+            await files.DownloadToAsync(file, path, progress, ct);
+            return "已保存为 " + System.IO.Path.GetFileName(path);
+        })))];
+
+    /// <returns>是否成功。失败的原因显示在传输列表里，不抛异常。</returns>
+    async Task<bool> Transfer(FileTransfer transfer, Func<SshFiles, Action<long>, CancellationToken, Task<string>> run, string? refresh = null)
     {
         _transfers.Value = [.. Transfers, transfer];
         var ct = transfer.Stop.Token;
         long done = 0, shown = Stopwatch.GetTimestamp();
-        bool entered = false;
+        bool entered = false, failed = false;
         string result;
         try
         {
@@ -213,11 +246,12 @@ public sealed class FileBrowser(SshSession session, Action<Action> post) : IDisp
                 post(() => { if (!transfer.IsFinished) transfer.Done = Math.Max(transfer.Done, now); });
             }, ct);
         }
-        catch (OperationCanceledException) { (transfer.IsFailed, result) = (true, "已取消"); }
-        catch (Exception e) { (transfer.IsFailed, result) = (true, e.Message); }
+        catch (OperationCanceledException) { (failed, result) = (true, "已取消"); }
+        catch (Exception e) { (failed, result) = (true, e.Message); }
         finally { if (entered) _queue.Release(); }
-        (transfer.Done, transfer.Result, transfer.IsFinished) = (Volatile.Read(ref done), result, true);
+        (transfer.Done, transfer.Result, transfer.IsFailed, transfer.IsFinished) = (Volatile.Read(ref done), result, failed, true);
         if (refresh is not null && refresh == Path && !_stop.IsCancellationRequested) Refresh();
+        return !failed;
     }
 
     public void Cancel(FileTransfer transfer) => transfer.Stop.Cancel();

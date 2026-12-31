@@ -20,10 +20,12 @@ public sealed record RemoteFile(string Name, string Path, bool IsDirectory, bool
 public sealed class SshFiles : IDisposable
 {
     readonly SftpClient _client;
+    readonly SshRoute? _ownRoute;
 
-    internal SshFiles(SftpClient client)
+    /// <param name="ownRoute">只为传输文件而连的路，用完一起断开。</param>
+    SshFiles(SftpClient client, SshRoute? ownRoute)
     {
-        _client = client;
+        (_client, _ownRoute) = (client, ownRoute);
         client.KeepAliveInterval = SshSession.KeepAlive;
         Home = client.WorkingDirectory;
     }
@@ -31,7 +33,32 @@ public sealed class SshFiles : IDisposable
     /// <summary>登录后所在的目录。</summary>
     public string Home { get; }
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose()
+    {
+        _client.Dispose();
+        _ownRoute?.Dispose();
+    }
+
+    /// <summary>只登录文件传输，不打开命令行。</summary>
+    public static async Task<SshFiles> ConnectAsync(SshTarget target, ServerIdentity identity, CancellationToken ct)
+    {
+        var route = new SshRoute(target, identity);
+        try { return await OpenAsync(route, route, ct); }
+        catch
+        {
+            route.Dispose();
+            throw;
+        }
+    }
+
+    internal static async Task<SshFiles> OpenAsync(SshRoute route, SshRoute? ownRoute, CancellationToken ct)
+    {
+        try { return new SshFiles(await route.ConnectAsync(info => new SftpClient(info), null, ct), ownRoute); }
+        catch (RemoteSessionException e) when (e.InnerException is SshException and not (SshConnectionException or SshAuthenticationException or SshOperationTimeoutException))
+        {
+            throw new RemoteSessionException("服务器没有打开文件传输（SFTP）", e);
+        }
+    }
 
     public static string Combine(string directory, string name) => directory.TrimEnd('/') + "/" + name;
 
@@ -85,12 +112,19 @@ public sealed class SshFiles : IDisposable
     /// <summary>下载到本机目录，目录连同里面的内容一起下载。重名时另取名字，不覆盖已有的文件。</summary>
     /// <param name="progress">新收到的字节数，在网络线程上调用。</param>
     /// <returns>实际保存的位置。</returns>
-    public Task<string> DownloadAsync(RemoteFile file, string directory, Action<long> progress, CancellationToken ct) => Run(async () =>
+    public async Task<string> DownloadAsync(RemoteFile file, string directory, Action<long> progress, CancellationToken ct)
+    {
+        string path = UniquePath(directory, LocalName(file.Name));
+        await DownloadToAsync(file, path, progress, ct);
+        return path;
+    }
+
+    /// <summary>下载成 <paramref name="path"/>，它还不能存在。</summary>
+    public Task DownloadToAsync(RemoteFile file, string path, Action<long> progress, CancellationToken ct) => Run(async () =>
     {
         if (!file.IsDirectory && !file.IsRegular) throw new RemoteSessionException(file.IsLink ? "链接指向的文件不存在" : "这不是普通文件，不能下载");
-        string path = UniquePath(directory, LocalName(file.Name));
         await DownloadCoreAsync(file, path, progress, ct);
-        return path;
+        return true;
     }, ct);
 
     async Task DownloadCoreAsync(RemoteFile file, string path, Action<long> progress, CancellationToken ct)
@@ -154,7 +188,7 @@ public sealed class SshFiles : IDisposable
     }
 
     /// <summary>服务器给的名字不能带路径，否则能写到选定目录的外面；本机不允许的字符换掉。</summary>
-    internal static string LocalName(string name)
+    public static string LocalName(string name)
     {
         char[] invalid = System.IO.Path.GetInvalidFileNameChars();
         string safe = string.Concat(name.Select(c => c is '/' or '\\' || invalid.Contains(c) ? '_' : c));
