@@ -66,7 +66,7 @@ static class SshShell
         string? chosen = names.FirstOrDefault(name => name.StartsWith("en_US.", StringComparison.Ordinal))
             ?? names.FirstOrDefault(name => name.StartsWith("C.", StringComparison.Ordinal))
             ?? names.FirstOrDefault();
-        // Linux 列出来的是 utf8，两种写法系统都认，但新版 Ubuntu 的 ls 只认 UTF-8
+        // Linux 列出来的是 utf8，两种写法系统都认，但有的程序只认 UTF-8
         return chosen is null ? null : chosen[..chosen.IndexOf('.')] + ".UTF-8";
 
         static bool IsUtf8(string charset) => charset.Equals("UTF-8", StringComparison.OrdinalIgnoreCase) || charset.Equals("utf8", StringComparison.OrdinalIgnoreCase);

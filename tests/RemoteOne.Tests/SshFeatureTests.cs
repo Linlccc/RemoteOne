@@ -293,7 +293,8 @@ public sealed class SshFeatureTests : IDisposable
         Directory.CreateDirectory(server.PathOf("中文/未命名文件夹"));
         var session = new SshSession(Target(server), _identity);
         var run = await Start(session);
-        session.Write("cd 中文; ls; locale charmap\n"u8.ToArray());
+        // Ubuntu 26.04 的 ls 换成了 uutils，它不看 LC_CTYPE，所以用一起装着的 GNU 版
+        session.Write("cd 中文; $(command -v gnuls || echo ls); locale charmap\n"u8.ToArray());
         await Until(session, run, "UTF-8");
         await Until(session, run, "未命名文件夹");
         Assert.EndsWith("/中文", await session.GetDirectoryAsync());
