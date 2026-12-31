@@ -63,9 +63,11 @@ static class SshShell
         string[] lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (lines.Length == 0 || IsUtf8(lines[0])) return null;
         string[] names = [.. lines[1..].Where(name => name.IndexOf('.') is > 0 and var dot && IsUtf8(name[(dot + 1)..]))];
-        return names.FirstOrDefault(name => name.StartsWith("en_US.", StringComparison.Ordinal))
+        string? chosen = names.FirstOrDefault(name => name.StartsWith("en_US.", StringComparison.Ordinal))
             ?? names.FirstOrDefault(name => name.StartsWith("C.", StringComparison.Ordinal))
             ?? names.FirstOrDefault();
+        // Linux 列出来的是 utf8，两种写法系统都认，但新版 Ubuntu 的 ls 只认 UTF-8
+        return chosen is null ? null : chosen[..chosen.IndexOf('.')] + ".UTF-8";
 
         static bool IsUtf8(string charset) => charset.Equals("UTF-8", StringComparison.OrdinalIgnoreCase) || charset.Equals("utf8", StringComparison.OrdinalIgnoreCase);
     }

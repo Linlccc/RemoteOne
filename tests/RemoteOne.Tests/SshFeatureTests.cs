@@ -302,8 +302,8 @@ public sealed class SshFeatureTests : IDisposable
     [Theory]
     [InlineData("UTF-8\nC\nen_US.UTF-8\n", null)]
     [InlineData("US-ASCII\nC\nC.UTF-8\nen_US.ISO8859-1\nen_US.UTF-8\nzh_CN.UTF-8\n", "en_US.UTF-8")]
-    [InlineData("ANSI_X3.4-1968\nC\nC.utf8\nPOSIX\n", "C.utf8")]
-    [InlineData("ANSI_X3.4-1968\nC\nzh_CN.gbk\nzh_CN.utf8\n", "zh_CN.utf8")]
+    [InlineData("ANSI_X3.4-1968\nC\nC.utf8\nPOSIX\n", "C.UTF-8")]
+    [InlineData("ANSI_X3.4-1968\nC\nzh_CN.gbk\nzh_CN.utf8\n", "zh_CN.UTF-8")]
     [InlineData("ANSI_X3.4-1968\nC\nPOSIX\n", null)]
     [InlineData("", null)]
     public void Picks_a_language_setting_the_server_has(string output, string? expected) => Assert.Equal(expected, SshShell.ChooseCharacterType(output));
