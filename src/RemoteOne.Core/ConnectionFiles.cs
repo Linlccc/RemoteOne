@@ -9,13 +9,16 @@ public static class ConnectionFiles
 {
     public const int MaxFileSize = 1 << 20;
 
+    /// <summary>导出的文件会给人看，不把中文等文字写成 \uXXXX。</summary>
+    static readonly StoreJson s_readable = new(new JsonSerializerOptions(StoreJson.Default.Options) { Encoder = ReadableJsonEncoder.Instance });
+
     /// <param name="filePassword">给出时整个文件加密。</param>
     public static byte[] ToJson(ExportPackage package, string? filePassword = null)
     {
-        byte[] json = JsonSerializer.SerializeToUtf8Bytes(package, StoreJson.Default.ExportPackage);
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(package, s_readable.ExportPackage);
         return string.IsNullOrEmpty(filePassword)
             ? json
-            : JsonSerializer.SerializeToUtf8Bytes(EncryptedPackage.Seal(json, filePassword), StoreJson.Default.EncryptedPackage);
+            : JsonSerializer.SerializeToUtf8Bytes(EncryptedPackage.Seal(json, filePassword), s_readable.EncryptedPackage);
     }
 
     /// <summary>
