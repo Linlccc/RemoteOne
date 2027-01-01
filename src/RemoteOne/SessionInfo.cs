@@ -15,7 +15,7 @@ internal sealed partial class SessionInfo(DesktopSession session) : Component
     protected override Node Build() => new Div
     {
         Id = "session-info",
-        Style = "position:absolute;left:12px;top:12px;padding:6px 10px;border-radius:6px;background-color:rgba(0,0,0,0.85);color:#ffffff;font-size:12px;pointer-events:none",
+        Class = "session-info",
         Children = [new TextNode(_text.Value)],
     };
 
@@ -47,6 +47,6 @@ internal sealed partial class SessionInfo(DesktopSession session) : Component
         if (metrics.Latency is { } latency) parts.Add(latency.TotalMilliseconds < 1 ? "延迟不到 1 毫秒" : $"延迟 {latency.TotalMilliseconds:0} 毫秒");
         parts.Add($"{width} × {height}");
         if (metrics.Encoding.Length > 0) parts.Add(metrics.Encoding);
-        return string.Join(" · ", parts);
+        return string.Join("   ", parts);
     }
 }

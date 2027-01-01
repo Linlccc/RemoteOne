@@ -7,7 +7,7 @@ using AwAUI.Imaging;
 using AwAUI.Platform;
 using AwAUI.Render;
 using AwAUI.Text;
-using AwAUI.Themes.Fluent;
+using AwA.Arc;
 using AwAUI.UI;
 using RemoteOne.Core;
 
@@ -15,7 +15,7 @@ namespace RemoteOne.Tests;
 
 /// <summary>在无窗口后端上运行真实界面，从填表一直走到收到画面和发出输入。</summary>
 [Collection("界面")] // 一个进程里同时只能有一个 Application
-public sealed partial class MainPageTests : IDisposable
+public sealed partial class ShellTests : IDisposable
 {
     readonly string _directory = Directory.CreateTempSubdirectory("remoteone").FullName;
     readonly HeadlessPlatform _platform = new() { DefaultScale = 1 };
@@ -29,14 +29,15 @@ public sealed partial class MainPageTests : IDisposable
 
     sealed class TestApp(string directory) : Application
     {
-        public MainPage Page { get; } = new() { DataDirectory = directory, SshDirectory = Path.Combine(directory, "ssh") };
+        public Shell Page { get; } = new(new Workspace(directory, Path.Combine(directory, "ssh"))) { IsMain = true };
         protected override Node CreateMainView() => Page;
     }
 
-    public MainPageTests()
+    public ShellTests()
     {
         new ProfileStore(Path.Combine(_directory, "connections.json")).Save(
             [new() { Name = "办公室电脑", Protocol = RemoteProtocol.Rdp, Host = "192.168.1.20", Port = 3389, Username = "lin" }]);
+        _platform.ReducedMotionPreference.PrefersReducedMotion = true; // 截图和点击不用等动画
         _window = (HeadlessWindow)_platform.CreateWindow(new WindowOptions { Size = new Size(1000, 700) });
         _lifetime = new(_window, _platform, _renderer, new DefaultTextEngine(new FontCollection { SystemFonts = SystemFonts.Default }))
         {
@@ -44,7 +45,7 @@ public sealed partial class MainPageTests : IDisposable
             {
                 host.Root.Clock = _clock;
                 host.Root.Diagnostic += d => { if (d.Severity == DiagnosticSeverity.Error) _errors.Add(d.ToString()!); };
-                host.UseFluentTheme();
+                TestTheme.Use(host);
             },
         };
         _app = new TestApp(_directory);
@@ -104,17 +105,61 @@ public sealed partial class MainPageTests : IDisposable
         ClickAt(new Point(r.X + r.Width / 2, r.Y + r.Height / 2));
     }
 
-    /// <summary>点击表单里的控件，需要时先滚动到看得见的地方。</summary>
+    /// <summary>这些控件在表单的哪一页。</summary>
+    static readonly Dictionary<string, string> Pages = new Dictionary<string, string>
+    {
+        ["display"] = "desktop-size desktop-width desktop-height desktop-scale colors effects quality resize-remote exclusive actual-size view-only",
+        ["local"] = "sync-clipboard transfer-files audio use-microphone keyboard-layout command-as-control shared-folder files-link",
+        ["terminal"] = "start-command environment log-folder forward-agent",
+        ["forward"] = "forward-listen forward-target forward-add",
+        ["network"] = "jump gateway proxy proxy-address compress keep-alive auto-reconnect require-encryption kerberos-kdc mac-address wake forget-certificate",
+        ["general"] = "host port username password remember name group credential key-file",
+    }.SelectMany(p => p.Value.Split(' ').Select(id => (id, p.Key))).ToDictionary(p => p.id, p => "page-" + p.Key);
+
+    /// <summary>点击表单里的控件，先翻到它所在的那一页，需要时滚动到看得见的地方。</summary>
     void ClickInForm(string id)
     {
+        if (Find(id) is null && Pages.TryGetValue(id, out string? page)) Click(page);
         for (int i = 0; i < 40; i++)
         {
             var r = (Find(id) ?? throw new InvalidOperationException($"找不到 #{id}")).GetBoundingClientRect();
-            if (r.Y > 40 && r.Y + r.Height < 560) break;
-            _window.WheelNotches(new Point(600, 300), r.Y <= 40 ? -1 : 1);
+            if (r.Y > 120 && r.Y + r.Height < 560) break;
+            if (Find("page-general") is null) break;
+            _window.WheelNotches(new Point(600, 300), r.Y <= 120 ? -1 : 1);
             Frames(20);
         }
         Click(id);
+    }
+
+    /// <summary>打开 <paramref name="id"/> 的菜单，点文字以 <paramref name="text"/> 开头的那一项。</summary>
+    void Menu(string id, string text, string? screenshot = null)
+    {
+        Click(id);
+        Frames(20);
+        if (screenshot is not null) Screenshot(screenshot);
+        Pick("arc-menu-item", text);
+        Frames(20);
+    }
+
+    /// <summary>点分段按钮里以 <paramref name="text"/> 开头的那一段。</summary>
+    void Segment(string text)
+    {
+        if (text == "SOCKS" && Find("forward-listen") is null) Click("page-forward");
+        Pick("arc-segmented-item", text);
+    }
+
+    void Pick(string slot, string text)
+    {
+        using var context = AwAUI.Threading.DispatcherSynchronizationContext.Install(_platform.Dispatcher);
+        ClickAt(Center(Slot(_lifetime.Host!.Root.RootElement, slot, text) ?? throw new InvalidOperationException($"找不到“{text}”")));
+    }
+
+    internal static Element? Slot(Element e, string slot, string text)
+    {
+        if (e.Attributes.Any(a => a.Key == "data-slot" && a.Value == slot) && TextOf(e).StartsWith(text, StringComparison.Ordinal)) return e;
+        foreach (var child in e.Children)
+            if (Slot(child, slot, text) is { } found) return found;
+        return null;
     }
 
     void ClickAt(Point p, PointerButtons button = PointerButtons.Left)
@@ -130,6 +175,7 @@ public sealed partial class MainPageTests : IDisposable
 
     void Fill(string id, string text)
     {
+        if (Find(id) is null) ClickInForm(id);
         Click(id);
         _window.TypeKey(PhysicalKey.End);
         for (int i = 0; i < 20; i++) _window.TypeKey(PhysicalKey.Backspace);
@@ -147,10 +193,10 @@ public sealed partial class MainPageTests : IDisposable
     [Fact]
     public void Connects_shows_the_desktop_and_forwards_input()
     {
-        using var server = new FakeVncServer { Security = 2, Password = "secret", Width = 500, Height = 328 };
+        using var server = new FakeVncServer { Security = 2, Password = "secret", Width = 500, Height = 330 };
         Screenshot("home");
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Fill("password", "secret");
@@ -158,17 +204,17 @@ public sealed partial class MainPageTests : IDisposable
         Click("connect");
         Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
 
-        // 左红右蓝；窗口 1000×(700-44) 正好是远程画面的两倍
-        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (x, _) => x < 250 ? 0xFF0000u : 0x0000FFu));
+        // 左红右蓝；窗口 1000×(700-40) 正好是远程画面的两倍
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 330, (x, _) => x < 250 ? 0xFF0000u : 0x0000FFu));
         Until(() => _window.Framebuffer!.GetPixel(100, 400) == Color.FromRgb(255, 0, 0), "画面显示");
         Assert.Equal(Color.FromRgb(0, 0, 255), _window.Framebuffer!.GetPixel(900, 400));
         Screenshot("session");
 
-        ClickAt(new Point(600, 44 + 200));
+        ClickAt(new Point(600, 40 + 200));
         Assert.Equal((0, 300, 100), server.Pointers.Take());
         Assert.Equal((1, 300, 100), server.Pointers.Take());
         Assert.Equal((0, 300, 100), server.Pointers.Take());
-        ClickAt(new Point(600, 44 + 200), PointerButtons.Right);
+        ClickAt(new Point(600, 40 + 200), PointerButtons.Right);
         Assert.Equal((0, 300, 100), server.Pointers.Take());
         Assert.Equal((4, 300, 100), server.Pointers.Take()); // RFB 的右键是第 3 位
         Assert.Equal((0, 300, 100), server.Pointers.Take());
@@ -179,7 +225,7 @@ public sealed partial class MainPageTests : IDisposable
         Assert.Equal((0xff09u, true), server.Keys.Take());
 
         Assert.Equal((0xff09u, false), server.Keys.Take());
-        Click("ctrl-alt-del");
+        Menu("keys", "Ctrl+Alt+Del");
         (uint, bool)[] expected = [(0xffe3, true), (0xffe9, true), (0xffff, true), (0xffff, false), (0xffe9, false), (0xffe3, false)];
         foreach (var key in expected) Assert.Equal(key, server.Keys.Take());
 
@@ -195,7 +241,7 @@ public sealed partial class MainPageTests : IDisposable
         using var server = new FakeVncServer();
         _platform.HeadlessClipboard.Text = "before";
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Click("connect");
@@ -221,7 +267,7 @@ public sealed partial class MainPageTests : IDisposable
         using var server = new FakeVncServer();
         _platform.HeadlessClipboard.Text = "private";
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         ClickInForm("sync-clipboard");
@@ -242,14 +288,16 @@ public sealed partial class MainPageTests : IDisposable
     public void Audio_can_be_turned_off_for_rdp_only()
     {
         Click("new-profile");
-        Click("protocol-vnc");
-        Assert.Null(Find("play-audio"));
-        Click("protocol-rdp");
+        Segment("VNC");
+        Click("page-local");
+        Assert.Null(Find("audio"));
+        Click("page-general");
+        Segment("RDP");
         Fill("host", "pc");
-        ClickInForm("play-audio");
+        Choose("audio", 2);
         Screenshot("audio-off");
         Click("save");
-        Assert.False(new ProfileStore(Path.Combine(_directory, "connections.json")).Load().Single(p => p.Host == "pc").PlayAudio);
+        Assert.True(Saved("pc") is { PlayAudio: false, PlayAudioRemotely: false });
         Assert.Empty(_errors);
     }
 
@@ -296,7 +344,7 @@ public sealed partial class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer();
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Fill("name", "Lab Mac");
@@ -355,7 +403,7 @@ public sealed partial class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer { Security = 2, Password = "hunter2", MaxClients = 2 };
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Fill("password", "hunter2");
@@ -388,7 +436,7 @@ public sealed partial class MainPageTests : IDisposable
         using var server = new FakeVncServer { Security = 2, Password = "secret" };
         Click("nav-connections");
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Click("credential");
@@ -436,7 +484,7 @@ public sealed partial class MainPageTests : IDisposable
         using var server = new FakeVncServer { Security = 2, Password = "secret", MaxClients = 2 };
         Click("nav-connections");
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Click("credential");
@@ -459,7 +507,7 @@ public sealed partial class MainPageTests : IDisposable
     void OpenVnc(int port, string password = "")
     {
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", port.ToString());
         if (password.Length > 0) Fill("password", password);
@@ -477,32 +525,32 @@ public sealed partial class MainPageTests : IDisposable
     [Fact]
     public void Two_sessions_run_side_by_side()
     {
-        using var red = new FakeVncServer { Width = 500, Height = 328 };
-        using var blue = new FakeVncServer { Width = 500, Height = 328 };
+        using var red = new FakeVncServer { Width = 500, Height = 330 };
+        using var blue = new FakeVncServer { Width = 500, Height = 330 };
         _platform.HeadlessClipboard.Text = "one";
         OpenVnc(red.Port);
         Until(() => red.UpdateRequests.Count > 0 && red.CutTexts.Count == 1, "第一个会话就绪");
-        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0xFF0000u));
+        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 330, (_, _) => 0xFF0000u));
         Until(() => Shows(Color.FromRgb(255, 0, 0)), "第一个画面");
         red.CutTexts.Take();
 
         // 按着键切走：远端要收到抬起
         _window.SendKey(new RawKeyEvent(RawKeyEventType.Down, PhysicalKey.KeyA, KeyModifiers.None, false, 0, _clock.Now, "a"));
         Expect((0x61u, true), red.Keys);
-        Click("new-tab");
+        Click("home");
         Expect((0x61u, false), red.Keys);
         Assert.NotNull(Find("nav-connections"));
         Screenshot("home-with-tab");
 
         OpenVnc(blue.Port);
         Until(() => blue.UpdateRequests.Count > 0 && blue.CutTexts.Count == 1, "第二个会话就绪");
-        _ = blue.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0x0000FFu));
+        _ = blue.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 330, (_, _) => 0x0000FFu));
         Until(() => Shows(Color.FromRgb(0, 0, 255)), "第二个画面");
         blue.CutTexts.Take();
         Screenshot("tabs");
 
         // 后台会话的更新不能画到当前标签上，切回去时要看得到
-        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0x00FF00u));
+        _ = red.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 330, (_, _) => 0x00FF00u));
         Frames();
         Assert.True(Shows(Color.FromRgb(0, 0, 255)));
         _window.TypeKey(PhysicalKey.KeyB);
@@ -577,8 +625,10 @@ public sealed partial class MainPageTests : IDisposable
         Assert.DoesNotContain("hunter2", json);
         Click("profile-1");
         Click("delete");
-        Assert.Equal("确认删除", TextOf(Find("delete")!)); // 只点一次不会删除
-        Click("delete");
+        Assert.Null(Find("profile-1"));
+        Click("message-action"); // 撤销
+        Assert.Equal("pc.local", Saved("pc.local").Host);
+        Menu("profile-menu-1", "删除");
         Assert.Null(Find("profile-1"));
         Assert.Empty(_errors);
     }
@@ -615,10 +665,9 @@ public sealed partial class MainPageTests : IDisposable
         }
         using var second = new FakeVncServer { MaxClients = 2 };
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", second.Port.ToString());
-        ClickInForm("more-options");
         ClickInForm("auto-reconnect");
         Click("connect");
         Until(() => second.UpdateRequests.Count > 0, "连接");
@@ -632,22 +681,21 @@ public sealed partial class MainPageTests : IDisposable
     [Fact]
     public void View_only_sends_nothing()
     {
-        using var server = new FakeVncServer { Width = 500, Height = 328 };
+        using var server = new FakeVncServer { Width = 500, Height = 330 };
         _platform.HeadlessClipboard.Text = "private";
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
-        ClickInForm("more-options");
         ClickInForm("view-only");
         Screenshot("options-vnc");
         Click("connect");
         Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
         server.UpdateRequests.Take();
-        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0xFF0000u));
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 330, (_, _) => 0xFF0000u));
         Until(() => Shows(Color.FromRgb(255, 0, 0)), "画面显示");
-        ClickAt(new Point(600, 244));
-        _window.WheelNotches(new Point(600, 244), 3);
+        ClickAt(new Point(600, 240));
+        _window.WheelNotches(new Point(600, 240), 3);
         _window.TypeKey(PhysicalKey.KeyA);
         Frames();
         // 后面的更新请求到达时，之前若有输入也一定到了
@@ -655,7 +703,7 @@ public sealed partial class MainPageTests : IDisposable
         _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 1, 1, (_, _) => 0u));
         Until(() => server.UpdateRequests.Count > 0, "下一次请求");
         Assert.Equal((0, 0, 0), (server.Pointers.Count, server.Keys.Count, server.CutTexts.Count));
-        Assert.Null(Find("ctrl-alt-del"));
+        Assert.Null(Find("keys"));
         Click("disconnect");
         Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
@@ -667,9 +715,7 @@ public sealed partial class MainPageTests : IDisposable
         using var server = new FakeVncServer();
         OpenVnc(server.Port);
         Until(() => server.UpdateRequests.Count > 0, "连接");
-        Click("more-keys");
-        Screenshot("keys");
-        Click("key-alt-tab");
+        Menu("keys", "Alt+Tab", "keys");
         foreach (var key in new[] { (0xffe9u, true), (0xff09u, true), (0xff09u, false), (0xffe9u, false) }) Expect(key, server.Keys);
         _window.TypeKey(PhysicalKey.KeyA); // 不用再点一下画面就能接着打字
         Expect((0x61u, true), server.Keys);
@@ -683,7 +729,6 @@ public sealed partial class MainPageTests : IDisposable
     {
         Click("new-profile");
         Fill("host", "pc");
-        ClickInForm("more-options");
         foreach (string id in new[] { "transfer-files", "use-microphone", "view-only", "auto-reconnect" }) ClickInForm(id);
         Choose("effects", 2);
         ClickInForm("mac-address");
@@ -709,10 +754,9 @@ public sealed partial class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer();
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
-        ClickInForm("more-options");
         Choose("quality", 3);
         Screenshot("options-vnc-smooth");
         Click("connect");
@@ -730,7 +774,7 @@ public sealed partial class MainPageTests : IDisposable
         using var key = System.Security.Cryptography.RSA.Create(2048);
         using var server = new FakeVncServer { MacKey = key, Security = 30, Username = "lin", Password = "password" };
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Fill("username", "lin");
@@ -770,7 +814,7 @@ public sealed partial class MainPageTests : IDisposable
     {
         string? path = null;
         _app.Page.PickSavePath = _ => Task.FromResult(path);
-        Click("export");
+        Menu("transfer", "导出");
         Click("export-confirm"); // 在系统面板里取消
         Assert.NotNull(Find("export-confirm"));
         Assert.Null(Find("transfer-error"));
@@ -788,8 +832,8 @@ public sealed partial class MainPageTests : IDisposable
         _app.Page.PickSavePath = name => { suggested = name; return Task.FromResult<string?>(Path.Combine(_directory, name)); };
         Click("new-profile");
         Fill("host", "10.0.0.15");
-        ClickInForm("more-options");
-        ClickInForm("export-rdp");
+        Click("save");
+        Menu("profile-menu-1", "导出 .rdp");
         Until(() => Find("message") is { } message && TextOf(message).Contains("10.0.0.15.rdp"), "导出 .rdp"); // 文件写完才会提示
         Assert.True(File.Exists(Path.Combine(_directory, "10.0.0.15.rdp")));
         Assert.Equal("10.0.0.15.rdp", suggested);
@@ -801,7 +845,7 @@ public sealed partial class MainPageTests : IDisposable
     {
         using var server = new FakeVncServer { Security = 2, Password = "hunter2", MaxClients = 2 };
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Fill("password", "hunter2");
@@ -809,7 +853,7 @@ public sealed partial class MainPageTests : IDisposable
         Click("save");
         string path = Path.Combine(_directory, "export.json");
         _app.Page.PickSavePath = _ => Task.FromResult<string?>(path);
-        Click("export");
+        Menu("transfer", "导出");
         Screenshot("export");
         Click("export-passwords"); // 默认建议加密，可以取消
         Click("export-encrypt");
@@ -821,7 +865,7 @@ public sealed partial class MainPageTests : IDisposable
         Assert.Contains("hunter2", Read("export.json"));
         File.Delete(path);
 
-        Click("export");
+        Menu("transfer", "导出");
         Click("export-passwords");
         Fill("file-password", "short");
         Click("export-confirm");
@@ -844,7 +888,6 @@ public sealed partial class MainPageTests : IDisposable
         Click("credential-delete");
         Click("nav-connections");
         Click("profile-1");
-        Click("delete");
         Click("delete");
         _app.Page.Import([("export.json", File.ReadAllBytes(path))]);
         Frames();
@@ -939,7 +982,7 @@ public sealed partial class MainPageTests : IDisposable
         using var server = new FakeVncServer();
         OpenVnc(server.Port);
         Until(() => server.UpdateRequests.Count > 0, "连接");
-        Click("new-tab");
+        Click("home");
         Click("profile-connect-1");
         Assert.NotNull(Find("disconnect"));
         Assert.Null(Find("tab-1"));
@@ -964,7 +1007,7 @@ public sealed partial class MainPageTests : IDisposable
         Click("peek");
         Assert.NotNull(Find("disconnect"));
         Screenshot("fullscreen-bar");
-        Click("peek");
+        Click("hide-bar");
         Assert.Null(Find("disconnect"));
         _window.TypeKey(PhysicalKey.KeyA); // 焦点还在画面上
         Expect((0x61u, true), server.Keys);
@@ -1000,7 +1043,7 @@ public sealed partial class MainPageTests : IDisposable
 
     // ---------------------------------------------------------------- SSH
 
-    string Lines() => LinesOf(_app.Page.ActiveTerminal!);
+    string Lines() => LinesOf(_app.Page.ActiveTab!.Terminal!);
 
     static string LinesOf(Terminal terminal) => string.Join('\n', terminal.Screen.CaptureFrame().Rows.Select(r => r.GetPlainText().TrimEnd()));
 
@@ -1009,7 +1052,7 @@ public sealed partial class MainPageTests : IDisposable
     {
         using var server = new LocalSshd();
         Click("new-profile");
-        Click("protocol-ssh");
+        Segment("SSH");
         Assert.Equal("22", ((InputElement)Find("port")!).Value);
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
@@ -1030,13 +1073,13 @@ public sealed partial class MainPageTests : IDisposable
         Screenshot("ssh-fingerprint");
         Click("cert-trust");
         Until(() => Lines().Contains("ready>"), "提示符");
-        Assert.Null(Find("ctrl-alt-del"));
+        Assert.Null(Find("keys"));
         _window.TypeText("echo  a  'b  c' 中文"); // 确认指纹后不用再点终端
         _window.TypeKey(PhysicalKey.Enter);
         Until(() => Lines().Contains("\na b  c 中文"), "命令的输出");
         Screenshot("ssh-terminal");
 
-        Click("new-tab");
+        Click("home");
         Screenshot("ssh-home");
         Click("tab-0");
         Assert.Contains("a b  c 中文", Lines());
@@ -1046,7 +1089,7 @@ public sealed partial class MainPageTests : IDisposable
 
         // 口令已经存进凭证，指纹也记住了，点一下直接连上
         Click("profile-connect-1");
-        Until(() => _app.Page.ActiveTerminal is not null && Lines().Contains("ready>"), "再次连接");
+        Until(() => _app.Page.ActiveTab?.Terminal is not null && Lines().Contains("ready>"), "再次连接");
         Assert.DoesNotContain(LocalSshd.Passphrase, File.ReadAllText(Path.Combine(_directory, "passwords.json")) + File.ReadAllText(Path.Combine(_directory, "credentials.json")));
         Disconnect();
         Assert.Empty(_errors);
@@ -1080,7 +1123,7 @@ public sealed partial class MainPageTests : IDisposable
         File.WriteAllText(Path.Combine(ssh, "id_a"), "");
         File.WriteAllText(Path.Combine(ssh, "id_a.pub"), "");
         Click("new-profile");
-        Click("protocol-ssh");
+        Segment("SSH");
         string path = Core.Ssh.SshKeyFile.Find(ssh).Single();
         Click("use-" + path);
         Assert.Equal(path, ((InputElement)Find("key-file")!).Value);

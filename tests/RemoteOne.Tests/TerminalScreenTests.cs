@@ -5,7 +5,7 @@ using AwAUI.Headless;
 using AwAUI.Platform;
 using AwAUI.Render;
 using AwAUI.Text;
-using AwAUI.Themes.Fluent;
+using AwA.Arc;
 using AwAUI.UI;
 using RemoteOne.Core;
 
@@ -52,9 +52,9 @@ public sealed class TerminalScreenTests : IDisposable
         _window = (HeadlessWindow)_platform.CreateWindow(new WindowOptions { Size = new Size(800, 500) });
         var lifetime = new SingleViewApplicationLifetime(_window, _platform, _renderer, new DefaultTextEngine(new FontCollection { SystemFonts = SystemFonts.Default }))
         {
-            HostConfiguring = host => { host.Root.Clock = _clock; host.UseFluentTheme(); },
+            HostConfiguring = host => { host.Root.Clock = _clock; TestTheme.Use(host); },
         };
-        _app = lifetime.Attach(new TestApp(new TerminalScreen(_terminal, _fontSize)));
+        _app = lifetime.Attach(new TestApp(new TerminalScreen(_terminal, () => _fontSize.Value)));
         Frames();
         _session.Sent();
     }

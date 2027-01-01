@@ -191,7 +191,7 @@ public sealed partial class FilePanel
         var (file, transfer) = (_grabbed, _grabbedTransfer);
         if (file is null && transfer is null) return;
         if ((e.Buttons & PointerButtons.Left) == 0) { Release(); return; }
-        if (Math.Abs(e.Position.X - _grabbedAt.X) + Math.Abs(e.Position.Y - _grabbedAt.Y) < MainPage.DragThreshold) return;
+        if (Math.Abs(e.Position.X - _grabbedAt.X) + Math.Abs(e.Position.Y - _grabbedAt.Y) < Shell.DragThreshold) return;
         Release();
         // 之后的鼠标事件归系统，框架收不到松开。不释放的话，下一次点击会算到这一行上
         for (var element = e.Target as Element; element is not null; element = element.Parent)
@@ -235,7 +235,7 @@ public sealed partial class FilePanel
     string RowClass(RemoteFile file) =>
         "file" + (Browser.IsSelected(file) ? " selected" : "") + (_dropTarget.Value == file.Path ? " target" : "");
 
-    static string Detail(RemoteFile file) => $"{file.Modified:yyyy-MM-dd HH:mm}" + (file.IsDirectory ? "" : " · " + FileBrowser.SizeText(file.Size)) + (file.IsLink ? " · 链接" : "");
+    static string Detail(RemoteFile file) => $"{file.Modified:yyyy-MM-dd HH:mm}" + (file.IsDirectory ? "" : "，" + FileBrowser.SizeText(file.Size)) + (file.IsLink ? "，链接" : "");
 
     static string Detail(FileTransfer t) =>
         t.IsFinished ? t.Result

@@ -1,0 +1,33 @@
+<div class="main-head"><text class="page-title">设置</text></div>
+<div class="list settings">
+    <text class="section">界面</text>
+    <Option Label="外观">
+        <SegmentedControl Options="@Appearances" Value="@Workspace.Settings.Appearance.ToString()" ValueChanged="@(value => Shell.SetAppearance(Enum.Parse<AppearanceMode>(value)))" />
+    </Option>
+    <Toggle Id="closes-without-asking" Label="还有连接时，关闭窗口前先问一下" On="@(!Workspace.Settings.ClosesWithoutAsking)" Changed="@(on => Workspace.Change(s => s with { ClosesWithoutAsking = !on }))" />
+    <text class="section">命令行</text>
+    <TerminalSettings Workspace="@Workspace" />
+    <text class="section">快捷键</text>
+    <div class="options">
+        @foreach (var (keys, what) in Shortcuts.All)
+        {
+            <div @key="what" class="option"><div class="option-text"><text class="option-label">@what</text></div><text class="keys">@keys</text></div>
+        }
+    </div>
+    <text class="section">关于</text>
+    <div class="about">
+        <Icon Document="@Icons.Logo" Size="32px" />
+        <div class="option-text">
+            <text class="option-label">@($"RemoteOne {Version}")</text>
+            <text class="hint">@($"连接、凭证和设置保存在 {Workspace.Directory}")</text>
+        </div>
+    </div>
+</div>
+
+@code {
+    static readonly List<SegmentedOption> Appearances = [new("System", "跟随系统"), new("Light", "浅色"), new("Dark", "深色")];
+    static readonly string Version = typeof(SettingsView).Assembly.GetName().Version?.ToString(3) ?? "";
+
+    public Shell Shell { get; set; } = null!;
+    Workspace Workspace => Shell.Workspace;
+}

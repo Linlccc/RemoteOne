@@ -59,7 +59,20 @@ public sealed record ViewSettings
 
     /// <summary>命令行里点一下就输入的命令。</summary>
     public List<Snippet> Snippets { get; init; } = [];
+
+    public AppearanceMode Appearance { get; init; }
+
+    /// <summary>电脑用卡片显示，否则是列表。</summary>
+    public bool ShowsCards { get; init; }
+
+    /// <summary>还连着时关掉主窗口也不问。</summary>
+    public bool ClosesWithoutAsking { get; init; }
+
+    /// <summary>每台电脑上次连接的时间，用来列出最近用过的。</summary>
+    public Dictionary<Guid, DateTimeOffset> LastUsed { get; init; } = [];
 }
+
+public enum AppearanceMode { System, Light, Dark }
 
 public enum TerminalCursor { Default, Block, Bar, Underline }
 
@@ -87,7 +100,7 @@ public sealed class ViewSettingsStore(string path)
 {
     public ViewSettings Load()
     {
-        try { return JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.ViewSettings) is { CollapsedGroups: not null, Terminal: { Theme: not null, Font: not null }, Snippets: not null } saved ? saved : new(); }
+        try { return JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.ViewSettings) is { CollapsedGroups: not null, Terminal: { Theme: not null, Font: not null }, Snippets: not null, LastUsed: not null } saved ? saved : new(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return new(); }
     }
 
