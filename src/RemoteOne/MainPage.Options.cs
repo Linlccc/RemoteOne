@@ -65,7 +65,8 @@ public sealed partial class MainPage
             ViewOnly = (rdp || vnc) && _viewOnly.Value,
             CommandAsControl = _commandAsControl.Value,
             AutoReconnect = _autoReconnect.Value,
-            JumpId = ssh ? _jumpId.Value : null,
+            JumpId = _jumpId.Value,
+            ForwardAgent = ssh && _forwardAgent.Value,
             FilesId = ssh ? null : _filesId.Value,
             Forwards = ssh ? _forwards.Value : [],
             MacAddress = _macAddress.Value.Trim(),
@@ -110,20 +111,24 @@ public sealed partial class MainPage
         get
         {
             if (!int.TryParse(_port.Value, out int port)) return false;
-            try { return _trust.Find(TrustedEndpoint(port)) is not null; }
+            try { return TrustedEndpoints(port).Exists(e => _trust.Find(e) is not null); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return false; }
         }
     }
 
-    string TrustedEndpoint(int port) => _protocol.Value == RemoteProtocol.Ssh
-        ? CertificateTrustStore.SshEndpoint(_host.Value.Trim(), port)
-        : CertificateTrustStore.Endpoint(_host.Value.Trim(), port);
+    List<string> TrustedEndpoints(int port)
+    {
+        string host = _host.Value.Trim();
+        if (_protocol.Value == RemoteProtocol.Ssh) return [CertificateTrustStore.SshEndpoint(host, port)];
+        string via = _profiles.Value.Find(p => p.Id == _jumpId.Value) is { } jump ? CertificateTrustStore.Endpoint(jump.Host, jump.Port) : "";
+        return [CertificateTrustStore.Endpoint(host, port, via), CertificateTrustStore.MacEndpoint(host, port, via)];
+    }
 
     void ForgetCertificate()
     {
         try
         {
-            _trust.Remove(TrustedEndpoint(int.Parse(_port.Value)));
+            TrustedEndpoints(int.Parse(_port.Value)).ForEach(_trust.Remove);
             (_error.Value, _message.Value) = ("", _protocol.Value == RemoteProtocol.Ssh ? "已清除，下次连接会重新确认指纹" : "已清除，下次连接会重新确认证书");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _error.Value = "清除失败：" + e.Message; }

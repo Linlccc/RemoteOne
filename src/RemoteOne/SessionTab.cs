@@ -369,21 +369,23 @@ internal sealed class SessionTab(
         var stop = _stop = new CancellationTokenSource();
         RdpClipboard? rdpClipboard = null;
         bool syncClipboard = profile.SyncClipboard && !profile.ViewOnly;
-        var identity = _identity = new ServerIdentity(trust, AskAsync);
+        bool tunneled = jump is not null && profile.Protocol != RemoteProtocol.Ssh;
+        var identity = _identity = new ServerIdentity(trust, AskAsync, tunneled ? CertificateTrustStore.Endpoint(jump!.Host, jump.Port) : "");
+        var gateway = tunneled ? new SshGateway(jump!, identity) : null;
         RemoteSession session;
         if (profile.Protocol == RemoteProtocol.Vnc)
         {
             session = new VncSession(profile.Host, profile.Port, credentials, syncClipboard,
-                identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly, profile.PreferSmoothness);
+                identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly, profile.PreferSmoothness) { Gateway = gateway };
         }
         else if (profile.Protocol == RemoteProtocol.Ssh)
         {
-            session = new SshSession(new SshTarget(profile.Host, profile.Port, credentials, jump), identity, profile.Forwards);
+            session = new SshSession(new SshTarget(profile.Host, profile.Port, credentials, jump), identity, profile.Forwards, profile.ForwardAgent);
         }
         else
         {
             if (syncClipboard) rdpClipboard = RdpClipboard.TryCreate(profile.TransferFiles);
-            session = new RdpSession(profile, credentials, _width, _height, identity, rdpClipboard);
+            session = new RdpSession(profile, credentials, _width, _height, identity, rdpClipboard) { Gateway = gateway };
             _rdpClipboard = rdpClipboard;
         }
 

@@ -6,27 +6,30 @@ using Renci.SshNet.Common;
 namespace RemoteOne.Core.Ssh;
 
 /// <summary>
-/// 打开命令行，并在启动 shell 之前设置环境变量。SSH.NET 能发这个请求但没有公开，
+/// 打开命令行，并在启动 shell 之前设置环境变量、打开代理转发。SSH.NET 没有公开这一步，
 /// 所以这里照它自己打开命令行的步骤做，中间多一步。升级 SSH.NET 后由测试检查这些内部成员还在不在。
 /// </summary>
 static class SshShell
 {
     const string Channel = "Renci.SshNet.Channels.ChannelSession, Renci.SshNet";
+    const string BaseChannel = "Renci.SshNet.Channels.Channel, Renci.SshNet";
     const string Session = "Renci.SshNet.ISession, Renci.SshNet";
 
     static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(3);
 
     static readonly FieldInfo ChannelField = typeof(ShellStream).GetField("_channel", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
-    public static ShellStream Open(SshClient client, uint columns, uint rows, int bufferSize, string? characterType)
+    public static ShellStream Open(SshClient client, uint columns, uint rows, int bufferSize, string? characterType, SshAgentForwarding? agent, out bool forwardsAgent)
     {
-        if (characterType is null) return client.CreateShellStream("xterm-256color", columns, rows, 0, 0, bufferSize);
+        forwardsAgent = false;
+        if (characterType is null && agent is null) return client.CreateShellStream("xterm-256color", columns, rows, 0, 0, bufferSize);
         var shell = Create(GetSession(client), bufferSize, noTerminal: false);
         try
         {
             object channel = ChannelField.GetValue(shell)!;
             OpenChannel(channel);
-            SetEnvironment(channel, "LC_CTYPE", characterType); // 服务器可以不接受，那就和没设置一样
+            forwardsAgent = agent?.Request(LocalNumber(channel), RemoteNumber(channel)) == true;
+            if (characterType is not null) SetEnvironment(channel, "LC_CTYPE", characterType); // 服务器可以不接受，那就和没设置一样
             if (!RequestTerminal(channel, "xterm-256color", columns, rows, 0, 0, null)) throw new SshException("服务器不提供终端");
             if (!RequestShell(channel)) throw new SshException("服务器不允许启动 shell");
             return shell;
@@ -90,4 +93,10 @@ static class SshShell
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "SendShellRequest")]
     static extern bool RequestShell([UnsafeAccessorType(Channel)] object channel);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_LocalChannelNumber")]
+    static extern uint LocalNumber([UnsafeAccessorType(BaseChannel)] object channel);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_RemoteChannelNumber")]
+    static extern uint RemoteNumber([UnsafeAccessorType(BaseChannel)] object channel);
 }

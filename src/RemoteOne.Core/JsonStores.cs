@@ -114,12 +114,13 @@ public sealed class CertificateTrustStore(string path)
     }
 
     /// <summary>证书记录的键。同一台电脑的不同端口是不同的服务，分开记录。</summary>
-    public static string Endpoint(string host, int port) => $"{host.ToLowerInvariant()}:{port}";
+    /// <param name="via">经哪台 SSH 服务器去连；直接连时为空。</param>
+    public static string Endpoint(string host, int port, string via = "") => $"{host.ToLowerInvariant()}:{port}" + (via.Length > 0 ? " via " + via : "");
 
     public static string SshEndpoint(string host, int port) => "ssh://" + Endpoint(host, port);
 
     /// <summary>Mac“屏幕共享”的公钥。</summary>
-    public static string MacEndpoint(string host, int port) => "mac://" + Endpoint(host, port);
+    public static string MacEndpoint(string host, int port, string via = "") => "mac://" + Endpoint(host, port, via);
 
     Dictionary<string, string> Load() =>
         File.Exists(path)

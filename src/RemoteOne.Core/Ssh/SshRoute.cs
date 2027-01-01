@@ -13,17 +13,9 @@ public sealed record SshTarget(string Host, int Port, Credentials Credentials, S
 internal sealed class SshRoute(SshTarget target, ServerIdentity identity) : IDisposable
 {
     readonly SemaphoreSlim _opening = new(1, 1);
-    SshRoute? _jumpRoute;
-    SshClient? _jump;
-    ForwardedPortLocal? _tunnel;
-    Exception? _tunnelError;
+    SshTunnel? _tunnel;
 
-    /// <summary>先断开后来的，再断开跳板机。</summary>
-    public void Dispose()
-    {
-        if (_jump is not null) Disconnect(_jump);
-        _jumpRoute?.Dispose();
-    }
+    public void Dispose() => _tunnel?.Dispose();
 
     /// <summary>关闭时转发还有连接开着的话，SSH.NET 会一直等到超时。</summary>
     static readonly TimeSpan CloseTimeout = TimeSpan.FromMilliseconds(500);
@@ -37,6 +29,7 @@ internal sealed class SshRoute(SshTarget target, ServerIdentity identity) : IDis
     /// <param name="banner">登录前服务器要显示的文字。</param>
     public async Task<T> ConnectAsync<T>(Func<ConnectionInfo, T> create, Action<string>? banner, CancellationToken ct) where T : BaseClient
     {
+        SshAgentForwarding.Prepare();
         using var key = OpenKey(target.Credentials);
         var (host, port) = await OpenJumpAsync(ct);
         // SSH.NET 等待指纹的回答有时限，而用户可能要去核对，所以没见过的指纹先断开，确认后再连一次；
@@ -66,8 +59,8 @@ internal sealed class SshRoute(SshTarget target, ServerIdentity identity) : IDis
             catch (SshAuthenticationException e) { throw new RemoteSessionException(Explain(e), e); }
             catch (Exception e) when (_tunnel is not null && e is SshConnectionException or SocketException)
             {
-                for (int i = 0; i < 20 && _tunnelError is null; i++) await Task.Delay(50, ct); // 原因从跳板机那边来，可能晚一点
-                throw new RemoteSessionException($"跳板机连不上 {target.Host}:{target.Port}" + (_tunnelError is { } reason ? "：" + reason.Message : ""), e) { IsNetworkFailure = true };
+                string? reason = await _tunnel.FindErrorAsync(ct);
+                throw new RemoteSessionException($"跳板机连不上 {target.Host}:{target.Port}" + (reason is null ? "" : "：" + reason), e) { IsNetworkFailure = true };
             }
             catch (SshOperationTimeoutException e) { throw new RemoteSessionException($"连接 {target.Host}:{target.Port} 超时", e) { IsNetworkFailure = true }; }
             catch (SshConnectionException e) { throw new RemoteSessionException("连接失败：" + e.Message, e) { IsNetworkFailure = true }; }
@@ -84,23 +77,9 @@ internal sealed class SshRoute(SshTarget target, ServerIdentity identity) : IDis
         await _opening.WaitAsync(ct);
         try
         {
-            if (_tunnel is null)
-            {
-                _jumpRoute = new SshRoute(jump, identity);
-                try { _jump = await _jumpRoute.ConnectAsync(info => new SshClient(info), null, ct); }
-                catch (Exception e) when (e is RemoteSessionException or IOException or SocketException)
-                {
-                    throw new RemoteSessionException($"跳板机 {jump.Host}：{e.Message}", e) { IsNetworkFailure = e is not RemoteSessionException { IsNetworkFailure: false } };
-                }
-                _jump.KeepAliveInterval = SshSession.KeepAlive;
-                var tunnel = new ForwardedPortLocal("127.0.0.1", 0, target.Host, (uint)target.Port);
-                tunnel.Exception += (_, e) => _tunnelError = e.Exception;
-                _jump.AddForwardedPort(tunnel);
-                tunnel.Start();
-                _tunnel = tunnel;
-            }
-            _tunnelError = null;
-            return ("127.0.0.1", (int)_tunnel.BoundPort);
+            _tunnel ??= await SshTunnel.OpenAsync(jump, "跳板机", target.Host, target.Port, identity, ct);
+            _tunnel.ForgetError();
+            return ("127.0.0.1", _tunnel.Port);
         }
         finally { _opening.Release(); }
     }

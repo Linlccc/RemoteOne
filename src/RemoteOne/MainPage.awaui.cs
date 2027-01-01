@@ -368,7 +368,7 @@ public partial class MainPage
     }
 
     static bool IsSameTarget(ConnectionProfile a, ConnectionProfile b) =>
-        a.Protocol == b.Protocol && a.Port == b.Port && a.Username == b.Username && a.Domain == b.Domain
+        a.Protocol == b.Protocol && a.Port == b.Port && a.Username == b.Username && a.Domain == b.Domain && a.JumpId == b.JumpId
         && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase);
 
     internal void Reconnect(SessionTab tab)

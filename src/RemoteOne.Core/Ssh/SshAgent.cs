@@ -14,7 +14,7 @@ namespace RemoteOne.Core.Ssh;
 public static class SshAgent
 {
     public const string KeyFile = "ssh-agent";
-    const int MaxMessage = 256 * 1024;
+    internal const int MaxMessage = 256 * 1024;
     const byte Failure = 5, RequestIdentities = 11, Identities = 12, SignRequest = 13, SignResponse = 14;
     static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
 
@@ -30,10 +30,37 @@ public static class SshAgent
     /// <summary>读取 agent 里的全部密钥，没有能用的时抛 <see cref="RemoteSessionException"/>。</summary>
     internal static IPrivateKeySource Open(string keyFile)
     {
-        string path = keyFile == KeyFile ? DefaultPath : SshKeyFile.Expand(keyFile[(KeyFile.Length + 1)..]);
-        if (path.Length == 0) throw new RemoteSessionException("没有找到正在运行的 ssh-agent");
-        var keys = new AgentKeys(path);
+        var keys = new AgentKeys(PathOf(keyFile));
         return keys.HostKeyAlgorithms.Count > 0 ? keys : throw new RemoteSessionException("ssh-agent 里没有密钥，请先用 ssh-add 添加");
+    }
+
+    /// <summary>登录时指定了 agent 就用那一个，否则用系统的。</summary>
+    internal static string PathOf(string keyFile)
+    {
+        string path = keyFile.StartsWith(KeyFile + ":", StringComparison.Ordinal) ? SshKeyFile.Expand(keyFile[(KeyFile.Length + 1)..]) : DefaultPath;
+        return path.Length > 0 ? path : throw new RemoteSessionException("没有找到正在运行的 ssh-agent");
+    }
+
+    /// <summary>系统的 agent 里有没有密钥。</summary>
+    public static bool HasKeys()
+    {
+        try { return IsAvailable && new AgentKeys(DefaultPath).HostKeyAlgorithms.Count > 0; }
+        catch (RemoteSessionException) { return false; }
+    }
+
+    /// <summary>转交服务器发来的请求，返回要送回去的回答。除了列出密钥和签名，其他一律拒绝。</summary>
+    internal static byte[] Forward(string path, byte[] body)
+    {
+        try
+        {
+            return body[0] switch
+            {
+                RequestIdentities => [Identities, .. Request(path, body, Identities)],
+                SignRequest => [SignResponse, .. Request(path, body, SignResponse)],
+                _ => [Failure],
+            };
+        }
+        catch (RemoteSessionException) { return [Failure]; }
     }
 
     static byte[] Request(string path, byte[] body, byte expected)

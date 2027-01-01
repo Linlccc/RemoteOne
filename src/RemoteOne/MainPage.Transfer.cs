@@ -7,7 +7,7 @@ namespace RemoteOne;
 /// <summary>导入和导出连接与凭证。</summary>
 public sealed partial class MainPage
 {
-    enum Transfer { None, Export, Import }
+    enum Transfer { None, Export, Import, SshConfig }
 
     const int MinFilePassword = 8;
 
@@ -195,9 +195,16 @@ public sealed partial class MainPage
         int added = 0, linked = 0, skipped = 0;
         Dictionary<Guid, Guid> ids = []; // 文件里的连接最后对应到列表里的哪一条
         HashSet<Guid> isNew = [];
-        foreach (var item in packages.SelectMany(p => p.Connections))
+        List<ConnectionProfile> items = [.. packages.SelectMany(p => p.Connections)];
+        HashSet<ConnectionProfile> visited = new(ReferenceEqualityComparer.Instance);
+        foreach (var item in items) Add(item);
+
+        void Add(ConnectionProfile item)
         {
-            var profile = _credentials.Value.Exists(c => c.Id == item.CredentialId) ? item : item with { CredentialId = null };
+            if (!visited.Add(item)) return;
+            // 同一个地址经不同的 SSH 服务器是不同的电脑，所以先确定跳板机对应到哪一条，再看是不是已有的。它只在同一个文件里找，不会因为碰巧相同就用上本机的其他连接
+            if (items.Find(p => p.Id == item.JumpId) is { } jump) Add(jump);
+            var profile = item with { JumpId = Linked(item.JumpId), CredentialId = _credentials.Value.Exists(c => c.Id == item.CredentialId) ? item.CredentialId : null };
             int same = next.FindIndex(p => IsSameTarget(p, profile));
             if (same < 0)
             {
@@ -205,7 +212,7 @@ public sealed partial class MainPage
                 ids[item.Id] = next[^1].Id;
                 isNew.Add(next[^1].Id);
                 added++;
-                continue;
+                return;
             }
             ids[item.Id] = next[same].Id;
             if (next[same].CredentialId is null && profile.CredentialId is not null)
@@ -215,8 +222,8 @@ public sealed partial class MainPage
             }
             else skipped++;
         }
-        // 跳板机和传文件用的连接也只在同一个文件里找，不会因为碰巧相同就用上本机的其他连接
-        next = [.. next.Select(p => isNew.Contains(p.Id) ? p with { JumpId = Linked(p.JumpId), FilesId = Linked(p.FilesId) } : p)];
+        // 传文件用的连接也只在同一个文件里找
+        next = [.. next.Select(p => isNew.Contains(p.Id) ? p with { FilesId = Linked(p.FilesId) } : p)];
         Guid? Linked(Guid? old) => old is { } known && ids.TryGetValue(known, out var id) ? id : null;
         if (added + linked > 0 && !Store(next)) return;
         CloseTransfer();

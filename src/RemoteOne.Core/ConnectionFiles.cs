@@ -35,8 +35,8 @@ public static class ConnectionFiles
                 throw new RemoteSessionException($"{fileName} 里有不完整的内容");
             return package with
             {
-                // 麦克风和文件是这台电脑的隐私权限，要由用户自己打开
-                Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false, KeyFile = LocalPath(p.KeyFile), Forwards = SafeForwards(p.Forwards) })],
+                // 麦克风、文件和本机的密钥是这台电脑的权限，要由用户自己打开
+                Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false, ForwardAgent = false, KeyFile = LocalPath(p.KeyFile), Forwards = SafeForwards(p.Forwards) })],
                 Credentials = [.. package.Credentials.Select(c => c with { KeyFile = LocalPath(c.KeyFile) })],
             };
         }

@@ -442,6 +442,113 @@ public sealed partial class MainPageTests
         Assert.Empty(_errors);
     }
 
+    [Fact]
+    public void Ssh_config_is_imported_after_choosing()
+    {
+        string ssh = Path.Combine(_directory, "ssh"), key = Path.Combine(ssh, "work");
+        Assert.Null(Find("import-ssh-config")); // 没有配置文件时不显示
+        Directory.CreateDirectory(ssh);
+        File.WriteAllText(key, "");
+        string config = $"""
+            Host gate
+                HostName gate.example.com
+            Host web
+                HostName 10.0.0.5
+                ProxyJump gate
+                LocalForward 8080 127.0.0.1:80
+                ForwardAgent yes
+            Host db
+                HostName 10.0.0.6
+                Port 2222
+                ProxyCommand nc %h %p
+            Host *
+                User dev
+                IdentityFile {key}
+            """;
+        File.WriteAllText(Path.Combine(ssh, "config"), config);
+        Click("nav-credentials");
+        Click("nav-connections");
+        int before = Profiles.Load().Count;
+
+        Click("import-ssh-config");
+        Until(() => Find("config-web") is not null, "列出电脑");
+        Click("config-gate"); // 没勾选，但 web 要用
+        Click("config-share");
+        Screenshot("ssh-config");
+        Click("config-import");
+        Until(() => Find("message") is not null, "导入完成");
+        Assert.Contains("3 个连接、1 份凭证", TextOf(Find("message")!));
+        var stored = Profiles.Load();
+        Assert.Equal(before + 3, stored.Count);
+        ConnectionProfile gate = stored.Single(p => p.Name == "gate"), web = stored.Single(p => p.Name == "web"), db = stored.Single(p => p.Name == "db");
+        Assert.Equal((gate.Id, "10.0.0.5", 22, true), (web.JumpId, web.Host, web.Port, web.ForwardAgent));
+        Assert.Equal(new PortForward(PortForwardKind.Local, 8080, "127.0.0.1", 80), Assert.Single(web.Forwards));
+        Assert.Equal((2222, null), (db.Port, db.JumpId));
+        Assert.NotNull(web.CredentialId);
+        Assert.Equal(web.CredentialId, db.CredentialId);
+        Assert.Equal(web.CredentialId, gate.CredentialId); // 一起带上的跳板机登录方式相同，也合用
+        Assert.Equal(config, File.ReadAllText(Path.Combine(ssh, "config")));
+
+        // 再来一次，都已经有了
+        Click("import-ssh-config");
+        Until(() => Find("config-web") is not null, "再次列出");
+        Click("config-import");
+        Assert.Contains("至少选择一台", TextOf(Find("transfer-error")!));
+        Click("config-all");
+        Click("config-import");
+        Assert.Equal(before + 3, Profiles.Load().Count);
+        Assert.Empty(_errors);
+    }
+
+    [SshdFact]
+    public void Vnc_connects_through_a_saved_ssh_connection()
+    {
+        using var ssh = new LocalSshd();
+        using var vnc = new FakeVncServer { Width = 500, Height = 328 };
+        var gate = SshProfile(ssh, "入口");
+        Import([new() { Name = "桌面", Protocol = RemoteProtocol.Vnc, Host = "127.0.0.1", Port = vnc.Port, JumpId = gate.Id },
+            new() { Name = "另一个网络的桌面", Protocol = RemoteProtocol.Vnc, Host = "127.0.0.1", Port = vnc.Port }, gate]);
+        var stored = Profiles.Load();
+        Assert.Null(stored.Single(p => p.Name == "另一个网络的桌面").JumpId); // 地址一样也是两台
+        Assert.Equal(stored.Single(p => p.Name == "入口").Id, stored.Single(p => p.Name == "桌面").JumpId);
+
+        Click($"profile-{stored.FindIndex(p => p.Name == "桌面")}");
+        ClickInForm("more-options");
+        ClickInForm("gateway");
+        Screenshot("vnc-gateway");
+        _window.TypeKey(PhysicalKey.Escape);
+        Frames();
+        if (Find("save") is not null) Click("save");
+        Assert.Equal(stored.Single(p => p.Name == "入口").Id, Profiles.Load().Single(p => p.Name == "桌面").JumpId);
+
+        Click($"profile-connect-{stored.FindIndex(p => p.Name == "桌面")}");
+        Until(() => Find("cert-trust") is not null, "询问 SSH 指纹");
+        Click("cert-trust");
+        Until(() => vnc.UpdateRequests.Count > 0, "客户端请求画面");
+        Click("disconnect");
+        Until(() => Find("nav-connections") is not null, "返回主页");
+        Assert.Empty(_errors);
+    }
+
+    [Fact]
+    public void Agent_forwarding_is_off_until_chosen()
+    {
+        Click("new-profile");
+        Click("protocol-ssh");
+        Fill("host", "server");
+        ClickInForm("more-options");
+        ClickInForm("forward-agent");
+        Screenshot("ssh-agent-option");
+        Click("save");
+        var saved = Profiles.Load().Single(p => p.Host == "server");
+        Assert.True(saved.ForwardAgent);
+        Assert.False(new ConnectionProfile().ForwardAgent);
+        // 别人给的文件不能自己打开
+        var read = ConnectionFiles.Read("a.json", ConnectionFiles.ToJson(new ExportPackage { Connections = [saved] }), null);
+        Assert.False(Assert.Single(read.Connections).ForwardAgent);
+        Assert.Empty(_errors);
+    }
+
     [SshdFact]
     public void Files_dropped_on_a_vnc_screen_go_through_the_linked_ssh_connection()
     {
