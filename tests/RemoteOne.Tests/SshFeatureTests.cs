@@ -303,6 +303,31 @@ public sealed class SshFeatureTests : IDisposable
     }
 
     [SshdFact]
+    public async Task Refreshing_does_not_undo_a_folder_change()
+    {
+        using var server = new LocalSshd();
+        Directory.CreateDirectory(server.PathOf("sub"));
+        var session = new SshSession(Target(server), _identity);
+        await Start(session);
+        using var browser = new FileBrowser(session.OpenFilesAsync, action => action());
+        browser.Open(server.PathOf("sub"));
+        await Idle();
+        string sub = browser.Path;
+        Assert.EndsWith("/sub", sub);
+
+        browser.Up();
+        browser.Refresh(); // 例如上传刚好在这时结束
+        await Idle();
+        Assert.Equal(SshFiles.Parent(sub), browser.Path);
+
+        async Task Idle()
+        {
+            for (var watch = Stopwatch.StartNew(); browser.IsBusy; await Task.Delay(10))
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), "文件夹没有打开");
+        }
+    }
+
+    [SshdFact]
     public async Task Moves_copies_and_streams_files()
     {
         using LocalSshd server = new(), other = new();
