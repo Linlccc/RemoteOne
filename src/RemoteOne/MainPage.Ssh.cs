@@ -14,6 +14,7 @@ public sealed partial class MainPage
     // ---------------------------------------------------------------- 关联的 SSH 连接：跳板机，以及给画面会话传文件的
 
     readonly State<Guid?> _jumpId = new(null), _filesId = new(null);
+    readonly State<bool> _forwardAgent = new(false);
 
     /// <summary>可以关联的：列表里其他的 SSH 连接。</summary>
     List<ConnectionProfile> SshHosts => [.. _profiles.Value.Where(p => p.Protocol == RemoteProtocol.Ssh && p.Id != _editingId.Value)];
@@ -31,7 +32,7 @@ public sealed partial class MainPage
     }
 
     SshTarget? ResolveJump(ConnectionProfile profile, params Guid[] visited) =>
-        profile is { Protocol: RemoteProtocol.Ssh, JumpId: { } id } ? ResolveLink(id, "跳板机", [.. visited, profile.Id]) : null;
+        profile.JumpId is { } id ? ResolveLink(id, profile.Protocol == RemoteProtocol.Ssh ? "跳板机" : "SSH 连接", [.. visited, profile.Id]) : null;
 
     /// <summary>关联的连接用它自己保存的登录方式，连接时没有机会再问，缺什么要先说清楚。</summary>
     SshTarget ResolveLink(Guid id, string role, params Guid[] visited)
@@ -73,6 +74,7 @@ public sealed partial class MainPage
     void EditSsh(ConnectionProfile profile)
     {
         (_jumpId.Value, _filesId.Value) = (profile.JumpId, profile.FilesId);
+        _forwardAgent.Value = profile.ForwardAgent;
         _forwards.Value = profile.Forwards ?? [];
         _forwardKind.Value = PortForwardKind.Local;
         _forwardListen.Value = _forwardTarget.Value = "";

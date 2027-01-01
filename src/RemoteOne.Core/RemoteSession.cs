@@ -1,4 +1,5 @@
 using System.Net.Sockets;
+using RemoteOne.Core.Ssh;
 
 namespace RemoteOne.Core;
 
@@ -45,6 +46,9 @@ public enum RemoteButtons { None = 0, Left = 1, Right = 2, Middle = 4, X1 = 8, X
 /// <param name="Key">逻辑键，W3C <c>KeyboardEvent.key</c> 拼写（如 <c>a</c>、<c>Enter</c>）。</param>
 public readonly record struct KeyInput(string Code, string Key, bool Down);
 
+/// <param name="Identity">用来核对这台 SSH 服务器的指纹。</param>
+public sealed record SshGateway(SshTarget Target, ServerIdentity Identity);
+
 /// <summary>一次远程会话。画面类的协议见 <see cref="DesktopSession"/>，命令行见 <see cref="TerminalSession"/>。</summary>
 public abstract class RemoteSession
 {
@@ -52,7 +56,17 @@ public abstract class RemoteSession
 
     public event Action<SessionEvent>? EventRaised;
 
-    protected virtual void Raise(SessionEvent e) => EventRaised?.Invoke(e);
+    /// <summary>先登录这台 SSH 服务器，再由它去连目标；null 表示直接连。用于画面会话，命令行有自己的跳板机。</summary>
+    public SshGateway? Gateway { get; init; }
+
+    SshTunnel? _tunnel;
+    volatile bool _wasConnected;
+
+    protected virtual void Raise(SessionEvent e)
+    {
+        if (e is SessionConnected) _wasConnected = true;
+        EventRaised?.Invoke(e);
+    }
 
     /// <summary>连接并一直运行到会话结束。正常断开时返回，失败时抛 <see cref="RemoteSessionException"/>。</summary>
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -63,17 +77,39 @@ public abstract class RemoteSession
             await Task.Run(() => RunCoreAsync(cancellationToken), cancellationToken);
         }
         catch (Exception) when (cancellationToken.IsCancellationRequested) { }
+        // SSH 服务器连不上目标时，这边只看到连接一打开就断了
+        catch (Exception e) when (_tunnel is not null && !_wasConnected && e is IOException or SocketException or RemoteSessionException { IsNetworkFailure: true, InnerException: not OperationCanceledException })
+        {
+            string? reason = null;
+            try { reason = await _tunnel!.FindErrorAsync(cancellationToken); }
+            catch (OperationCanceledException) { return; }
+            if (reason is null && e is RemoteSessionException) throw;
+            throw new RemoteSessionException($"SSH 服务器 {Gateway!.Target.Host} 连不上目标：" + (reason ?? e.Message), e) { IsNetworkFailure = true };
+        }
+        // 目标没有开机时，SSH 服务器那边要等很久才有结果，这边先到了时限
+        catch (RemoteSessionException e) when (_tunnel is not null && !_wasConnected && e.InnerException is OperationCanceledException)
+        {
+            throw new RemoteSessionException($"经 SSH 服务器 {Gateway!.Target.Host} 连接时，目标一直没有回应。它可能没有开机，或地址和端口不对", e) { IsNetworkFailure = e.IsNetworkFailure };
+        }
         catch (EndOfStreamException e) { throw new RemoteSessionException("远端关闭了连接", e) { IsNetworkFailure = true }; }
         catch (Exception e) when (e is IOException or SocketException)
         {
             throw new RemoteSessionException("网络错误：" + e.Message, e) { IsNetworkFailure = true };
         }
+        finally { if (_tunnel is { } tunnel) await Task.Run(tunnel.Dispose, CancellationToken.None); } // 关闭要等一小会儿，不占用界面线程
     }
 
     protected abstract Task RunCoreAsync(CancellationToken cancellationToken);
 
-    protected static async Task<TcpClient> ConnectTcpAsync(string host, int port, CancellationToken cancellationToken)
+    protected async Task<TcpClient> ConnectTcpAsync(string host, int port, CancellationToken cancellationToken)
     {
+        if (Gateway is not null)
+        {
+            // 换一种方式重连时还用同一个通道；RDP 换到另一台电脑时，目标也还是这一台
+            _tunnel ??= await SshTunnel.OpenAsync(Gateway.Target, "SSH 服务器", host, port, Gateway.Identity, cancellationToken);
+            _tunnel.ForgetError();
+            (host, port) = ("127.0.0.1", _tunnel.Port);
+        }
         var client = new TcpClient { NoDelay = true };
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(ConnectTimeout);

@@ -32,7 +32,7 @@ internal sealed class LocalSshd : IDisposable
     public string Fingerprint { get; }
 
     /// <param name="setsLanguage">false 时像 macOS 自带的那样，登录后没有语言设置，但接受客户端传来的。</param>
-    public LocalSshd(bool setsLanguage = true)
+    public LocalSshd(bool setsLanguage = true, bool allowsAgent = true)
     {
         NewKey("host", "ed25519");
         foreach (var (name, type) in new[] { ("ed25519", "ed25519"), ("rsa", "rsa"), ("ecdsa", "ecdsa") }) NewKey(name, type);
@@ -65,6 +65,7 @@ internal sealed class LocalSshd : IDisposable
             StrictModes no
             PidFile none
             AcceptEnv LANG LC_*
+            AllowAgentForwarding {(allowsAgent ? "yes" : "no")}
             ForceCommand {PathOf("shell.sh")}
             Subsystem sftp {(OperatingSystem.IsMacOS() ? "/usr/libexec/sftp-server" : "/usr/lib/openssh/sftp-server")}
             """);
@@ -90,9 +91,11 @@ internal sealed class LocalSshd : IDisposable
             level = [.. level.SelectMany(Children)];
         }
         Run("kill", ["-KILL", .. all]);
-
-        static List<string> Children(string parent) => [.. Run("pgrep", "-P", parent).Split('\n', StringSplitOptions.RemoveEmptyEntries)];
     }
+
+    public int ConnectionCount => Children(_process.Id.ToString()).Count;
+
+    static List<string> Children(string parent) => [.. Run("pgrep", "-P", parent).Split('\n', StringSplitOptions.RemoveEmptyEntries)];
 
     public void Dispose()
     {

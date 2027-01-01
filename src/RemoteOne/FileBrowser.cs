@@ -58,6 +58,7 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
     readonly CancellationTokenSource _stop = new();
     SshFiles? _files;
     int _request;
+    string? _opening; // 正在打开、还没列出来的文件夹
     List<Action> _whenReady = []; // 还没连上时拖进来的，连上后再处理
 
     public string Path => _path.Value;
@@ -112,13 +113,17 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
 
     public void Up() => Go(SshFiles.Parent(Path));
 
-    public void Refresh() => Go(Path);
+    public void Refresh() => Go(Latest);
+
+    /// <summary>用户最后要看的文件夹。自动刷新要用它，用 Path 会盖掉刚点的、还没打开的那个。</summary>
+    string Latest => _opening ?? Path;
 
     /// <summary>读不到时留在原来的目录。</summary>
     async Task<bool> Show(string path)
     {
         if (_files is null || path.Length == 0) return false;
         int request = ++_request;
+        _opening = path;
         _isBusy.Value = true;
         try
         {
@@ -134,7 +139,7 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
             if (request == _request && !_stop.IsCancellationRequested) Error = $"打不开 {path}：{e.Message}";
             return false;
         }
-        finally { if (request == _request) _isBusy.Value = false; }
+        finally { if (request == _request) (_opening, _isBusy.Value) = (null, false); }
     }
 
     /// <param name="add">按着 Ctrl 或 Command：在已有的选择上增减。</param>
@@ -170,7 +175,7 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
         try { await action(_files); }
         catch (Exception e) { error = $"{failure}：{e.Message}"; }
         if (_stop.IsCancellationRequested) return false;
-        await Show(Path); // 失败时也可能已经改了一部分
+        await Show(Latest); // 失败时也可能已经改了一部分
         if (error.Length > 0) Error = error;
         return error.Length == 0;
     }
@@ -425,7 +430,7 @@ public sealed class FileBrowser(Func<CancellationToken, Task<SshFiles>> connect,
         catch (Exception e) { (failed, result) = (true, e.Message); }
         finally { if (entered) _queue.Release(); }
         (transfer.Done, transfer.Result, transfer.IsFailed, transfer.IsFinished) = (Volatile.Read(ref done), result, failed, true);
-        if (refresh is not null && refresh == Path && !_stop.IsCancellationRequested) Refresh();
+        if (refresh is not null && refresh == Latest && !_stop.IsCancellationRequested) Refresh();
         return !failed;
     }
 

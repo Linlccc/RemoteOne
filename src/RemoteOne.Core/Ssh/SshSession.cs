@@ -8,7 +8,8 @@ namespace RemoteOne.Core.Ssh;
 
 /// <summary>SSH 命令行，基于 SSH.NET。</summary>
 /// <param name="forwards">登录后打开的端口转发；打不开的只在终端里说明，不影响使用。</param>
-public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadOnlyList<PortForward>? forwards = null) : TerminalSession
+/// <param name="forwardAgent">让服务器上的程序使用本机 ssh-agent 里的密钥；打不开时同样只说明。</param>
+public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadOnlyList<PortForward>? forwards = null, bool forwardAgent = false) : TerminalSession
 {
     internal static readonly TimeSpan KeepAlive = TimeSpan.FromSeconds(15);
     static readonly TimeSpan DirectoryTimeout = TimeSpan.FromSeconds(3);
@@ -58,9 +59,14 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
 
         StartForwards(client, ct);
         _characterType = await SshShell.FindCharacterTypeAsync(client, ct);
+        using var agent = StartAgent(client, ct);
         (int columns, int rows) = Size();
         ShellStream shell;
-        try { shell = SshShell.Open(client, (uint)columns, (uint)rows, 64 * 1024, _characterType); }
+        try
+        {
+            shell = SshShell.Open(client, (uint)columns, (uint)rows, 64 * 1024, _characterType, agent, out bool forwardsAgent);
+            if (agent is not null && !forwardsAgent) ShowAgentError("服务器不允许", ct);
+        }
         catch (SshException e) { throw new RemoteSessionException("服务器没有打开命令行：" + e.Message, e) { IsNetworkFailure = !client.IsConnected }; }
         using (shell)
         // 让阻塞着的读写返回。Dispose 会等服务器一小会儿，不能占用发出取消的界面线程
@@ -154,6 +160,19 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
     }
 
     void Show(string text, CancellationToken ct) => _ = ReceiveAsync(Encoding.UTF8.GetBytes(text.ReplaceLineEndings("\r\n")), ct);
+
+    void ShowAgentError(string reason, CancellationToken ct) => Show($"\e[33m代理转发没有打开：{reason}\e[0m\n", ct);
+
+    SshAgentForwarding? StartAgent(SshClient client, CancellationToken ct)
+    {
+        if (!forwardAgent) return null;
+        try { return SshAgentForwarding.Start(client, SshAgent.PathOf(target.Credentials.KeyFile)); }
+        catch (RemoteSessionException e)
+        {
+            ShowAgentError(e.Message, ct);
+            return null;
+        }
+    }
 
     void StartForwards(SshClient client, CancellationToken ct)
     {

@@ -116,6 +116,63 @@ public sealed class SshFeatureTests : IDisposable
         }
     }
 
+    [SshdFact]
+    public async Task Programs_on_the_server_can_use_the_forwarded_agent()
+    {
+        using LocalSshd server = new(), next = new();
+        string socket = Path.Combine(_directory, "agent");
+        using var agent = Process.Start(new ProcessStartInfo("ssh-agent", ["-D", "-a", socket]) { RedirectStandardOutput = true })!;
+        try
+        {
+            while (!File.Exists(socket)) await Task.Delay(20);
+            foreach (string key in new[] { "ed25519", "rsa" })
+                using (var add = Process.Start(new ProcessStartInfo("ssh-add", ["-q", next.PathOf(key)]) { Environment = { ["SSH_AUTH_SOCK"] = socket } })!) add.WaitForExit();
+            File.AppendAllText(server.PathOf("authorized"), File.ReadAllText(next.PathOf("ed25519.pub")));
+
+            var session = new SshSession(Target(server, keyFile: SshAgent.KeyFile + ":" + socket), _identity, forwardAgent: true);
+            var run = await Start(session);
+            Assert.DoesNotContain("代理转发没有打开", _output.ToString());
+            await Run("ssh-add -l | grep -c SHA256; echo lis'ted'", "listed", "2\r\n");
+            // 从这台再登录下一台，用的是本机的密钥
+            await Run($"ssh -F none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {next.Port} {Environment.UserName}@127.0.0.1 'echo from-ne\"\"xt'", "from-next", "");
+            await Run("ssh-add -D; echo ref'used'", "refused", "");
+            await Run("ssh-add -l | grep -c SHA256; echo st'ill'", "still", "2\r\n"); // 服务器删不掉本机的密钥
+            session.Write("exit\r"u8.ToArray());
+            await run.WaitAsync(TimeSpan.FromSeconds(10));
+
+            // 没要求转发时，服务器上用不了
+            _output.Clear();
+            session = new SshSession(Target(server, keyFile: SshAgent.KeyFile + ":" + socket), _identity);
+            run = await Start(session);
+            await Run("echo \"[$SSH_AUTH_SOCK]\"; echo do'ne'", "done", "[]");
+
+            async Task Run(string command, string end, string expected)
+            {
+                _output.Clear();
+                session.Write(Encoding.UTF8.GetBytes(command + "\r"));
+                await Until(session, run, end);
+                Assert.Contains(expected, _output.ToString());
+            }
+        }
+        finally { agent.Kill(); }
+    }
+
+    [SshdFact]
+    public async Task Says_why_the_agent_is_not_forwarded()
+    {
+        using var server = new LocalSshd(allowsAgent: false);
+        string socket = Path.Combine(_directory, "agent");
+        using var agent = Process.Start(new ProcessStartInfo("ssh-agent", ["-D", "-a", socket]) { RedirectStandardOutput = true })!;
+        try
+        {
+            while (!File.Exists(socket)) await Task.Delay(20);
+            using (var add = Process.Start(new ProcessStartInfo("ssh-add", ["-q", server.PathOf("ed25519")]) { Environment = { ["SSH_AUTH_SOCK"] = socket } })!) add.WaitForExit();
+            await Start(new SshSession(Target(server, keyFile: SshAgent.KeyFile + ":" + socket), _identity, forwardAgent: true));
+            Assert.Contains("代理转发没有打开：服务器不允许", _output.ToString());
+        }
+        finally { agent.Kill(); }
+    }
+
     // ---------------------------------------------------------------- 端口转发
 
     static int FreePort()
@@ -243,6 +300,31 @@ public sealed class SshFeatureTests : IDisposable
         Assert.Empty(await files.ListAsync(remote));
         Assert.True(File.Exists(Path.Combine(outside, "keep")));
         Assert.Contains("不存在", (await Assert.ThrowsAsync<RemoteSessionException>(() => files.ListAsync(remote + "/none"))).Message);
+    }
+
+    [SshdFact]
+    public async Task Refreshing_does_not_undo_a_folder_change()
+    {
+        using var server = new LocalSshd();
+        Directory.CreateDirectory(server.PathOf("sub"));
+        var session = new SshSession(Target(server), _identity);
+        await Start(session);
+        using var browser = new FileBrowser(session.OpenFilesAsync, action => action());
+        browser.Open(server.PathOf("sub"));
+        await Idle();
+        string sub = browser.Path;
+        Assert.EndsWith("/sub", sub);
+
+        browser.Up();
+        browser.Refresh(); // 例如上传刚好在这时结束
+        await Idle();
+        Assert.Equal(SshFiles.Parent(sub), browser.Path);
+
+        async Task Idle()
+        {
+            for (var watch = Stopwatch.StartNew(); browser.IsBusy; await Task.Delay(10))
+                Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), "文件夹没有打开");
+        }
     }
 
     [SshdFact]
