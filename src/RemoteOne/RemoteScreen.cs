@@ -1,5 +1,6 @@
 using AwAUI;
 using AwAUI.Graphics;
+using AwAUI.Imaging;
 using AwAUI.Platform;
 using AwAUI.Threading;
 using AwAUI.UI;
@@ -30,13 +31,17 @@ public sealed partial class RemoteScreen : Component
     readonly bool _viewOnly;
     readonly Action<RemoteScreen>? _mounted;
     readonly Func<bool>? _takesFocus;
+    readonly State<bool>? _actualSize;
+    Point _pan = new(0.5f, 0.5f); // 放不下时看哪一块，按比例
 
     /// <param name="viewOnly">只显示画面，不发送鼠标和键盘。</param>
     /// <param name="commandAsControl">在 Mac 上把 Command 当作 Ctrl 发送。</param>
     /// <param name="mounted">画面真正显示时调用，把实例交给父组件。</param>
+    /// <param name="actualSize">按原始大小显示，放不下时随鼠标移动。</param>
     /// <param name="takesFocus">出现时要不要拿键盘焦点；分屏时只有一个可以。</param>
-    public RemoteScreen(DesktopSession session, bool viewOnly = false, bool commandAsControl = false, Action<RemoteScreen>? mounted = null, Func<bool>? takesFocus = null)
+    public RemoteScreen(DesktopSession session, bool viewOnly = false, bool commandAsControl = false, Action<RemoteScreen>? mounted = null, Func<bool>? takesFocus = null, State<bool>? actualSize = null)
     {
+        _actualSize = actualSize;
         _mounted = mounted;
         _takesFocus = takesFocus;
         Session = session;
@@ -54,7 +59,13 @@ public sealed partial class RemoteScreen : Component
 
     public DesktopSession Session { get; }
 
-    protected override Node Build() => new DrawingSurface(Paint)
+    protected override Node Build()
+    {
+        if (_actualSize?.Value is not null) Repaint(); // 切换缩放方式时要重画
+        return CreateSurface();
+    }
+
+    DrawingSurface CreateSurface() => new(Paint)
     {
         Ref = _surface,
         TabIndex = 0,
@@ -173,7 +184,7 @@ public sealed partial class RemoteScreen : Component
         _dispatcher?.Post(() => // 排在框架处理完这次鼠标事件之后
         {
             if (!OperatingSystem.IsMacOS() || _cursorImage is not { } image || _pointer is null || _frame is null || _surface.Current is not { } element) return;
-            float scale = Fit(element.GetBoundingClientRect(), _frame, (float)(Root?.Host?.EffectiveRenderScale ?? 1)).Width / _frame.Width;
+            float scale = Place(element.GetBoundingClientRect(), _frame, (float)(Root?.Host?.EffectiveRenderScale ?? 1)).Width / _frame.Width;
             if (scale <= 0) return;
             if (_systemCursor?.Matches(image, scale) != true)
             {
@@ -201,13 +212,39 @@ public sealed partial class RemoteScreen : Component
         return new Rect(x, y, w, h);
     }
 
+    /// <summary>画面放在哪里。原始大小放不下时，鼠标在哪一边就露出哪一边。</summary>
+    Rect Place(Rect box, Bitmap frame, float deviceScale)
+    {
+        if (_actualSize?.Value != true) return Fit(box, frame, deviceScale);
+        float w = frame.Width / deviceScale, h = frame.Height / deviceScale;
+        return new Rect(Offset(box.X, box.Width, w, _pan.X), Offset(box.Y, box.Height, h, _pan.Y), w, h);
+
+        float Offset(float start, float room, float size, float pan) =>
+            MathF.Round((start + (room - size) * (size <= room ? 0.5f : pan)) * deviceScale) / deviceScale;
+    }
+
+    /// <summary>鼠标位置决定露出哪一块；最外面一圈就已经到头，不用贴着边。</summary>
+    void Pan(Point position)
+    {
+        if (_actualSize?.Value != true || _surface.Current is not { } element) return;
+        const float Margin = 0.05f;
+        var box = element.GetBoundingClientRect();
+        if (box.Width <= 0 || box.Height <= 0) return;
+        var next = new Point(Part((position.X - box.X) / box.Width), Part((position.Y - box.Y) / box.Height));
+        if (next == _pan) return;
+        _pan = next;
+        Repaint();
+
+        static float Part(float value) => Math.Clamp((value - Margin) / (1 - 2 * Margin), 0, 1);
+    }
+
     void Paint(DrawingSurfacePaintContext context)
     {
         var dc = context.DrawingContext;
         dc.FillRect(context.ContentBox, Color.Black);
         if (_frame is null || context.ContentBox.Width <= 0 || context.ContentBox.Height <= 0) return;
 
-        var target = Fit(context.ContentBox, _frame, context.Scale);
+        var target = Place(context.ContentBox, _frame, context.Scale);
         // 整数倍放大时用最近邻，文字边缘保持锐利
         float ratio = target.Width / _frame.Width * context.Scale;
         bool crisp = ratio >= 1 && Math.Abs(ratio - MathF.Round(ratio)) < 0.001f;
@@ -225,6 +262,23 @@ public sealed partial class RemoteScreen : Component
     }
 
     // ---------------------------------------------------------------- 输入
+
+    /// <summary>当前画面的一份副本，PNG 格式；还没有画面时返回 null。</summary>
+    public Task<byte[]?> CaptureAsync()
+    {
+        var source = Session.Framebuffer;
+        return Task.Run(() =>
+        {
+            byte[] pixels;
+            int width, height;
+            lock (source.Gate) (pixels, width, height) = ([.. source.Pixels], source.Width, source.Height);
+            if (width == 0) return null;
+            using var bitmap = new Bitmap(new PixelSize(width, height), source.Order == PixelOrder.Bgra ? PixelFormat.Bgra8888 : PixelFormat.Rgba8888);
+            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255; // 协议里这个字节没有意义
+            for (int y = 0; y < height; y++) pixels.AsSpan(y * width * 4, width * 4).CopyTo(bitmap.GetRow(y));
+            return PngCodec.Encode(bitmap);
+        });
+    }
 
     /// <summary>点一下这个位置，让那里的窗口成为当前窗口，再按 Ctrl+V。</summary>
     public void PasteAt(Point position)
@@ -244,7 +298,7 @@ public sealed partial class RemoteScreen : Component
     (int X, int Y)? ToRemote(Point position)
     {
         if (_frame is null || _surface.Current is not { } element) return null;
-        var target = Fit(element.GetBoundingClientRect(), _frame, (float)(Root?.Host?.EffectiveRenderScale ?? 1));
+        var target = Place(element.GetBoundingClientRect(), _frame, (float)(Root?.Host?.EffectiveRenderScale ?? 1));
         if (target.Width <= 0 || target.Height <= 0) return null;
         return ((int)Math.Clamp((position.X - target.X) * _frame.Width / target.Width, 0, _frame.Width - 1),
             (int)Math.Clamp((position.Y - target.Y) * _frame.Height / target.Height, 0, _frame.Height - 1));
@@ -254,6 +308,7 @@ public sealed partial class RemoteScreen : Component
     {
         _pointer = e.Position;
         _buttons = e.Buttons;
+        Pan(e.Position);
         // 两边的按钮标志位定义相同
         if (!_viewOnly && ToRemote(e.Position) is var (x, y)) Session.SendPointer(x, y, (RemoteButtons)e.Buttons);
         if (_cursor is not null) Repaint();

@@ -94,7 +94,7 @@ public sealed partial class MainPage
     async void ExportRdp()
     {
         if (ReadForm() is not { } profile) return;
-        string name = string.Concat(profile.DisplayName.Select(c => Path.GetInvalidFileNameChars().Contains(c) || c is '/' or ':' ? '_' : c));
+        string name = FileName(profile.DisplayName);
         try { await SaveFileAsync(name + ".rdp", "rdp", () => ConnectionFiles.ToRdp(profile), "，不含密码"); }
         catch (Exception e) { (_error.Value, _message.Value) = ("导出失败：" + e.Message, ""); }
     }

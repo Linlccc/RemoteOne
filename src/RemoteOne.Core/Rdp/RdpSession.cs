@@ -1,7 +1,6 @@
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
-using System.Threading.Channels;
 using Devolutions.IronRdp;
 using IronPixelFormat = Devolutions.IronRdp.PixelFormat;
 
@@ -19,16 +18,20 @@ public sealed class RdpSession(
     const string EndedByServer = "initiated by an administrative tool on the server";
     const int MaxRedirections = 5;
 
-    static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5);
+    static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400), ClipboardTimeoutInterval = TimeSpan.FromSeconds(5),
+        FolderInterval = TimeSpan.FromMilliseconds(50),
+        AudioPermissionWait = TimeSpan.FromSeconds(1); // 已经答复过时，打开声音组件也要一点时间
 
     readonly bool _fixedSize = profile is { DesktopWidth: > 0, DesktopHeight: > 0 };
     DirectDvcEventQueue _channelEvents = null!; // 每次连接新建
     (uint ChannelId, ulong EndpointId, long MaxArea)? _displayChannel;
-    DisplayLayout? _wantedLayout;
+    // 固定尺寸时只有缩放比例要另外告诉服务器，其余在连接时已经说过
+    DisplayLayout? _wantedLayout = profile is { DesktopWidth: > 0, DesktopHeight: > 0, DesktopScale: > 0 }
+        ? DisplayLayout.Create(profile.DesktopWidth, profile.DesktopHeight, profile.DesktopScale / 100f) : null;
     DisplayLayout _appliedLayout = profile is { DesktopWidth: > 0, DesktopHeight: > 0 }
         ? DisplayLayout.Create(profile.DesktopWidth, profile.DesktopHeight, scale: 1)
         : DisplayLayout.Create(width, height, scale: 1);
-    readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
+    readonly OutgoingQueue _outgoing = new();
     readonly SemaphoreSlim _writeLock = new(1, 1);
     readonly Lock _stageLock = new(), _inputLock = new();
     ushort _userChannel;
@@ -40,10 +43,13 @@ public sealed class RdpSession(
     DecodedImage? _image;
     RemoteButtons _buttons;
     CancellationTokenSource? _resizeDelay;
-    bool _connected, _wantsGraphics; // 服务器只肯用图形管线传画面时才用它
+    bool _connected;
+    // 先按最省流量的方式连接，服务器不接受时再退一步
+    bool _usesGraphics = true, _usesHighColor = profile.Quality == PictureQuality.Fast;
     GraphicsPipeline? _graphics;
     readonly List<byte[]> _graphicsReplies = [];
     (uint ChannelId, ulong EndpointId) _graphicsChannel;
+    bool _isSilent; // 用户还没答复声音权限，这次连接不带声音
 
     /// <summary>服务器让我们重新连接时给的信息：GNOME 的“远程登录”在登录前后由不同的进程接待。</summary>
     sealed record Redirection(byte[] Token, Credentials Credentials);
@@ -65,20 +71,21 @@ public sealed class RdpSession(
                     await RunSessionAsync(redirection, cancellationToken);
                     return;
                 }
-                catch (IronRdpException e) when (!_wantsGraphics && !_connected && e.Message.Contains(ServerDisconnected))
+                catch (IronRdpException e) when (!_connected && e.Message.Contains(ServerDisconnected) && (_usesHighColor || _usesGraphics))
                 {
-                    // GNOME 的远程桌面在客户端没有声明图形管线时直接断开，不说原因。声明后再连一次
-                    _wantsGraphics = true;
+                    // GNOME 的远程桌面不接受 16 位色，直接断开，不说原因。其他服务器也可能不喜欢图形管线
+                    if (_usesHighColor) _usesHighColor = false;
+                    else _usesGraphics = false;
                 }
+                catch (RemoteSessionException e) when (_usesGraphics && e.IsUnsupportedGraphics) { _usesGraphics = false; }
                 catch (RedirectedException e) when (++redirections <= MaxRedirections) { redirection = e.Target; }
             }
         }
         catch (RedirectedException e) { throw new RemoteSessionException("服务器一直要求重新连接，已停止", e); }
         catch (IronRdpException e) when (e.Message.Contains(EndedByServer))
         {
-            // GNOME 在客户端连上之后才申请共享桌面，锁屏时会被拒绝；中途锁屏也会断开
-            throw new RemoteSessionException(_wantsGraphics
-                ? "对方拒绝共享桌面。GNOME 桌面（如 Ubuntu）锁屏时不能远程连接，请先在那台电脑上解锁屏幕" : "对方的管理员断开了这次连接", e);
+            // GNOME 在客户端连上之后才申请共享桌面，锁屏时会被拒绝；中途锁屏也会断开。和管理员主动断开时的原因一样，分不出来
+            throw new RemoteSessionException("对方断开了这次连接。如果是 GNOME 桌面（如 Ubuntu），锁屏时不能远程连接，请先在那台电脑上解锁屏幕；否则是对方的管理员断开的", e);
         }
         catch (IronRdpException e) when (e.Message.Contains(ServerDisconnected))
         {
@@ -100,25 +107,27 @@ public sealed class RdpSession(
     {
         // 重新连接时不能留着上一次的状态
         _channelEvents = DirectDvcEventQueue.New(64);
-        _graphics = _wantsGraphics ? new(Framebuffer) : null;
+        _graphics = _usesGraphics ? new(Framebuffer) : null;
         _graphicsReplies.Clear();
+        Metrics.SetEncoding("");
         (_displayChannel, _clipboardChannel, _clipboardStarted) = (null, null, false);
-        while (_outgoing.Reader.TryRead(out _)) { }
+        _outgoing.Clear();
 
         using var client = await ConnectTcpAsync(profile.Host, profile.Port, ct);
         using var closeOnCancel = ct.Register(client.Dispose);
         var (result, framed) = await ConnectAsync(client, redirection, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task writer = Task.CompletedTask, clipboardPump = Task.CompletedTask;
+        Task writer = Task.CompletedTask, clipboardPump = Task.CompletedTask, folderPump = Task.CompletedTask;
         try
         {
             ResetImage(result.DesktopSize);
             _userChannel = result.UserChannelId;
             _stage = ActiveStage.New(result);
             _ready = _connected = true;
-            Raise(new SessionConnected(profile.Host));
+            Raise(new SessionConnected(profile.Host, _isSilent));
             writer = WriteLoopAsync(framed, stop.Token);
             if (clipboard is not null) clipboardPump = ClipboardLoopAsync(clipboard, stop.Token);
+            if (SharesFolder) folderPump = FolderLoopAsync(stop.Token);
             var reader = ReadLoopAsync(framed, stop.Token);
             await await Task.WhenAny(reader, writer);
         }
@@ -126,7 +135,7 @@ public sealed class RdpSession(
         {
             _ready = false;
             await stop.CancelAsync();
-            await Task.WhenAll(writer, clipboardPump).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(writer, clipboardPump, folderPump).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             lock (_stageLock)
             {
                 _stage?.Dispose();
@@ -147,7 +156,8 @@ public sealed class RdpSession(
         var connector = ClientConnector.New(BuildConfig(login), client.Client.LocalEndPoint!.ToString()!);
         connector.WithDynamicChannelDirect(DisplayChannelConfig());
         if (clipboard is not null) connector.AttachStaticCliprdr(clipboard.BuildChannel());
-        if (profile.PlayAudio || profile.UseMicrophone)
+        _isSilent = UsesAudio && !await CanOpenAudioAsync(ct);
+        if (UsesAudio && !_isSilent)
         {
             // 通道由连接持有，会话释放时停止播放和录音
             using var audio = NativeAudio.New(playback: profile.PlayAudio, capture: profile.UseMicrophone, "", "", 0);
@@ -176,7 +186,7 @@ public sealed class RdpSession(
             }
         }
 
-        var (tls, publicKey) = await identity.AuthenticateAsync(client.GetStream(), profile.Host, profile.Port, ConnectTimeout, ct);
+        var (tls, publicKey) = await identity.AuthenticateAsync(new MeteredStream(client.GetStream(), Metrics), profile.Host, profile.Port, ConnectTimeout, ct);
         connector.MarkSecurityUpgradeAsDone();
         var framed = new Framed<SslStream>(tls);
         if (connector.ShouldPerformCredssp()) await AuthenticateAsync(connector, framed, publicKey, buffer, ct);
@@ -186,6 +196,7 @@ public sealed class RdpSession(
         {
             if (await StepAsync(connector, buffer, framed, ct) is not { } message) continue;
             if (!declared) declared = ConnectRequest.AddGraphicsPipeline(message);
+            if (_usesHighColor) ConnectRequest.UseHighColor(message);
             await framed.Write(message);
         }
         using var state = connector.ConsumeAndCastToClientConnectorState();
@@ -195,6 +206,17 @@ public sealed class RdpSession(
             ClientConnectorStateType.Redirected => throw Redirect(state.GetRedirectedResult()),
             _ => throw new RemoteSessionException("RDP 连接失败"),
         };
+    }
+
+    bool UsesAudio => profile.PlayAudio || profile.UseMicrophone;
+
+    /// <summary>只有 macOS 会问权限。没有答复就不带声音先连上：声音通道一直没人理，有的服务器（如 GNOME）会停掉画面。</summary>
+    static async Task<bool> CanOpenAudioAsync(CancellationToken ct)
+    {
+        if (!OperatingSystem.IsMacOS()) return true;
+        try { await MacAudioPermission.AskAsync().WaitAsync(AudioPermissionWait, ct); }
+        catch (TimeoutException) { return false; }
+        return true;
     }
 
     /// <summary>和 <c>Connection.SingleSequenceStep</c> 一样走一步，但要发的报文交给调用方。</summary>
@@ -240,10 +262,36 @@ public sealed class RdpSession(
         builder.Autologon = true; // 没有 NLA 时也直接用填好的密码登录，不用在远端再输一遍
         builder.ClientName = "RemoteOne";
         builder.ClientDir = "C:\\";
-        builder.PerformanceFlags = profile.LowBandwidth ? PlainDesktop() : PerformanceFlags.NewDefault();
+        builder.PerformanceFlags = profile.LowBandwidth ? PlainDesktop() : profile.FullEffects ? FullDesktop() : PerformanceFlags.NewDefault();
+        builder.AudioPlaybackMode = profile.PlayAudio ? AudioPlaybackMode.Client : profile.PlayAudioRemotely ? AudioPlaybackMode.Server : AudioPlaybackMode.Disabled;
+        if (profile.KeyboardLayout > 0) builder.KeyboardLayout = profile.KeyboardLayout;
+        if (SharesFolder) ShareFolder(builder, LocalFolder.Expand(profile.SharedFolder));
         builder.EnableServerPointer = true;
         builder.PointerSoftwareRendering = false;
         return builder.Build();
+    }
+
+    /// <summary>IronRDP 2026.12.10 只在 Windows 上能共享文件夹；上游之后加了 macOS 和 Linux，等它发布再打开。</summary>
+    public static bool CanShareFolder => OperatingSystem.IsWindows();
+
+    bool SharesFolder => CanShareFolder && profile.SharedFolder.Length > 0;
+
+    /// <summary>远端会看到一个以这个文件夹命名的磁盘。IronRDP 只在文件夹里面找文件，也不跟随符号链接。</summary>
+    static void ShareFolder(ConfigBuilder builder, string folder)
+    {
+        if (!Directory.Exists(folder)) throw new RemoteSessionException($"要共享的文件夹不存在：{folder}");
+        folder = Path.GetFullPath(folder);
+        string name = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder));
+        try { builder.AddRedirectedDrive(name.Length > 0 ? name.Replace(':', '_') : "RemoteOne", folder, false); }
+        catch (IronRdpException e) { throw new RemoteSessionException($"不能共享这个文件夹：{e.Message}", e); }
+    }
+
+    static PerformanceFlags FullDesktop()
+    {
+        var flags = PerformanceFlags.NewEmpty();
+        flags.AddFlag(PerformanceFlagsType.EnableFontSmoothing);
+        flags.AddFlag(PerformanceFlagsType.EnableDesktopComposition);
+        return flags;
     }
 
     static PerformanceFlags PlainDesktop()
@@ -308,7 +356,7 @@ public sealed class RdpSession(
                 outputs = _stage!.Process(_image!, action, payload);
                 painted = ReadChannelEvents();
             }
-            if (painted) Raise(new FrameUpdated());
+            if (painted) ShowFrame();
             using (outputs)
                 if (!await HandleOutputsAsync(outputs, framed, ct)) return;
             SendGraphicsReplies();
@@ -326,7 +374,7 @@ public sealed class RdpSession(
                 case ActiveStageOutputType.Terminate:
                     return false;
                 case ActiveStageOutputType.ResponseFrame:
-                    using (var frame = output.ResponseFrame) _outgoing.Writer.TryWrite(ToBytes(frame));
+                    using (var frame = output.ResponseFrame) _outgoing.Add(ToBytes(frame));
                     break;
                 case ActiveStageOutputType.ServerRedirection:
                     throw Redirect(output.ServerRedirection);
@@ -345,14 +393,42 @@ public sealed class RdpSession(
                 case ActiveStageOutputType.PointerBitmap:
                     using (var pointer = output.PointerBitmap) Raise(new CursorChanged(ToCursor(pointer)));
                     break;
+                case ActiveStageOutputType.AutoDetect:
+                    if (output.AutodetectNetworkCharacteristics is { AverageRttMs: > 0 } network) Metrics.SetLatency(TimeSpan.FromMilliseconds(network.AverageRttMs));
+                    break;
                 case ActiveStageOutputType.DeactivateAll:
                     await ReactivateAsync(framed, ct);
                     painted = true;
                     break;
             }
         }
-        if (painted) Raise(new FrameUpdated());
+        if (painted) ShowFrame();
         return true;
+    }
+
+    void ShowFrame()
+    {
+        Metrics.AddFrame();
+        Raise(new FrameUpdated());
+    }
+
+    /// <summary>读写共享文件夹的结果可能稍后才有，服务器这时不一定会发来别的内容，所以要自己取。</summary>
+    async Task FolderLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(FolderInterval);
+        while (await timer.WaitForNextTickAsync(ct))
+            lock (_stageLock)
+            {
+                if (_stage is null) return;
+                using var outputs = _stage.PollRdpdrDeferred();
+                while (!outputs.IsEmpty())
+                {
+                    using var output = outputs.Next()!;
+                    if (output.EnumType != ActiveStageOutputType.ResponseFrame) continue;
+                    using var frame = output.ResponseFrame;
+                    _outgoing.Add(ToBytes(frame));
+                }
+            }
     }
 
     void CopyFromImage(InclusiveRectangle damage)
@@ -395,7 +471,7 @@ public sealed class RdpSession(
         {
             _image?.Dispose();
             _image = DecodedImage.New(IronPixelFormat.RgbA32, size.Width, size.Height);
-            Framebuffer.Resize(size.Width, size.Height);
+            if (_graphics is not { IsActive: true }) Framebuffer.Resize(size.Width, size.Height); // 否则由图形管线决定尺寸
         }
     }
 
@@ -454,7 +530,7 @@ public sealed class RdpSession(
             {
                 if (_clipboardChannel is not { } channel) return;
                 _clipboardStarted = true;
-                _outgoing.Writer.TryWrite(ClipboardHandshake.EmptyOffer(_userChannel, channel));
+                _outgoing.Add(ClipboardHandshake.EmptyOffer(_userChannel, channel));
                 // 服务器答复后才能通告文件；正常只要几十毫秒，一直不答复就是不支持剪贴板
                 for (int i = 0; source.TransfersFiles && i < 50; i++)
                 {
@@ -473,7 +549,7 @@ public sealed class RdpSession(
                 lock (_stageLock)
                 {
                     using var frame = encode(_stage!);
-                    if (frame.Size > 0) _outgoing.Writer.TryWrite(offersFiles ? FileOffer.AddContents(ToBytes(frame)) : ToBytes(frame));
+                    if (frame.Size > 0) _outgoing.Add(offersFiles ? FileOffer.AddContents(ToBytes(frame)) : ToBytes(frame));
                 }
                 return true;
             }
@@ -485,22 +561,25 @@ public sealed class RdpSession(
 
     async Task WriteLoopAsync(Framed<SslStream> framed, CancellationToken ct)
     {
-        await foreach (byte[] message in _outgoing.Reader.ReadAllAsync(ct))
+        while (true)
         {
+            byte[] message = await _outgoing.TakeAsync(ct);
             await _writeLock.WaitAsync(ct);
             try { await framed.Write(message); }
             finally { _writeLock.Release(); }
         }
     }
 
-    void Send(Operation operation)
+    void Send(Operation operation, bool onlyMoves = false)
     {
         if (!_ready) return;
         lock (_inputLock)
         {
             using var frame = _input.Apply(operation).Encode();
             // 状态没有变化时没有事件可发（例如重复的同一位置）
-            if (frame.Size > 0) _outgoing.Writer.TryWrite(ToBytes(frame));
+            if (frame.Size == 0) return;
+            if (onlyMoves) _outgoing.AddMove(ToBytes(frame));
+            else _outgoing.Add(ToBytes(frame));
         }
     }
 
@@ -524,7 +603,7 @@ public sealed class RdpSession(
     ];
 
     void Move(int x, int y) =>
-        Send(MousePosition.New((ushort)Math.Clamp(x, 0, ushort.MaxValue), (ushort)Math.Clamp(y, 0, ushort.MaxValue)).AsMoveOperation());
+        Send(MousePosition.New((ushort)Math.Clamp(x, 0, ushort.MaxValue), (ushort)Math.Clamp(y, 0, ushort.MaxValue)).AsMoveOperation(), onlyMoves: true);
 
     public override void SendWheel(int x, int y, int horizontal, int vertical)
     {
@@ -551,9 +630,24 @@ public sealed class RdpSession(
         Send(key.Down ? scancode.AsOperationKeyPressed() : scancode.AsOperationKeyReleased());
     }
 
+    public override void SendCharacter(Rune character)
+    {
+        if (character.Value is '\n' or '\t')
+        {
+            string code = character.Value == '\n' ? "Enter" : "Tab";
+            SendKey(new(code, code, true));
+            SendKey(new(code, code, false));
+            return;
+        }
+        var c = Devolutions.IronRdp.Char.New((uint)character.Value);
+        Send(c.AsOperationUnicodeKeyPressed());
+        Send(c.AsOperationUnicodeKeyReleased());
+    }
+
     public override void RequestResize(int width, int height, float scale)
     {
         if (_fixedSize) return;
+        if (profile.DesktopScale > 0) scale = profile.DesktopScale / 100f;
         // 拖动窗口时尺寸连续变化，停下来再发
         _resizeDelay?.Cancel();
         var delay = _resizeDelay = new CancellationTokenSource();
@@ -607,6 +701,7 @@ public sealed class RdpSession(
         if (e.Kind == DirectDvcEventKind.Opened) _graphicsReplies.Add(GraphicsPipeline.Hello());
         else if (e.Kind == DirectDvcEventKind.Data)
             using (var data = e.TakeData()) painted = _graphics!.Process(ToBytes(data), _graphicsReplies);
+        if (painted) Metrics.SetEncoding("图形管线");
         return painted;
     }
 
@@ -618,7 +713,7 @@ public sealed class RdpSession(
             foreach (byte[] reply in _graphicsReplies)
             {
                 using var frame = _stage!.SendDirectDvcData(_graphicsChannel.ChannelId, _graphicsChannel.EndpointId, reply);
-                _outgoing.Writer.TryWrite(ToBytes(frame));
+                _outgoing.Add(ToBytes(frame));
             }
         _graphicsReplies.Clear();
     }
@@ -632,7 +727,7 @@ public sealed class RdpSession(
         try
         {
             using var frame = _stage.SendDirectDvcData(channelId, endpointId, layout.Encode());
-            _outgoing.Writer.TryWrite(ToBytes(frame));
+            _outgoing.Add(ToBytes(frame));
             _appliedLayout = layout;
         }
         catch (IronRdpException) { } // 通道刚好关闭，保持原尺寸即可

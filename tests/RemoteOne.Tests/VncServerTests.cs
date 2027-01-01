@@ -23,9 +23,9 @@ public sealed class VncServerTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
-    VncSession Create(int port, bool requireEncryption = false) => new("127.0.0.1", port, new("", Password!),
+    VncSession Create(int port, bool requireEncryption = false, PictureQuality quality = PictureQuality.Auto) => new("127.0.0.1", port, new("", Password!),
         identity: new(new(Path.Combine(_directory, "certs.json")), _ => { _prompts++; return Task.FromResult(true); }),
-        requireEncryption: requireEncryption, resizeRemote: true);
+        requireEncryption: requireEncryption, resizeRemote: true, quality: quality);
 
     static async Task Until(VncSession session, Task run, Func<RemoteFramebuffer, bool> condition, string what)
     {
@@ -61,6 +61,21 @@ public sealed class VncServerTests : IDisposable
     {
         await ShowAndResize(Create(EncryptedPort, requireEncryption: true));
         Assert.Equal(1, _prompts);
+    }
+
+    [ServerFact]
+    public async Task Every_quality_shows_the_desktop_and_the_latency()
+    {
+        foreach (var quality in Enum.GetValues<PictureQuality>())
+        {
+            var session = Create(DefaultPort, quality: quality);
+            using var stop = new CancellationTokenSource();
+            var run = session.RunAsync(stop.Token);
+            await Until(session, run, IsRed, $"红色桌面（{quality}）");
+            await Until(session, run, _ => session.Metrics.Latency is not null, "测到延迟");
+            await stop.CancelAsync();
+            await run;
+        }
     }
 
     [ServerFact]

@@ -52,6 +52,8 @@ public sealed partial class SessionPane
         Tab.DropOnScreen(e);
     }
 
+    void SubmitAnswers() => Tab.AnswerQuestions([.. Tab.Answers.Select(a => a.Value)]);
+
     static string Preview(string text)
     {
         const int MaxLines = 8;

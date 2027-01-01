@@ -15,10 +15,7 @@ internal sealed class MvsDecoder
     const uint White = 0xFFFFFF, Black = 0;
 
     /// <summary>之字形顺序的第几个系数，对应按行排列的哪个位置。</summary>
-    static readonly byte[] Zigzag = MakeZigzag();
-
-    /// <summary>第 u 组是第 u 个频率在 8 个像素上的值。</summary>
-    static readonly float[] Waves = MakeWaves();
+    static byte[] Zigzag => Dct.Zigzag;
 
     static readonly HuffmanTable ChromaTable = new();
 
@@ -446,23 +443,7 @@ internal sealed class MvsDecoder
         }
         input[0] = dc;
 
-        // 先按列、再按行；只算有系数的行和列，常见的块大多只有几个低频系数
-        for (int y = 0; y < TileSize; y++)
-        {
-            var column = Vector256<float>.Zero;
-            for (int left = rows; left != 0; left &= left - 1)
-            {
-                int v = BitOperations.TrailingZeroCount(left);
-                column += Vector256.Create(input.Slice(v * TileSize, TileSize)) * Waves[v * TileSize + y];
-            }
-            var line = Vector256<float>.Zero;
-            for (int left = columns; left != 0; left &= left - 1)
-            {
-                int u = BitOperations.TrailingZeroCount(left);
-                line += Vector256.Create(Waves.AsSpan(u * TileSize, TileSize)) * column[u];
-            }
-            line.CopyTo(output[(y * TileSize)..]);
-        }
+        Dct.Inverse(input, rows, columns, output);
         return true;
     }
 
@@ -483,28 +464,6 @@ internal sealed class MvsDecoder
     }
 
     // ---------------------------------------------------------------- 表
-
-    static byte[] MakeZigzag()
-    {
-        var order = new byte[Count];
-        int at = 0;
-        for (int sum = 0; sum < 2 * TileSize - 1; sum++)
-            for (int k = 0; k <= sum; k++)
-            {
-                int row = sum % 2 == 0 ? sum - k : k, column = sum - row;
-                if (row < TileSize && column < TileSize) order[at++] = (byte)(row * TileSize + column);
-            }
-        return order;
-    }
-
-    static float[] MakeWaves()
-    {
-        var waves = new float[Count];
-        for (int u = 0; u < TileSize; u++)
-            for (int x = 0; x < TileSize; x++)
-                waves[u * TileSize + x] = (float)(Math.Cos((2 * x + 1) * u * Math.PI / 16) * (u == 0 ? Math.Sqrt(0.125) : 0.5));
-        return waves;
-    }
 
     /// <summary>JPEG 标准里的亮度交流系数表（T.81 附录 K 表 K.5）。</summary>
     sealed class HuffmanTable

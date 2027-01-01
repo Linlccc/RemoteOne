@@ -1,5 +1,3 @@
-using System.IO.Compression;
-
 namespace RemoteOne.Core.Vnc;
 
 /// <summary>ZRLE 解码（RFC 6143 §7.7.6）。整个会话共用一条 zlib 流，所以实例要跟着连接走。</summary>
@@ -8,16 +6,15 @@ internal sealed class ZrleDecoder(bool highColor = false) : IDisposable
 {
     const int TileSize = 64;
 
-    readonly FeedStream _feed = new();
+    readonly ZlibSections _zlib = new();
     readonly byte[] _buffer = new byte[64 * 1024];
     readonly uint[] _palette = new uint[128];
-    ZLibStream? _zlib;
     int _start, _end;
 
     /// <param name="pixels">目标画面（BGRA），<paramref name="stride"/> 以像素计。</param>
     public void Decode(byte[] compressed, Span<uint> pixels, int stride, int x, int y, int width, int height)
     {
-        _feed.Feed(compressed);
+        _zlib.Feed(compressed);
         for (int ty = 0; ty < height; ty += TileSize)
             for (int tx = 0; tx < width; tx += TileSize)
                 DecodeTile(pixels[((y + ty) * stride + x + tx)..], stride, Math.Min(TileSize, width - tx), Math.Min(TileSize, height - ty));
@@ -120,44 +117,11 @@ internal sealed class ZrleDecoder(bool highColor = false) : IDisposable
         if (_start == _end)
         {
             _start = 0;
-            _end = (_zlib ??= new(_feed, CompressionMode.Decompress)).Read(_buffer);
+            _end = _zlib.Read(_buffer);
             if (_end == 0) throw new RemoteSessionException("ZRLE 数据不完整");
         }
         return _buffer[_start++];
     }
 
-    public void Dispose() => _zlib?.Dispose();
-
-    /// <summary>把逐个矩形收到的压缩段拼成 zlib 能连续读取的流。</summary>
-    sealed class FeedStream : Stream
-    {
-        byte[] _data = [];
-        int _position;
-
-        public void Feed(byte[] data)
-        {
-            // 服务器在每个矩形末尾做 sync flush，解压器可能还没读走上一段的收尾字节
-            _data = _position < _data.Length ? [.. _data.AsSpan(_position), .. data] : data;
-            _position = 0;
-        }
-
-        public override int Read(Span<byte> buffer)
-        {
-            int n = Math.Min(buffer.Length, _data.Length - _position);
-            _data.AsSpan(_position, n).CopyTo(buffer);
-            _position += n;
-            return n;
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override void Flush() { }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    }
+    public void Dispose() => _zlib.Dispose();
 }

@@ -12,6 +12,9 @@ public abstract class TerminalSession : RemoteSession
     readonly SemaphoreSlim _drained = new(0, 1);
     int _pending;
 
+    /// <summary>把收到的内容另外记到文件里；null 表示不记录。</summary>
+    public TerminalLog? Log { get; init; }
+
     /// <summary>有新的输出可取，在网络线程上触发。</summary>
     public event Action? OutputArrived;
 
@@ -32,6 +35,7 @@ public abstract class TerminalSession : RemoteSession
     {
         Interlocked.Add(ref _pending, output.Length);
         _output.Enqueue(output);
+        Log?.Write(output);
         OutputArrived?.Invoke();
         while (Volatile.Read(ref _pending) >= MaxPending) await _drained.WaitAsync(cancellationToken);
     }

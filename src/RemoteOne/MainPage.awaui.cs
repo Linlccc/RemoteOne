@@ -17,7 +17,7 @@ public partial class MainPage
     readonly State<Guid?> _editingId = new(null);
     readonly State<RemoteProtocol> _protocol = new(RemoteProtocol.Rdp);
     readonly State<string> _host = new(""), _port = new("3389"), _username = new(""), _password = new(""), _domain = new(""), _name = new(""), _keyFile = new("");
-    readonly State<bool> _syncClipboard = new(true), _playAudio = new(true);
+    readonly State<bool> _syncClipboard = new(true);
     readonly State<string> _error = new("");
     readonly State<List<SessionTab>> _tabs = new([]);
     readonly State<SessionTab?> _active = new(null);
@@ -40,6 +40,8 @@ public partial class MainPage
     /// <summary>当前标签的命令行内容，供测试查看。</summary>
     internal Terminal? ActiveTerminal => _active.Value?.Terminal;
     internal FileBrowser? ActiveFiles => _active.Value?.Files;
+    internal SessionTab? ActiveTab => _active.Value;
+    internal List<SessionTab> Tabs => _tabs.Value;
     internal RemoteScreen? ActiveScreen => _active.Value?.Screen;
 
     /// <summary>让用户选择保存位置（参数是建议的文件名），取消时返回 null。为 null 时用框架自带的保存面板。</summary>
@@ -65,6 +67,7 @@ public partial class MainPage
         _viewSettings = new ViewSettingsStore(Path.Combine(DataDirectory, "view.json"));
         var view = _viewSettings.Load();
         _collapsed.Value = view.CollapsedGroups;
+        (_look.Value, _snippets.Value) = (view.Terminal, view.Snippets);
         if (view.TerminalFontSize > 0) _fontSize.Value = Math.Clamp(view.TerminalFontSize, MinFontSize, MaxFontSize);
         try
         {
@@ -161,7 +164,6 @@ public partial class MainPage
         _knownKeys.Value = FindKeys();
         _group.Value = profile.Group;
         _syncClipboard.Value = profile.SyncClipboard;
-        _playAudio.Value = profile.PlayAudio;
         EditOptions(profile);
         SelectCredential(profile.CredentialId);
         _confirmRemove.Value = false;
@@ -183,6 +185,7 @@ public partial class MainPage
         if (!int.TryParse(_port.Value, out int port) || port is < 1 or > 65535) { _error.Value = "端口应是 1 到 65535 的数字"; return null; }
         if (_macAddress.Value.Trim() is { Length: > 0 } mac && !WakeOnLan.IsValid(mac)) { _error.Value = "网卡地址应是 12 位十六进制，例如 AA:BB:CC:DD:EE:FF"; return null; }
         if (_protocol.Value == RemoteProtocol.Ssh && !AddForward()) { _moreOptions.Value = true; return null; }
+        if (FindOptionError() is { } problem) { (_error.Value, _moreOptions.Value) = (problem, true); return null; }
         _error.Value = "";
         var credential = SelectedCredential;
         string username = credential?.Username ?? _username.Value.Trim(), domain = credential?.Domain ?? _domain.Value.Trim();
@@ -200,7 +203,6 @@ public partial class MainPage
             CredentialId = credential?.Id,
             KeyFile = _protocol.Value == RemoteProtocol.Ssh && credential is null ? _keyFile.Value.Trim() : "",
             SyncClipboard = _syncClipboard.Value,
-            PlayAudio = _playAudio.Value,
         });
     }
 
@@ -351,7 +353,7 @@ public partial class MainPage
         string error = _error.Value;
 
         var tab = new SessionTab(profile, new Credentials(profile.Username, password, profile.Domain, keyFile), host, dispatcher, _trust, jump,
-            profile.FilesId is { } files ? () => ResolveLink(files, "传文件用的连接") : null);
+            profile.FilesId is { } files ? () => ResolveLink(files, "传文件用的连接") : null, () => _look.Value);
         tab.Ended += Close;
         ClosePanel(); // 密码已交给标签
         _error.Value = error;
@@ -386,6 +388,8 @@ public partial class MainPage
         if (_searching.Value) CloseSearch();
         _active.Value = tab;
         _showBar.Value = false;
+        _tool.Value = Tool.None;
+        _showKeys.Value = false;
         if (tab is null) return;
         tab.IsActive = true;
         ShowTitle();

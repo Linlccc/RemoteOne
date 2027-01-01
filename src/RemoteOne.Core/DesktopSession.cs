@@ -1,9 +1,14 @@
+using System.Text;
+
 namespace RemoteOne.Core;
 
 /// <summary>有画面的会话：RDP 和 VNC。</summary>
 public abstract class DesktopSession(PixelOrder order) : RemoteSession
 {
     public RemoteFramebuffer Framebuffer { get; } = new(order);
+
+    /// <summary>运行情况，供界面显示。</summary>
+    public SessionMetrics Metrics { get; } = new();
 
     /// <summary>远端当前的光标，供中途才开始显示画面的界面取用。</summary>
     public CursorImage? Cursor { get; private set; }
@@ -21,6 +26,9 @@ public abstract class DesktopSession(PixelOrder order) : RemoteSession
     public abstract void SendWheel(int x, int y, int horizontal, int vertical);
 
     public abstract void SendKey(KeyInput key);
+
+    /// <summary>直接输入一个字符，不管两边的键盘布局。用于不能粘贴的地方，例如登录界面。</summary>
+    public abstract void SendCharacter(Rune character);
 
     /// <summary>请求远端改用新的桌面尺寸（实际像素）和缩放比例（1 为 100%）；协议不支持时忽略。</summary>
     public virtual void RequestResize(int width, int height, float scale) { }

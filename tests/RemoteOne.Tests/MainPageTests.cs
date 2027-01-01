@@ -684,7 +684,8 @@ public sealed partial class MainPageTests : IDisposable
         Click("new-profile");
         Fill("host", "pc");
         ClickInForm("more-options");
-        foreach (string id in new[] { "transfer-files", "use-microphone", "low-bandwidth", "view-only", "auto-reconnect" }) ClickInForm(id);
+        foreach (string id in new[] { "transfer-files", "use-microphone", "view-only", "auto-reconnect" }) ClickInForm(id);
+        Choose("effects", 2);
         ClickInForm("mac-address");
         _window.TypeText("not a mac");
         Screenshot("options-rdp");
@@ -712,7 +713,7 @@ public sealed partial class MainPageTests : IDisposable
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         ClickInForm("more-options");
-        ClickInForm("prefer-smoothness");
+        Choose("quality", 3);
         Screenshot("options-vnc-smooth");
         Click("connect");
         Until(() => server.UpdateRequests.Count > 0, "客户端请求画面");
@@ -999,7 +1000,9 @@ public sealed partial class MainPageTests : IDisposable
 
     // ---------------------------------------------------------------- SSH
 
-    string Lines() => string.Join('\n', _app.Page.ActiveTerminal!.Screen.CaptureFrame().Rows.Select(r => r.GetPlainText().TrimEnd()));
+    string Lines() => LinesOf(_app.Page.ActiveTerminal!);
+
+    static string LinesOf(Terminal terminal) => string.Join('\n', terminal.Screen.CaptureFrame().Rows.Select(r => r.GetPlainText().TrimEnd()));
 
     [SshdFact]
     public void Ssh_connects_with_a_key_and_keeps_the_screen_when_switching_tabs()

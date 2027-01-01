@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Renci.SshNet;
@@ -17,12 +18,15 @@ static class SshShell
 
     static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(3);
 
+    static readonly ConcurrentDictionary<string, string?> Known = [];
+
     static readonly FieldInfo ChannelField = typeof(ShellStream).GetField("_channel", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
-    public static ShellStream Open(SshClient client, uint columns, uint rows, int bufferSize, string? characterType, SshAgentForwarding? agent, out bool forwardsAgent)
+    public static ShellStream Open(SshClient client, uint columns, uint rows, int bufferSize, string? characterType,
+        IReadOnlyList<(string Name, string Value)> environment, SshAgentForwarding? agent, out bool forwardsAgent)
     {
         forwardsAgent = false;
-        if (characterType is null && agent is null) return client.CreateShellStream("xterm-256color", columns, rows, 0, 0, bufferSize);
+        if (characterType is null && agent is null && environment.Count == 0) return client.CreateShellStream("xterm-256color", columns, rows, 0, 0, bufferSize);
         var shell = Create(GetSession(client), bufferSize, noTerminal: false);
         try
         {
@@ -30,6 +34,7 @@ static class SshShell
             OpenChannel(channel);
             forwardsAgent = agent?.Request(LocalNumber(channel), RemoteNumber(channel)) == true;
             if (characterType is not null) SetEnvironment(channel, "LC_CTYPE", characterType); // 服务器可以不接受，那就和没设置一样
+            foreach (var (name, value) in environment) SetEnvironment(channel, name, value);
             if (!RequestTerminal(channel, "xterm-256color", columns, rows, 0, 0, null)) throw new SshException("服务器不提供终端");
             if (!RequestShell(channel)) throw new SshException("服务器不允许启动 shell");
             return shell;
@@ -45,8 +50,10 @@ static class SshShell
     /// 远端没有设置成 UTF-8 时（macOS 的 SSH 登录就是这样），ls 等程序会把中文显示成问号。
     /// 这时从远端已有的语言设置里选一个 UTF-8 的；已经是 UTF-8 或问不出来时返回 null，不改动。
     /// </summary>
-    public static async Task<string?> FindCharacterTypeAsync(SshClient client, CancellationToken ct)
+    /// <param name="server">同一台服务器问过一次就记住，再连时不用多等一个来回。</param>
+    public static async Task<string?> FindCharacterTypeAsync(SshClient client, string server, CancellationToken ct)
     {
+        if (Known.TryGetValue(server, out string? known)) return known;
         // 路由器之类的设备不一定允许多开一个通道，不去试
         if (client.ConnectionInfo.ServerVersion?.Contains("OpenSSH", StringComparison.OrdinalIgnoreCase) != true) return null;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -55,7 +62,7 @@ static class SshShell
         {
             using var command = client.CreateCommand("sh -c 'locale charmap && locale -a'");
             await command.ExecuteAsync(stop.Token);
-            return ChooseCharacterType(command.Result);
+            return command.Result.Length == 0 ? null : Known[server] = ChooseCharacterType(command.Result);
         }
         catch (Exception) when (!ct.IsCancellationRequested) { return null; }
     }

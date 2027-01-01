@@ -47,7 +47,7 @@ public sealed partial class MainPage
         if (keyFile.Length == 0 && password.Length == 0)
             throw new RemoteSessionException($"{role}“{link.DisplayName}”没有保存密码。请先给它选一份凭证，或改用密钥登录");
         if (NeedsPassphrase(keyFile, password)) throw new RemoteSessionException($"{role}“{link.DisplayName}”的密钥需要口令。请先把它存成凭证");
-        return new SshTarget(link.Host, link.Port, new(username, password, KeyFile: keyFile), ResolveJump(link, visited));
+        return SessionTab.TargetOf(link, new(username, password, KeyFile: keyFile), ResolveJump(link, visited));
     }
 
     /// <summary>有口令时在后台读，解开要花点时间；没有口令时在这里先看看要不要问。</summary>
@@ -125,7 +125,71 @@ public sealed partial class MainPage
 
     readonly State<int> _searchStep = new(0); // 结果的序号在终端里，换了一个后用它触发重画
 
-    void SaveView() => _viewSettings.Save(new() { CollapsedGroups = _collapsed.Value, TerminalFontSize = _fontSize.Value });
+    void SaveView() => _viewSettings.Save(new() { CollapsedGroups = _collapsed.Value, TerminalFontSize = _fontSize.Value, Terminal = _look.Value, Snippets = _snippets.Value });
+
+    readonly State<TerminalLook> _look = new(new());
+    readonly State<List<Snippet>> _snippets = new([]);
+    readonly State<bool> _broadcast = new(false);
+    internal State<TerminalLook> Look => Owner._look;
+    internal List<Snippet> Snippets => Owner._snippets.Value;
+
+    internal void SetLook(TerminalLook look)
+    {
+        Look.Value = look;
+        Owner.SaveView();
+    }
+
+    // 值保存在设置里，界面上按顺序列出
+    internal static readonly int[] ScrollbackChoices = [1_000, 10_000, 50_000, 100_000];
+    internal static readonly string[] CursorNames = ["默认", "方块", "竖线", "下划线"];
+    internal static int ScrollbackIndex(TerminalLook look) => look.Scrollback == 0 ? 1 : Array.IndexOf(ScrollbackChoices, look.Scrollback);
+
+    // ---------------------------------------------------------------- 常用命令
+
+    readonly State<string> _snippetName = new(""), _snippetCommand = new("");
+    internal State<string> SnippetName => _snippetName;
+    internal State<string> SnippetCommand => _snippetCommand;
+
+    internal void AddSnippet()
+    {
+        if (_snippetCommand.Value.Trim() is not { Length: > 0 } command) return;
+        string name = _snippetName.Value.Trim();
+        SetSnippets([.. Snippets, new(name.Length > 0 ? name : command, command)]);
+        (_snippetName.Value, _snippetCommand.Value) = ("", "");
+    }
+
+    internal void RemoveSnippet(Snippet snippet) => SetSnippets([.. Snippets.Where(s => !ReferenceEquals(s, snippet))]);
+
+    void SetSnippets(List<Snippet> snippets)
+    {
+        Owner._snippets.Value = snippets;
+        Owner.SaveView();
+    }
+
+    internal void RunSnippet(SessionTab tab, Snippet snippet)
+    {
+        SendInput(tab, System.Text.Encoding.UTF8.GetBytes(snippet.Command.ReplaceLineEndings("\r") + "\r"));
+        tab.FocusRemote();
+    }
+
+    // ---------------------------------------------------------------- 同时输入
+
+    /// <summary>分屏里的其他命令行也收到同样的输入。</summary>
+    internal bool Broadcasts => _broadcast.Value;
+
+    internal bool CanBroadcast(SessionTab tab) => LayoutOf(tab).Items.Count(t => t.Terminal is not null) > 1;
+
+    internal void ToggleBroadcast()
+    {
+        _broadcast.Value = !_broadcast.Value;
+        _active.Value?.FocusRemote();
+    }
+
+    internal void SendInput(SessionTab tab, byte[] input)
+    {
+        if (!_broadcast.Value || !CanBroadcast(tab)) { tab.Terminal?.Session.Write(input); return; }
+        foreach (var other in LayoutOf(tab).Items) other.Terminal?.Session.Write(input);
+    }
 
     void SetFontSize(int size)
     {

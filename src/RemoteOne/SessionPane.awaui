@@ -14,7 +14,7 @@
             @if (active.Terminal is { } terminal)
             {
                 <div id="terminal" class="terminal" @ondragenter="DragOverCommand" @ondragover="DragOverCommand" @ondragleave="_ => EndDrag()" @ondrop="DropOnCommand">
-                    @(new TerminalScreen(terminal, Page.FontSize, screen => active.CommandLine = screen, Page.TerminalShortcut, () => active.IsActive) { Key = session })
+                    @(new TerminalScreen(terminal, Page.FontSize, screen => active.CommandLine = screen, Page.TerminalShortcut, () => active.IsActive, Page.Look, input => Page.SendInput(active, input)) { Key = session })
                     @if (_commandDrop.Value)
                     {
                         <div id="drop-hint" class="drop-hint">
@@ -41,7 +41,11 @@
             @if (session is DesktopSession desktop)
             {
                 <div id="desktop" class="terminal" @ondragenter="DragOverScreen" @ondragover="DragOverScreen" @ondragleave="_ => EndDrag()" @ondrop="DropOnScreen">
-                    @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => active.Screen = screen, () => active.IsActive) { Key = session })
+                    @(new RemoteScreen(desktop, active.Profile.ViewOnly, active.Profile.CommandAsControl, screen => active.Screen = screen, () => active.IsActive, active.ActualSize) { Key = session })
+                    @if (active.ShowsInfo.Value)
+                    {
+                        @(new SessionInfo(desktop) { Key = session })
+                    }
                     @if ((_screenDrop.Value ?? active.Notice) is { Length: > 0 } note)
                     {
                         <div class="@(_screenDrop.Value is null ? "drop-note" : "drop-note over")"><text id="drop-note" @key="note" class="drop-note-text">@note</text></div>
@@ -52,13 +56,86 @@
             {
                 <FilePanel @key="browser" Browser="@browser" OnClose="@active.ToggleFiles" StartDrag="@Page.StartFileDrag" />
             }
-            @if (session is DesktopSession target && IsActive && Page.ShowsKeys && !active.Profile.ViewOnly)
+            @if (IsActive && Page.ShowsKeys && active.Status.Length == 0)
             {
                 <div class="@(Page.HasFloatingBar ? "keys lowered" : "keys")">
-                    @foreach (var special in MainPage.SpecialKeys.Skip(1))
+                    @if (session is DesktopSession target)
                     {
-                        <AwAUI.UI.Button @key="special.Id" id="@($"key-{special.Id}")" class="key" @onclick="() => Page.SendKeys(target, special.Keys)">@special.Label</AwAUI.UI.Button>
+                        @if (!active.Profile.ViewOnly)
+                        {
+                            @foreach (var special in MainPage.SpecialKeys.Skip(1))
+                            {
+                                <AwAUI.UI.Button @key="special.Id" id="@($"key-{special.Id}")" class="key" @onclick="() => Page.SendKeys(target, special.Keys)">@special.Label</AwAUI.UI.Button>
+                            }
+                            <div class="line"></div>
+                            <AwAUI.UI.Button id="type-clipboard" class="key" @onclick="() => Page.FromMenu(active, active.TypeClipboard)">逐字输入剪贴板文字</AwAUI.UI.Button>
+                        }
+                        <AwAUI.UI.Button id="screenshot" class="key" @onclick="() => Page.FromMenu(active, () => Page.SaveScreenshot(active))">截图…</AwAUI.UI.Button>
+                        <AwAUI.UI.Button id="toggle-actual-size" class="key" @onclick="() => Page.FromMenu(active, () => active.ActualSize.Value = !active.ActualSize.Value)">@(active.ActualSize.Value ? "缩放到窗口大小" : "按原始大小显示")</AwAUI.UI.Button>
+                        <AwAUI.UI.Button id="toggle-info" class="key" @onclick="() => Page.FromMenu(active, () => active.ShowsInfo.Value = !active.ShowsInfo.Value)">@(active.ShowsInfo.Value ? "隐藏连接信息" : "显示连接信息")</AwAUI.UI.Button>
                     }
+                    else
+                    {
+                        <AwAUI.UI.Button id="open-snippets" class="key" @onclick="() => Page.ShowTool(MainPage.Tool.Snippets)">常用命令…</AwAUI.UI.Button>
+                        <AwAUI.UI.Button id="open-look" class="key" @onclick="() => Page.ShowTool(MainPage.Tool.Look)">外观…</AwAUI.UI.Button>
+                        @if (Page.CanBroadcast(active))
+                        {
+                            <AwAUI.UI.Button id="toggle-broadcast" class="key" @onclick="() => Page.FromMenu(active, Page.ToggleBroadcast)">@(Page.Broadcasts ? "停止同时输入" : "同时输入到分屏里的命令行")</AwAUI.UI.Button>
+                        }
+                    }
+                    @if (active.Profile.Protocol != RemoteProtocol.Rdp)
+                    {
+                        <AwAUI.UI.Button id="duplicate" class="key" @onclick="() => Page.FromMenu(active, () => Page.Duplicate(active))">再开一个</AwAUI.UI.Button>
+                    }
+                </div>
+            }
+            @if (active.Terminal is not null && Page.Broadcasts && Page.CanBroadcast(active))
+            {
+                <div class="broadcast"><text id="broadcast-note">同时输入</text></div>
+            }
+            @if (IsActive && active.Terminal is not null && Page.OpenTool == MainPage.Tool.Snippets)
+            {
+                <div class="@(Page.HasFloatingBar ? "keys tool lowered" : "keys tool")">
+                    <div class="row">
+                        <text class="tool-title">常用命令</text>
+                        <AwAUI.UI.Button id="close-snippets" class="mini" aria-label="关闭" @onclick="() => Page.ShowTool(MainPage.Tool.Snippets)"><Icon Document="@Icons.Close" Size="14px" /></AwAUI.UI.Button>
+                    </div>
+                    @if (Page.Snippets.Count == 0)
+                    {
+                        <text class="muted">在下面添加，之后点一下就会输入并执行。</text>
+                    }
+                    <div class="snippets">
+                        @for (int i = 0; i < Page.Snippets.Count; i++)
+                        {
+                            var snippet = Page.Snippets[i];
+                            <div @key="snippet" class="row">
+                                <AwAUI.UI.Button id="@($"snippet-{i}")" class="key snippet" @onclick="() => Page.RunSnippet(active, snippet)">@snippet.Name</AwAUI.UI.Button>
+                                <AwAUI.UI.Button id="@($"snippet-remove-{i}")" class="mini" aria-label="@($"删除 {snippet.Name}")" @onclick="() => Page.RemoveSnippet(snippet)"><Icon Document="@Icons.Close" Size="13px" /></AwAUI.UI.Button>
+                            </div>
+                        }
+                    </div>
+                    <input id="snippet-name" class="input" aria-label="名称" placeholder="名称（可选）" value="@Page.SnippetName.Value" @oninput="e => Page.SnippetName.Value = e.Value" @onsubmit="Page.AddSnippet" />
+                    <input id="snippet-command" class="input" aria-label="命令" placeholder="命令" value="@Page.SnippetCommand.Value" @oninput="e => Page.SnippetCommand.Value = e.Value" @onsubmit="Page.AddSnippet" />
+                    <div class="row end"><Button id="snippet-add" @onclick="Page.AddSnippet">添加</Button></div>
+                </div>
+            }
+            @if (IsActive && active.Terminal is not null && Page.OpenTool == MainPage.Tool.Look)
+            {
+                var look = Page.Look.Value;
+                <div class="@(Page.HasFloatingBar ? "keys tool lowered" : "keys tool")">
+                    <div class="row">
+                        <text class="tool-title">命令行外观</text>
+                        <AwAUI.UI.Button id="close-look" class="mini" aria-label="关闭" @onclick="() => Page.ShowTool(MainPage.Tool.Look)"><Icon Document="@Icons.Close" Size="14px" /></AwAUI.UI.Button>
+                    </div>
+                    <text class="muted">配色</text>
+                    <ComboBox id="terminal-theme" aria-label="配色" ItemsSource="@TerminalThemes.All.Select(t => t.Label).ToList()" SelectedIndex="@Math.Max(0, Array.FindIndex(TerminalThemes.All, t => t.Name == look.Theme))" SelectedIndexChanged="@(index => { if (index >= 0) Page.SetLook(Page.Look.Value with { Theme = TerminalThemes.All[index].Name }); })" />
+                    <text class="muted">字体（留空用系统自带的等宽字体）</text>
+                    <input id="terminal-font" class="input" aria-label="字体" placeholder="JetBrains Mono" value="@look.Font" @onchange="e => Page.SetLook(Page.Look.Value with { Font = e.Value.Trim() })" />
+                    <text class="muted">光标</text>
+                    <ComboBox id="terminal-cursor" aria-label="光标" ItemsSource="@MainPage.CursorNames" SelectedIndex="@((int)look.Cursor)" SelectedIndexChanged="@(index => { if (index >= 0) Page.SetLook(Page.Look.Value with { Cursor = (TerminalCursor)index }); })" />
+                    <text class="muted">能往回看多少行（重新连接后生效）</text>
+                    <ComboBox id="terminal-scrollback" aria-label="回看行数" ItemsSource="@MainPage.ScrollbackChoices.Select(n => n.ToString("N0")).ToList()" SelectedIndex="@MainPage.ScrollbackIndex(look)" SelectedIndexChanged="@(index => { if (index >= 0) Page.SetLook(Page.Look.Value with { Scrollback = MainPage.ScrollbackChoices[index] }); })" />
+                    <CheckBox id="copy-on-select" IsChecked="@look.CopyOnSelect" IsCheckedChanged="@(on => Page.SetLook(Page.Look.Value with { CopyOnSelect = on == true }))">选中文字就复制</CheckBox>
                 </div>
             }
         }
@@ -106,6 +183,36 @@
                 </div>
             </div>
         }
+        @if (active.Questions is { } questions)
+        {
+            <FocusScope Trapped="true" Loop="true" OnMountAutoFocus="@(e => MainPage.FocusField(e, "answer-0"))">
+            <div class="overlay center">
+                <div class="dialog">
+                    <div class="dialog-head">
+                        <div class="tile"><Icon Document="@Icons.Key" Size="20px" /></div>
+                        <text class="dialog-title">登录还需要填写</text>
+                    </div>
+                    <text class="muted">@questions.Endpoint</text>
+                    @if (questions.Instruction.Trim().Length > 0)
+                    {
+                        <text id="question-instruction">@questions.Instruction.Trim()</text>
+                    }
+                    @for (int i = 0; i < questions.Questions.Count && i < active.Answers.Count; i++)
+                    {
+                        var (question, answer, index) = (questions.Questions[i], active.Answers[i], i);
+                        <div @key="index" class="question">
+                            <text id="@($"question-{index}")">@question.Text</text>
+                            <input id="@($"answer-{index}")" class="input" type="@(question.IsEchoed ? "text" : "password")" aria-label="@question.Text" value="@answer.Value" @oninput="e => answer.Value = e.Value" @onsubmit="SubmitAnswers" />
+                        </div>
+                    }
+                    <div class="row end">
+                        <Button id="answer-cancel" @onclick="() => active.AnswerQuestions(null)">取消</Button>
+                        <Button id="answer-ok" IsAccent="true" @onclick="SubmitAnswers">继续登录</Button>
+                    </div>
+                </div>
+            </div>
+            </FocusScope>
+        }
         @if (active.PendingText is { } text)
         {
             <div class="overlay center">
@@ -147,6 +254,13 @@
     .keys.lowered { top: 56px; }
     .key { height: 32px; padding: 0 14px; border: none; border-radius: 5px; background-color: transparent; color: var(--aw-text); font-size: 13px; text-align: left; }
     .key:hover { background-color: var(--aw-control-pressed); }
+    .question { display: flex; flex-direction: column; gap: 6px; }
+    .tool { width: 260px; gap: 6px; padding: 10px 12px; color: var(--aw-text); }
+    .tool-title { flex: 1; font-size: 14px; font-weight: 600; }
+    .snippets { display: flex; flex-direction: column; max-height: 260px; overflow-y: auto; }
+    .snippet { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .line { height: 1px; margin: 4px 8px; background-color: var(--aw-border); }
+    .broadcast { position: absolute; left: 12px; bottom: 12px; padding: 4px 10px; border-radius: 6px; background-color: var(--aw-accent); color: #ffffff; font-size: 12px; pointer-events: none; }
     .tile { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 8px; background-color: rgba(0, 120, 212, 0.14); color: var(--aw-accent); }
     .tile.warn { background-color: rgba(200, 120, 0, 0.16); color: var(--aw-warning); }
     .mini { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: none; border-radius: 5px; background-color: transparent; color: var(--aw-text-muted); }

@@ -145,7 +145,10 @@ public sealed class RdpServerTests : IDisposable
     {
         using var proxy = new Proxy();
         await using var running = new Running(proxy.Port, _directory,
-            profile: new() { DesktopWidth = 1280, DesktopHeight = 720, LowBandwidth = true, UseMicrophone = true, TransferFiles = true });
+            profile: new()
+            {
+                DesktopWidth = 1280, DesktopHeight = 720, DesktopScale = 150, LowBandwidth = true, UseMicrophone = true, TransferFiles = true, SharedFolder = _directory, KeyboardLayout = 0x409, Quality = PictureQuality.Fast,
+            });
         running.Session.RequestResize(1600, 900, 1);
         await running.Desktop();
         await Task.Delay(1000); // 超过合并改尺寸请求的时间

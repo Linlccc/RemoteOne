@@ -11,7 +11,7 @@ namespace RemoteOne;
 /// </summary>
 public sealed class Terminal : IDisposable
 {
-    const int Scrollback = 10_000;
+    const int DefaultScrollback = 10_000;
 
     /// <summary>每次处理输出最多占用界面线程这么久，剩下的排到后面，大量输出时界面仍能响应。</summary>
     const int StepMilliseconds = 8;
@@ -20,15 +20,33 @@ public sealed class Terminal : IDisposable
     int _posted;
     bool _disposed;
 
-    public Terminal(TerminalSession session, IDispatcher dispatcher)
+    public Terminal(TerminalSession session, IDispatcher dispatcher, TerminalLook? look = null)
     {
         (Session, _dispatcher) = (session, dispatcher);
+        Screen = new(80, 24, look is { Scrollback: > 0 } ? look.Scrollback : DefaultScrollback);
+        Apply(look ?? new());
         session.OutputArrived += Post;
     }
 
     public TerminalSession Session { get; }
 
-    internal ManagedVtBackend Screen { get; } = new(80, 24, Scrollback);
+    internal ManagedVtBackend Screen { get; }
+
+    /// <summary>正在处理收到的内容。这时终端给出的是对远端询问的回答，不是用户的输入。</summary>
+    internal bool IsFeeding { get; private set; }
+
+    TerminalCursor _cursor;
+
+    /// <summary>换成这样的配色和光标。</summary>
+    internal void Apply(TerminalLook look)
+    {
+        if (_disposed) return;
+        var palette = TerminalThemes.Find(look.Theme);
+        if (!ReferenceEquals(Screen.Palette, palette)) Screen.Palette = palette;
+        if (look.Cursor == _cursor) return;
+        _cursor = look.Cursor;
+        Screen.Feed(look.Cursor switch { TerminalCursor.Block => "\e[2 q", TerminalCursor.Bar => "\e[6 q", TerminalCursor.Underline => "\e[4 q", _ => "\e[0 q" }); // 远端的程序之后仍可以改
+    }
 
     public void Dispose()
     {
@@ -72,7 +90,9 @@ public sealed class Terminal : IDisposable
         long start = Stopwatch.GetTimestamp();
         while (Session.TryRead(out byte[] output))
         {
-            Screen.Feed(output);
+            IsFeeding = true;
+            try { Screen.Feed(output); }
+            finally { IsFeeding = false; }
             if (Stopwatch.GetElapsedTime(start).TotalMilliseconds < StepMilliseconds) continue;
             Post();
             return;

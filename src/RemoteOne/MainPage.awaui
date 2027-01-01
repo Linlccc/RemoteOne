@@ -51,12 +51,12 @@
                 else if (current is DesktopSession keys)
                 {
                     <AwAUI.UI.Button id="ctrl-alt-del" class="bar-button" @onclick="() => SendKeys(keys, SpecialKeys[0].Keys)">Ctrl+Alt+Del</AwAUI.UI.Button>
-                    <ToolTip Content="@("更多按键")" Side="@Side.Bottom">
-                        <AwAUI.UI.Button id="more-keys" class="@(_showKeys.Value ? "icon-button on" : "icon-button")" aria-label="更多按键" @onclick="() => _showKeys.Value = !_showKeys.Value">
-                            <Icon Document="@Icons.Keyboard" Size="18px" />
-                        </AwAUI.UI.Button>
-                    </ToolTip>
                 }
+                <ToolTip Content="@("更多")" Side="@Side.Bottom">
+                    <AwAUI.UI.Button id="more-keys" class="@(_showKeys.Value ? "icon-button on" : "icon-button")" aria-label="更多" @onclick="ToggleMore">
+                        <Icon Document="@Icons.More" Size="18px" />
+                    </AwAUI.UI.Button>
+                </ToolTip>
                 @if (_active.Value!.HasFiles)
                 {
                     <ToolTip Content="@("文件")" Side="@Side.Bottom">
@@ -647,7 +647,7 @@
                                 <CheckBox id="sync-clipboard" IsChecked="@_syncClipboard.Value" IsCheckedChanged="@(on => _syncClipboard.Value = on == true)">同步剪贴板</CheckBox>
                                 @if (_protocol.Value == RemoteProtocol.Rdp)
                                 {
-                                    <CheckBox id="play-audio" IsChecked="@_playAudio.Value" IsCheckedChanged="@(on => _playAudio.Value = on == true)">在本机播放声音</CheckBox>
+                                    <CheckBox id="play-audio" IsChecked="@(_audio.Value == 0)" IsCheckedChanged="@(on => _audio.Value = on == true ? 0 : 2)">在本机播放声音</CheckBox>
                                 }
                                 </div>
                             }
@@ -666,7 +666,60 @@
                                 {
                                     <div class="field">
                                         <text class="label">桌面尺寸</text>
-                                        <ComboBox id="desktop-size" ItemsSource="@DesktopSizeNames" SelectedIndex="@DesktopSizes.IndexOf(_desktopSize.Value)" SelectedIndexChanged="@(index => { if (index >= 0) _desktopSize.Value = DesktopSizes[index]; })" />
+                                        <ComboBox id="desktop-size" ItemsSource="@DesktopSizeNames" SelectedIndex="@DesktopSizeIndex" SelectedIndexChanged="@SelectDesktopSize" />
+                                        @if (_customSize.Value)
+                                        {
+                                            <div class="row">
+                                                <input id="desktop-width" class="input grow" aria-label="宽" placeholder="宽，如 1920" @bind="_customWidth" @onsubmit="Connect" />
+                                                <text>×</text>
+                                                <input id="desktop-height" class="input grow" aria-label="高" placeholder="高，如 1200" @bind="_customHeight" @onsubmit="Connect" />
+                                            </div>
+                                        }
+                                    </div>
+                                    <div class="row top">
+                                        <div class="field half">
+                                            <text class="label">远端界面放大</text>
+                                            <ComboBox id="desktop-scale" ItemsSource="@DesktopScaleNames" SelectedIndex="@DesktopScales.IndexOf(_desktopScale.Value)" SelectedIndexChanged="@(index => { if (index >= 0) _desktopScale.Value = DesktopScales[index]; })" />
+                                        </div>
+                                        <div class="field half">
+                                            <text class="label">远端的键盘布局</text>
+                                            <ComboBox id="keyboard-layout" ItemsSource="@Keyboards.Select(k => k.Name).ToList()" SelectedIndex="@Keyboards.FindIndex(k => k.Id == _keyboard.Value)" SelectedIndexChanged="@(index => { if (index >= 0) _keyboard.Value = Keyboards[index].Id; })" />
+                                        </div>
+                                    </div>
+                                    <div class="row top">
+                                        <div class="field half">
+                                            <text class="label">远端的声音</text>
+                                            <ComboBox id="audio" ItemsSource="@AudioChoices" SelectedIndex="@_audio.Value" SelectedIndexChanged="@(index => { if (index >= 0) _audio.Value = index; })" />
+                                        </div>
+                                        <div class="field half">
+                                            <text class="label">远端的壁纸、动画等效果</text>
+                                            <ComboBox id="effects" ItemsSource="@EffectChoices" SelectedIndex="@_effects.Value" SelectedIndexChanged="@(index => { if (index >= 0) _effects.Value = index; })" />
+                                        </div>
+                                    </div>
+                                    <div class="field">
+                                        <text class="label">画质（只影响较旧的电脑，较新的会自动省流量）</text>
+                                        <ComboBox id="colors" ItemsSource="@ColorChoices" SelectedIndex="@(_quality.Value == PictureQuality.Fast ? 1 : 0)" SelectedIndexChanged="@(index => { if (index >= 0) _quality.Value = index == 1 ? PictureQuality.Fast : PictureQuality.Auto; })" />
+                                    </div>
+                                    @if (RemoteOne.Core.Rdp.RdpSession.CanShareFolder)
+                                    {
+                                        <div class="field">
+                                            <text class="label">共享本机的文件夹（可选）</text>
+                                            <div class="row">
+                                                <input id="shared-folder" class="input grow" @bind="_sharedFolder" placeholder="不共享" @onsubmit="Connect" />
+                                                <Button id="pick-shared-folder" @onclick="() => PickFolder(_sharedFolder)">选择</Button>
+                                            </div>
+                                            @if (_sharedFolder.Value.Trim().Length > 0)
+                                            {
+                                                <text class="notice">远端会多出一个磁盘，可以读取、修改和删除这个文件夹里的所有内容。建议单独建一个文件夹，只对信任的电脑打开。</text>
+                                            }
+                                        </div>
+                                    }
+                                }
+                                else if (_protocol.Value == RemoteProtocol.Vnc)
+                                {
+                                    <div class="field">
+                                        <text class="label">画质（连接 Mac 时由 Mac 自动调整）</text>
+                                        <ComboBox id="quality" ItemsSource="@QualityChoices" SelectedIndex="@((int)_quality.Value)" SelectedIndexChanged="@(index => { if (index >= 0) _quality.Value = (PictureQuality)index; })" />
                                     </div>
                                 }
                                 <div class="checks">
@@ -674,17 +727,21 @@
                                 {
                                     <CheckBox id="transfer-files" IsChecked="@_transferFiles.Value" IsCheckedChanged="@(on => _transferFiles.Value = on == true)">复制粘贴文件（远端能读取本机剪贴板里的文件）</CheckBox>
                                     <CheckBox id="use-microphone" IsChecked="@_useMicrophone.Value" IsCheckedChanged="@(on => _useMicrophone.Value = on == true)">把本机麦克风提供给远端</CheckBox>
-                                    <CheckBox id="low-bandwidth" IsChecked="@_lowBandwidth.Value" IsCheckedChanged="@(on => _lowBandwidth.Value = on == true)">关闭远端壁纸和动画（网络较慢时）</CheckBox>
                                 }
                                 else if (_protocol.Value == RemoteProtocol.Vnc)
                                 {
-                                    <CheckBox id="prefer-smoothness" IsChecked="@_preferSmoothness.Value" IsCheckedChanged="@(on => _preferSmoothness.Value = on == true)">流畅优先（颜色少一些，渐变处可能有色带）</CheckBox>
                                     <CheckBox id="require-encryption" IsChecked="@_requireEncryption.Value" IsCheckedChanged="@(on => _requireEncryption.Value = on == true)">必须加密，否则不连接</CheckBox>
                                     <CheckBox id="resize-remote" IsChecked="@_resizeRemote.Value" IsCheckedChanged="@(on => _resizeRemote.Value = on == true)">远端桌面跟随窗口改变尺寸</CheckBox>
+                                    <CheckBox id="exclusive" IsChecked="@_exclusive.Value" IsCheckedChanged="@(on => _exclusive.Value = on == true)">独占：连上时断开正在看它的其他人（Mac 不支持）</CheckBox>
                                 }
                                 @if (_protocol.Value != RemoteProtocol.Ssh)
                                 {
                                     <CheckBox id="view-only" IsChecked="@_viewOnly.Value" IsCheckedChanged="@(on => _viewOnly.Value = on == true)">只看，不操作</CheckBox>
+                                    <CheckBox id="actual-size" IsChecked="@_actualSize.Value" IsCheckedChanged="@(on => _actualSize.Value = on == true)">按原始大小显示，放不下时随鼠标移动</CheckBox>
+                                }
+                                else
+                                {
+                                    <CheckBox id="compress" IsChecked="@_compress.Value" IsCheckedChanged="@(on => _compress.Value = on == true)">压缩传输内容（网络较慢时）</CheckBox>
                                 }
                                 <CheckBox id="auto-reconnect" IsChecked="@_autoReconnect.Value" IsCheckedChanged="@(on => _autoReconnect.Value = on == true)">网络中断后自动重连</CheckBox>
                                 @if (OperatingSystem.IsMacOS() && _protocol.Value != RemoteProtocol.Ssh)
@@ -723,6 +780,44 @@
                                     <div class="field">
                                         <text class="label">跳板机（先登录它，再由它去连这台）</text>
                                         <ComboBox id="jump" aria-label="跳板机" ItemsSource="@LinkChoices(_jumpId, "直接连接")" SelectedIndex="@LinkIndex(_jumpId)" SelectedIndexChanged="@(index => SelectLink(_jumpId, index))" />
+                                    </div>
+                                    @if (_jumpId.Value is null)
+                                    {
+                                        <div class="field">
+                                            <text class="label">代理服务器</text>
+                                            <div class="row">
+                                                <div class="field half"><ComboBox id="proxy" aria-label="代理服务器" ItemsSource="@ProxyChoices" SelectedIndex="@((int)_proxy.Value)" SelectedIndexChanged="@(index => { if (index >= 0) _proxy.Value = (ProxyKind)index; })" /></div>
+                                                @if (_proxy.Value != ProxyKind.None)
+                                                {
+                                                    <input id="proxy-address" class="input half" aria-label="代理的地址和端口" placeholder="127.0.0.1:1080" @bind="_proxyAddress" @onsubmit="Connect" />
+                                                }
+                                            </div>
+                                        </div>
+                                    }
+                                    <div class="field">
+                                        <text class="label">登录后执行的命令（可选）</text>
+                                        <input id="start-command" class="input" @bind="_startCommand" placeholder="tmux attach || tmux" @onsubmit="Connect" />
+                                    </div>
+                                    <div class="row top">
+                                        <div class="field grow">
+                                            <text class="label">环境变量（可选，用分号隔开）</text>
+                                            <input id="environment" class="input" @bind="_environment" placeholder="LANG=zh_CN.UTF-8; LC_TIME=C" @onsubmit="Connect" />
+                                        </div>
+                                        <div class="field port">
+                                            <text class="label">保活（秒）</text>
+                                            <input id="keep-alive" class="input" @bind="_keepAlive" placeholder="15" @onsubmit="Connect" />
+                                        </div>
+                                    </div>
+                                    <div class="field">
+                                        <text class="label">把命令行的输出记录到文件夹（可选）</text>
+                                        <div class="row">
+                                            <input id="log-folder" class="input grow" @bind="_logFolder" placeholder="不记录" @onsubmit="Connect" />
+                                            <Button id="pick-log-folder" @onclick="() => PickFolder(_logFolder)">选择</Button>
+                                        </div>
+                                        @if (_logFolder.Value.Trim().Length > 0)
+                                        {
+                                            <text class="muted">每次连接存一个文件，屏幕上出现过的内容都会记下来，包括其中的密码和密钥。</text>
+                                        }
                                     </div>
                                     <div class="field">
                                         <CheckBox id="forward-agent" IsChecked="@_forwardAgent.Value" IsCheckedChanged="@(on => _forwardAgent.Value = on == true)">代理转发：在服务器上使用本机 ssh-agent 里的密钥</CheckBox>
