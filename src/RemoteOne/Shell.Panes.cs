@@ -5,41 +5,26 @@ using RemoteOne.Core;
 
 namespace RemoteOne;
 
-/// <summary>
-/// 分屏和独立窗口。独立窗口里也是一个 <see cref="MainPage"/>，只是没有主页：
-/// 连接列表、凭证和设置都归主窗口，它通过 <see cref="Main"/> 去用。
-/// </summary>
-public sealed partial class MainPage
+/// <summary>分屏和独立窗口。</summary>
+public sealed partial class Shell
 {
     // ---------------------------------------------------------------- 窗口
 
-    /// <summary>独立窗口所属的主窗口；自己就是主窗口时为 null。</summary>
-    internal MainPage? Main { get; private init; }
-
     /// <summary>打开一个独立窗口显示给出的页面；位置为 null 时由系统决定。为 null 时标签不能拖出窗口。</summary>
-    public Action<MainPage, Point?>? OpenWindow { get; set; }
+    public Action<Shell, Point?>? OpenWindow { get; set; }
 
-    readonly State<List<MainPage>> _windows = new([]);
-    readonly State<bool> _confirmClose = new(false);
-
-    MainPage Owner => Main ?? this;
-
-    /// <summary>主窗口和所有独立窗口。</summary>
-    internal List<MainPage> Pages => [Owner, .. Owner._windows.Value];
-
-    internal State<int> FontSize => Owner._fontSize;
-
-    /// <summary>关掉主窗口会结束整个程序，独立窗口里还有连接时先问一下。</summary>
+    /// <summary>关掉主窗口会结束整个程序，还有连接时先问一下。</summary>
     void AskBeforeClosing(WindowClosingEventArgs e)
     {
-        if (e.IsProgrammatic || _windows.Value.Count == 0) return;
+        int count = Workspace.Tabs.Count(t => t.Session is not null), others = Workspace.Windows.Value.Count - 1;
+        if (e.IsProgrammatic || count == 0 || Workspace.Settings.ClosesWithoutAsking && others == 0) return;
         e.Cancel = true;
-        _confirmClose.Value = true;
+        Show(new ConfirmRequest("关闭 RemoteOne？", $"{count} 个连接会断开" + (others > 0 ? $"，另外 {others} 个窗口也会关掉。" : "。"), "全部关闭", CloseEverything));
     }
 
     void CloseEverything()
     {
-        foreach (var page in _windows.Value) page.HostWindow?.Close();
+        foreach (var shell in Workspace.Windows.Value.Where(s => s != this)) shell.HostWindow?.Close();
         HostWindow?.Close();
     }
 
@@ -48,17 +33,17 @@ public sealed partial class MainPage
     internal void Detach(SessionTab tab, Point? at)
     {
         if (OpenWindow is null) return;
-        var page = new MainPage { Main = Owner, OpenWindow = OpenWindow, StartFileDrag = StartFileDrag, PickSavePath = PickSavePath };
+        var shell = new Shell(Workspace) { IsMain = false, OpenWindow = OpenWindow, StartFileDrag = StartFileDrag, PickSavePath = PickSavePath };
         Take(tab);
-        page._tabs.Value = [tab];
-        page._active.Value = tab;
-        Owner._windows.Value = [.. Owner._windows.Value, page];
-        OpenWindow(page, at);
+        shell._tabs.Value = [tab];
+        shell._active.Value = tab;
+        Workspace.Windows.Value = [.. Workspace.Windows.Value, shell];
+        OpenWindow(shell, at);
         CloseIfEmpty();
     }
 
     /// <summary>独立窗口打开后，接管已经放在里面的标签。</summary>
-    void MountDetached()
+    void TakeOver()
     {
         foreach (var tab in _tabs.Value) Own(tab);
         if (_active.Value is { } active)
@@ -78,7 +63,7 @@ public sealed partial class MainPage
 
     void ShowTitle()
     {
-        if (Main is not null && HostWindow is { } window && _active.Value is { } tab) window.Title = tab.Profile.DisplayName;
+        if (!IsMain && HostWindow is { } window && _active.Value is { } tab) window.Title = tab.Profile.DisplayName;
     }
 
     /// <summary>从这个窗口拿走标签，连接保持不变。</summary>
@@ -95,11 +80,11 @@ public sealed partial class MainPage
 
     void CloseIfEmpty()
     {
-        if (Main is not null && _tabs.Value.Count == 0) HostWindow?.Close();
+        if (!IsMain && _tabs.Value.Count == 0) HostWindow?.Close();
     }
 
     /// <summary>收下别的窗口的标签。</summary>
-    void Adopt(SessionTab tab, MainPage from, int index)
+    void Adopt(SessionTab tab, Shell from, int index)
     {
         from.Take(tab);
         Own(tab);
@@ -114,7 +99,7 @@ public sealed partial class MainPage
     /// <summary>把独立窗口里的标签都放回主窗口。</summary>
     void ReturnToMain()
     {
-        if (Main is not { } main) return;
+        var main = Workspace.Main;
         var active = _active.Value;
         foreach (var tab in _tabs.Value) main.Adopt(tab, this, int.MaxValue);
         if (active is not null) main.Activate(active);
@@ -153,11 +138,19 @@ public sealed partial class MainPage
         Activate(tab);
     }
 
-    /// <summary>点标签：已经显示着时把键盘焦点给它。</summary>
-    void SwitchTo(SessionTab tab)
+    bool _clickedPane;
+
+    /// <summary>点分屏里的另一格就切换过去；画面和命令行自己会处理点击，所以要先看到。</summary>
+    void ClickPane(PointerEvent e)
     {
-        if (tab == _active.Value) tab.FocusRemote();
-        else Activate(tab);
+        if (_active.Value is not { } active) return;
+        SessionTab? tab = null;
+        for (var element = e.Target as Element; element is not null && tab is null; element = element.Parent)
+            if (element.Id is { } id && id.StartsWith("pane-tab-item-", StringComparison.Ordinal)) tab = _tabs.Value.Find(t => "pane-" + TabId(t) == id);
+        if (tab is null || tab == active) return;
+        _clickedPane = true;
+        Activate(tab);
+        Root?.Host?.Dispatcher?.Post(() => _clickedPane = false);
     }
 
     static string Percent(double value) => (value * 100).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "%";
@@ -202,7 +195,7 @@ public sealed partial class MainPage
 
     /// <param name="Page">放进这个窗口；null 表示打开新窗口。</param>
     /// <param name="Beside">和它并排；null 表示放进标签栏的 <paramref name="Index"/>。</param>
-    sealed record TabTarget(MainPage? Page, int Index, SessionTab? Beside, PaneSide Side, PaneBox Preview);
+    sealed record TabTarget(Shell? Page, int Index, SessionTab? Beside, PaneSide Side, PaneBox Preview);
 
     readonly State<bool> _stripTarget = new(false); // 别的窗口的标签会放进来
     readonly State<string> _tabHint = new("");
@@ -211,14 +204,14 @@ public sealed partial class MainPage
     /// <summary>指针在屏幕上的位置。各个窗口的边框一样大，相减时抵消，所以不用管标题栏有多高。</summary>
     Point? OnScreen(Point at) => HostWindow?.Position is { } origin ? new(at.X + origin.X, at.Y + origin.Y) : null;
 
-    bool Contains(Point at) => Root?.RootElement.GetBoundingClientRect().Contains(at) == true;
+    internal bool Contains(Point at) => Root?.RootElement.GetBoundingClientRect().Contains(at) == true;
 
     TabTarget? FindTarget(SessionTab tab, Point at)
     {
         if (Contains(at)) return TargetAt(tab, at, own: true);
         if (OpenWindow is null) return null;
         if (OnScreen(at) is { } screen)
-            foreach (var page in Pages)
+            foreach (var page in Workspace.Windows.Value)
                 if (page != this && page.HostWindow is { WindowState: not WindowState.Minimized } window
                     && new Point(screen.X - window.Position.X, screen.Y - window.Position.Y) is var there && page.Contains(there))
                     return page.TargetAt(tab, there, own: false);
@@ -228,10 +221,10 @@ public sealed partial class MainPage
     TabTarget? TargetAt(SessionTab tab, Point at, bool own)
     {
         var whole = own ? null : new TabTarget(this, _tabs.Value.Count, null, default, default);
-        if (at.Y < ToolbarHeight || _active.Value is not { } active || _paneArea.Current is not { } area)
+        if (at.Y < StripHeight || _active.Value is not { } active || _paneArea.Current is not { } area)
         {
             if (own) return null; // 自己的标签栏里是排序
-            var items = _tabs.Value.Select(t => Search(Root!.RootElement, TabId(t))?.GetBoundingClientRect()).ToList();
+            var items = _tabs.Value.Select(t => Ui.Modal.Find(Root!.RootElement, TabId(t))?.GetBoundingClientRect()).ToList();
             int index = items.FindIndex(b => b is { } box && at.X < box.X + box.Width / 2);
             return whole! with { Index = index < 0 ? items.Count : index };
         }
@@ -260,7 +253,7 @@ public sealed partial class MainPage
     void ShowTarget(TabTarget? target)
     {
         _tabTarget = target;
-        foreach (var page in Pages)
+        foreach (var page in Workspace.Windows.Value)
         {
             page._splitPreview.Value = target?.Page == page && target.Beside is not null ? target.Preview : null;
             page._stripTarget.Value = target?.Page == page && target.Beside is null;
@@ -274,7 +267,7 @@ public sealed partial class MainPage
         {
             const int GrabX = 120, GrabY = 24; // 新窗口的标签大致落在指针下面
             Point? corner = OnScreen(at) is { } screen ? new(screen.X - GrabX, screen.Y - GrabY) : null;
-            if (Main is not null && _tabs.Value.Count == 1) // 整个窗口只有它，挪窗口就行
+            if (!IsMain && _tabs.Value.Count == 1) // 整个窗口只有它，挪窗口就行
             {
                 if (corner is { } to && HostWindow is { } window) window.Position = to;
             }

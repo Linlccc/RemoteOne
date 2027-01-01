@@ -10,28 +10,27 @@ namespace RemoteOne;
 /// <param name="takesFocus">出现时要不要拿键盘焦点；分屏时只有一个可以。</param>
 /// <param name="write">把用户的输入交给谁；null 表示直接发给这个会话。</param>
 public sealed partial class TerminalScreen(
-    Terminal terminal, State<int> fontSize, Action<TerminalScreen>? mounted = null, Func<KeyEvent, bool>? shortcut = null,
-    Func<bool>? takesFocus = null, State<TerminalLook>? look = null, Action<byte[]>? write = null) : Component
+    Terminal terminal, Func<int> fontSize, Action<TerminalScreen>? mounted = null, Func<KeyEvent, bool>? shortcut = null,
+    Func<bool>? takesFocus = null, Func<TerminalLook>? look = null, Action<byte[]>? write = null) : Component
 {
     // 各系统自带的等宽字体，用找到的第一个
     const string Fonts = "ui-monospace, SFMono-Regular, Menlo, Cascadia Mono, Consolas, DejaVu Sans Mono, Liberation Mono, monospace";
 
     TerminalView? _view;
 
-    // 控件的外框靠 Arc 主题的类撑开。那套主题会改动整个界面的样式，所以不注册它，直接写在这里
     TerminalView CreateView() => new()
     {
         Backend = terminal.Screen,
         FillContainer = true,
         ShowBorder = false,
-        FontFamily = look?.Value.Font is { Length: > 0 } font ? $"{font}, {Fonts}" : Fonts,
-        FontSize = fontSize.Value,
+        FontFamily = look?.Invoke().Font is { Length: > 0 } font ? $"{font}, {Fonts}" : Fonts,
+        FontSize = fontSize(),
         ForwardBackendOutput = true,
         AllowOsc52ClipboardWrite = false, // 远端程序不能悄悄改写本机剪贴板
         OnData = Send,
         OnLinkClick = OpenLink,
         OnViewportSizeChanged = terminal.Resize,
-        Rest = new() { ["style"] = "display:flex; flex-direction:column; width:100%; height:100%; min-width:0; min-height:0; overflow:hidden" },
+        Rest = new() { ["style"] = "width:100%; height:100%" },
     };
 
     void Send(byte[] input)
@@ -97,14 +96,14 @@ public sealed partial class TerminalScreen(
     /// <summary>松开鼠标时选区已经定下来，但控件可能在这之后才处理，所以排到后面再看。</summary>
     void CopySelection() => Root?.Host?.Dispatcher?.Post(async () =>
     {
-        if (look?.Value.CopyOnSelect != true || _view is not { } view || string.IsNullOrEmpty(terminal.Screen.GetSelectedText(TextFormat.Plain))) return;
+        if (look?.Invoke().CopyOnSelect != true || _view is not { } view || string.IsNullOrEmpty(terminal.Screen.GetSelectedText(TextFormat.Plain))) return;
         try { await view.CopySelectionAsync(); }
         catch (Exception) { }
     });
 
     protected override Node Build()
     {
-        if (look is not null) terminal.Apply(look.Value);
+        if (look is not null) terminal.Apply(look());
         var view = CreateView();
         _view ??= view; // 之后再创建的只是用来更新属性，显示着的一直是第一个
         return new Div

@@ -58,13 +58,13 @@ public sealed class Terminal : IDisposable
     public void Resize(int columns, int rows)
     {
         if (_disposed) return;
-        KeepTextInPlace(Screen.Rows - rows);
+        if (columns == Screen.Columns) KeepTextInPlace(Screen.Rows - rows); // 列数也变时它会重新排版，自己会先去掉底部的空行
         Screen.Resize(columns, rows);
         Session.Resize(columns, rows);
     }
 
     /// <summary>
-    /// 行数变少时，AwAUI.Arc.Terminal 0.3.11 总是把最上面的几行推进回滚区，哪怕下面都是空行，刚登录看到的内容就这样不见了。
+    /// 行数变少时，AwAUI.Arc.Terminal 0.4.1 总是把最上面的几行推进回滚区，哪怕下面都是空行，刚登录看到的内容就这样不见了。
     /// 所以先把底部的空行挪到最上面，让它推走的是空行。
     /// </summary>
     void KeepTextInPlace(int removed)

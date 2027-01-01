@@ -13,7 +13,7 @@ namespace RemoteOne;
 /// 公开成员只在界面线程上使用。
 /// </summary>
 /// <param name="filesTarget">画面会话传文件用的 SSH 连接，用到时才求值；没有选用时为 null。</param>
-internal sealed class SessionTab(
+public sealed class SessionTab(
     ConnectionProfile profile, Credentials credentials, UIHost initialHost, IDispatcher dispatcher, CertificateTrustStore trust, SshTarget? jump = null,
     Func<SshTarget>? filesTarget = null, Func<TerminalLook>? terminalSettings = null)
 {
@@ -219,8 +219,8 @@ internal sealed class SessionTab(
             accepts = !DragsOwnFiles;
             return accepts ? $"把{Dragged.Describe(e.Data)}经 SSH {(RemoteDrag.Current is null ? "上传到" : "复制到")} {UploadTarget}" : null;
         }
-        if (profile.Protocol == RemoteProtocol.Vnc) return "VNC 本身不能传文件。请在这条连接的“其他选项”里选一条传文件用的 SSH 连接";
-        if (OperatingSystem.IsLinux()) return "Linux 上不能粘贴文件到 RDP。请在这条连接的“其他选项”里选一条传文件用的 SSH 连接";
+        if (profile.Protocol == RemoteProtocol.Vnc) return "VNC 本身不能传文件。请在这条连接的“本机资源”里选一条传文件用的 SSH 连接";
+        if (OperatingSystem.IsLinux()) return "Linux 上不能粘贴文件到 RDP。请在这条连接的“本机资源”里选一条传文件用的 SSH 连接";
         if (!profile.SyncClipboard || !profile.TransferFiles) return "请先在这条连接里打开“同步剪贴板”和“复制粘贴文件”，再重新连接";
         if (_rdpClipboard is null) return "系统剪贴板打不开，不能传文件";
         accepts = true;
@@ -350,6 +350,9 @@ internal sealed class SessionTab(
 
     /// <summary>显示在标签上的状态，已连接时为空。</summary>
     public string Status => _prompt.Value is not null ? "等待确认" : _questions.Value is not null ? "等待填写" : _status.Value;
+
+    /// <summary>正在连接，还没有画面可以看，也不需要用户做什么。</summary>
+    public bool IsConnecting => Session is not null && _prompt.Value is null && _questions.Value is null && _status.Value.Length > 0;
 
     /// <summary>会话正常结束（例如在远端注销），没有错误要给用户看。</summary>
     public event Action<SessionTab>? Ended;

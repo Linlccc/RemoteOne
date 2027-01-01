@@ -9,12 +9,14 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../../packaging/icon.png" LogicalName="icon.png" />
+    <AwAUIGlobalStylesheet Include="Styles/app.css" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="AwAUI.Arc.Terminal" Version="0.3.11" />
-    <PackageReference Include="AwAUI.Desktop.App" Version="0.3.32" />
-    <PackageReference Include="AwAUI.Icons.Lucide" Version="0.3.32" />
-    <PackageReference Include="AwAUI.Markup" Version="0.3.32" />
+    <PackageReference Include="AwAUI.Arc.Primitives" Version="0.4.1" />
+    <PackageReference Include="AwAUI.Arc.Terminal" Version="0.4.1" />
+    <PackageReference Include="AwAUI.Desktop.App" Version="0.4.2" />
+    <PackageReference Include="AwAUI.Icons.Lucide" Version="0.4.2" />
+    <PackageReference Include="AwAUI.Markup" Version="0.4.2" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\RemoteOne.Core\RemoteOne.Core.csproj" />

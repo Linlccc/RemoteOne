@@ -20,9 +20,9 @@ public sealed class WindowTests : IDisposable
 
     sealed class TestApp(string directory) : Application
     {
-        protected override Node CreateMainView() => new MainPage
+        protected override Node CreateMainView() => new Shell(new Workspace(directory, Path.Combine(directory, "ssh")))
         {
-            DataDirectory = directory, SshDirectory = Path.Combine(directory, "ssh"),
+            IsMain = true,
             OpenWindow = (page, at) => new Window(new WindowOptions { Size = new Size(800, 500), Position = at, StartupLocation = WindowStartupLocation.Manual }) { Content = page }.Show(),
         };
 
@@ -41,7 +41,7 @@ public sealed class WindowTests : IDisposable
             finally { app.Lifetime!.Shutdown(); }
         });
         AwAppBuilder.Create().UsePlatform(_platform).UseSoftwareRenderer().UseSynchronizationContext().UseShutdownMode(ShutdownMode.OnMainWindowClose)
-            .ConfigureHost((host, _) => host.Root.Diagnostic += d => { if (d.Severity == DiagnosticSeverity.Error) _errors.Add(d.ToString()!); })
+            .ConfigureHost((host, _) => { host.Root.Diagnostic += d => { if (d.Severity == DiagnosticSeverity.Error) _errors.Add(d.ToString()!); }; TestTheme.Use(host); })
             .RunApplication(app);
         if (failure is not null) throw new Exception(failure.Message, failure);
     }
@@ -64,7 +64,11 @@ public sealed class WindowTests : IDisposable
     async Task Click(int window, string id)
     {
         await Until(() => Find(window, id) is not null, id);
-        var at = Center(Find(window, id)!);
+        await ClickAt(window, Center(Find(window, id)!));
+    }
+
+    async Task ClickAt(int window, Point at)
+    {
         Send(window, RawPointerEventType.Move, at, PointerButtons.None, PointerButtons.None);
         Send(window, RawPointerEventType.Down, at, PointerButtons.Left, PointerButtons.Left);
         Send(window, RawPointerEventType.Up, at, PointerButtons.Left, PointerButtons.None);
@@ -100,7 +104,8 @@ public sealed class WindowTests : IDisposable
     async Task OpenVnc(FakeVncServer server, string name)
     {
         await Click(0, "new-profile");
-        await Click(0, "protocol-vnc");
+        await Until(() => ShellTests.Slot(Windows[0].Host!.Root.RootElement, "arc-segmented-item", "VNC") is not null, "表单");
+        await ClickAt(0, Center(ShellTests.Slot(Windows[0].Host!.Root.RootElement, "arc-segmented-item", "VNC")!));
         foreach (var (id, text) in new[] { ("host", "127.0.0.1"), ("port", server.Port.ToString()), ("name", name) })
         {
             await Click(0, id);
@@ -118,7 +123,7 @@ public sealed class WindowTests : IDisposable
         Run(async () =>
         {
             await OpenVnc(first, "甲");
-            await Click(0, "new-tab");
+            await Click(0, "home");
             await OpenVnc(second, "乙");
 
             // 拖出窗口
@@ -126,7 +131,7 @@ public sealed class WindowTests : IDisposable
             await Until(() => Windows.Count == 2 && Find(1, "tab-0") is not null, "新窗口");
             Assert.Equal("乙", Windows[1].Title);
             Assert.Null(Find(0, "tab-1"));
-            Assert.Null(Find(1, "new-tab"));
+            Assert.Null(Find(1, "home"));
             Assert.Equal(new Point(1300 + 100 - 120, 300 + 100 - 24), Windows[1].Position);
             while (second.Keys.TryTake(out _)) { }
             Native(1).TypeKey(PhysicalKey.KeyB);
@@ -154,9 +159,9 @@ public sealed class WindowTests : IDisposable
 
             // 关主窗口会结束程序，先问
             Native(0).Close();
-            await Until(() => Find(0, "close-all") is not null, "先确认");
+            await Until(() => Find(0, "confirm-ok") is not null, "先确认");
             Screenshot(0, "window-close");
-            await Click(0, "close-cancel");
+            await Click(0, "confirm-cancel");
             Assert.Equal(2, Windows.Count);
 
             await Click(1, "return-main");

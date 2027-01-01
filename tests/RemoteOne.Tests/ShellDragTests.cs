@@ -6,7 +6,7 @@ using RemoteOne.Core;
 namespace RemoteOne.Tests;
 
 /// <summary>窗口里面的拖放：文件面板、标签、命令行、分屏和卡片。</summary>
-public sealed partial class MainPageTests
+public sealed partial class ShellTests
 {
     const DragDropEffects CopyOrMove = DragDropEffects.Copy | DragDropEffects.Move;
 
@@ -111,7 +111,7 @@ public sealed partial class MainPageTests
         File.WriteAllText(second.PathOf("folder/sub/x.txt"), "deep");
         _app.Page.StartFileDrag = (_, _) => _dragging.Task;
         OpenSsh(first);
-        Click("new-tab");
+        Click("home");
         OpenSsh(second);
         Click("toggle-files");
         Until(() => Find("file-folder") is not null, "列出文件");
@@ -177,7 +177,7 @@ public sealed partial class MainPageTests
     void OpenVnc(FakeVncServer server, string name)
     {
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Fill("name", name);
@@ -193,7 +193,7 @@ public sealed partial class MainPageTests
         using var first = new FakeVncServer();
         using var second = new FakeVncServer();
         OpenVnc(first, "左边");
-        Click("new-tab");
+        Click("home");
         OpenVnc(second, "右边");
 
         var area = Find("panes")!.GetBoundingClientRect();
@@ -260,7 +260,7 @@ public sealed partial class MainPageTests
         using var first = new FakeVncServer();
         using var second = new FakeVncServer();
         OpenVnc(first, "甲");
-        Click("new-tab");
+        Click("home");
         OpenVnc(second, "乙");
         var to = new Point(Center(Find("tab-1")!).X + 30, Center(Find("tab-1")!).Y);
         DragMouse("tab-0", to, release: false);
@@ -302,7 +302,7 @@ public sealed partial class MainPageTests
         {
             var at = Center(Find(CardOf(name))!);
             foreach (var (type, held) in new[] { (RawPointerEventType.Move, PointerButtons.None), (RawPointerEventType.Down, PointerButtons.Left), (RawPointerEventType.Up, PointerButtons.None) })
-                _window.SendPointer(new RawPointerEvent(type, PointerType.Mouse, 1, at, type == RawPointerEventType.Move ? PointerButtons.None : PointerButtons.Left, held, KeyModifiers.Control, _clock.Now));
+                _window.SendPointer(new RawPointerEvent(type, PointerType.Mouse, 1, at, type == RawPointerEventType.Move ? PointerButtons.None : PointerButtons.Left, held, OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control, _clock.Now));
             Frames();
         }
     }

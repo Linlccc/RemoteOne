@@ -1,0 +1,31 @@
+@{ if (!_started) Start(); }
+<Modal Title="@Request.Title" Focus="new-group-name" OnClose="@OnClose">
+    <TextField Bare="true" Id="new-group-name" Label="名称" Placeholder="名称" Value="@_name.Value" Changed="@(text => _name.Value = text)" Submit="@Done" />
+    <Footer>
+        <Btn Id="new-group-cancel" Text="取消" OnClick="@OnClose" />
+        <Btn Id="new-group-ok" Kind="primary" Text="确定" Disabled="@(_name.Value.Trim().Length == 0)" OnClick="@Done" />
+    </Footer>
+</Modal>
+
+@code {
+    public NameRequest Request { get; set; } = null!;
+    public Action? OnClose { get; set; }
+
+    readonly State<string> _name = new("");
+
+    bool _started;
+
+    /// <summary>第一次显示之前按传进来的内容填好。</summary>
+    void Start()
+    {
+        _started = true;
+        _name.Value = Request.Value;
+    }
+
+    void Done()
+    {
+        if (_name.Value.Trim() is not { Length: > 0 } name) return;
+        OnClose?.Invoke();
+        Request.Done(name);
+    }
+}

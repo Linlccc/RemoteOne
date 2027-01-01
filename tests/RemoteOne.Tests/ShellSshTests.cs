@@ -7,7 +7,7 @@ using RemoteOne.Core;
 namespace RemoteOne.Tests;
 
 /// <summary>SSH 的界面，连真实的 sshd。</summary>
-public sealed partial class MainPageTests
+public sealed partial class ShellTests
 {
     HeadlessStorageProvider Storage => _platform.HeadlessStorageProvider;
 
@@ -22,7 +22,7 @@ public sealed partial class MainPageTests
     void OpenSsh(LocalSshd server)
     {
         Click("new-profile");
-        Click("protocol-ssh");
+        Segment("SSH");
         Fill("host", "127.0.0.1");
         Fill("port", server.Port.ToString());
         Fill("username", Environment.UserName);
@@ -30,7 +30,7 @@ public sealed partial class MainPageTests
         Click("connect");
         Until(() => Find("cert-trust") is not null, "询问指纹");
         Click("cert-trust");
-        Until(() => _app.Page.ActiveTerminal is not null && Lines().Contains("ready>"), "连上");
+        Until(() => _app.Page.ActiveTab?.Terminal is not null && Lines().Contains("ready>"), "连上");
     }
 
     void TypePath(string id, string path)
@@ -178,8 +178,7 @@ public sealed partial class MainPageTests
         Until(() => Find("message") is not null, "导入");
         Assert.Contains(Profiles.Load(), p => p.Host == "10.0.0.9");
         DropOn("main", other);
-        Until(() => Find("error") is not null, "说明不能导入");
-        Assert.Contains("a.txt", TextOf(Find("error")!));
+        Until(() => TextOf(Find("message")!).Contains("a.txt"), "说明不能导入");
 
         Click("new-profile");
         Assert.Equal(DragDropEffects.None, DropOn("main", rdp)); // 正在填表单时不接收
@@ -192,9 +191,9 @@ public sealed partial class MainPageTests
         using FakeVncServer a = new(), b = new(), c = new();
         foreach (var (server, name) in new[] { (a, "A"), (b, "名字很长的一台电脑"), (c, "C") })
         {
-            if (Find("new-tab") is not null) Click("new-tab");
+            if (Find("home") is not null) Click("home");
             Click("new-profile");
-            Click("protocol-vnc");
+            Segment("VNC");
             Fill("host", "127.0.0.1");
             Fill("port", server.Port.ToString());
             Fill("name", name);
@@ -269,7 +268,7 @@ public sealed partial class MainPageTests
         dragged = [];
         DragMouse("file-docs", new Point(100, 300), release: false);
         Assert.Equal("docs", Assert.Single(dragged).Name);
-        _app.Page.ActiveFiles!.Select(_app.Page.ActiveFiles.Matches.Find(f => f.Name == "notes.txt")!, add: true);
+        _app.Page.ActiveTab!.Files!.Select(_app.Page.ActiveTab!.Files.Matches.Find(f => f.Name == "notes.txt")!, add: true);
         Frames();
         DragMouse("file-docs", new Point(100, 300), release: false);
         Assert.Equal(["docs", "notes.txt"], dragged.Select(f => f.Name));
@@ -338,7 +337,7 @@ public sealed partial class MainPageTests
         string key = Path.Combine(_directory, "my_key");
         File.WriteAllText(key, "x");
         Click("new-profile");
-        Click("protocol-ssh");
+        Segment("SSH");
         Assert.NotEqual(DragDropEffects.None, DropOn("key-file", key, "drop-key"));
         Assert.Equal(key, ((InputElement)Find("key-file")!).Value);
         Assert.Equal(DragDropEffects.None, DropOn("key-file", _directory));
@@ -369,14 +368,14 @@ public sealed partial class MainPageTests
         Assert.Null(Find("terminal-search-text"));
 
         Click("terminal-search");
-        Click("new-tab");
+        Click("home");
         Click("tab-0");
         Assert.Null(Find("terminal-search-text")); // 换了标签就收起
 
         _window.TypeKey(PhysicalKey.Equal, main);
         _window.TypeKey(PhysicalKey.Equal, main);
         Frames();
-        Click("font-larger");
+        Menu("more", "放大文字");
         Assert.Equal(17, new ViewSettingsStore(Path.Combine(_directory, "view.json")).Load().TerminalFontSize);
         Screenshot("terminal-large");
         Assert.StartsWith("ready> printf", Lines()); // 内容还在原来的位置
@@ -391,9 +390,8 @@ public sealed partial class MainPageTests
     public void Port_forwards_are_checked_and_saved()
     {
         Click("new-profile");
-        Click("protocol-ssh");
+        Segment("SSH");
         Fill("host", "server");
-        ClickInForm("more-options");
         ClickInForm("forward-listen");
         _window.TypeText("8080");
         ClickInForm("forward-target");
@@ -404,7 +402,7 @@ public sealed partial class MainPageTests
         Click("save");
         Frames();
         Assert.Contains("端口转发", TextOf(Find("error")!));
-        ClickInForm("forward-dynamic");
+        Segment("SOCKS");
         ClickInForm("forward-listen");
         _window.TypeKey(PhysicalKey.End);
         for (int i = 0; i < 5; i++) _window.TypeKey(PhysicalKey.Backspace);
@@ -436,7 +434,7 @@ public sealed partial class MainPageTests
             Until(() => Find("cert-trust") is not null, "询问指纹");
             Click("cert-trust");
         }
-        Until(() => _app.Page.ActiveTerminal is not null && Lines().Contains("ready>"), "连上");
+        Until(() => _app.Page.ActiveTab?.Terminal is not null && Lines().Contains("ready>"), "连上");
         Click("disconnect");
         Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
@@ -470,7 +468,7 @@ public sealed partial class MainPageTests
         Click("nav-connections");
         int before = Profiles.Load().Count;
 
-        Click("import-ssh-config");
+        Menu("transfer", "从 SSH 配置导入");
         Until(() => Find("config-web") is not null, "列出电脑");
         Click("config-gate"); // 没勾选，但 web 要用
         Click("config-share");
@@ -490,7 +488,7 @@ public sealed partial class MainPageTests
         Assert.Equal(config, File.ReadAllText(Path.Combine(ssh, "config")));
 
         // 再来一次，都已经有了
-        Click("import-ssh-config");
+        Menu("transfer", "从 SSH 配置导入");
         Until(() => Find("config-web") is not null, "再次列出");
         Click("config-import");
         Assert.Contains("至少选择一台", TextOf(Find("transfer-error")!));
@@ -504,7 +502,7 @@ public sealed partial class MainPageTests
     public void Vnc_connects_through_a_saved_ssh_connection()
     {
         using var ssh = new LocalSshd();
-        using var vnc = new FakeVncServer { Width = 500, Height = 328 };
+        using var vnc = new FakeVncServer { Width = 500, Height = 330 };
         var gate = SshProfile(ssh, "入口");
         Import([new() { Name = "桌面", Protocol = RemoteProtocol.Vnc, Host = "127.0.0.1", Port = vnc.Port, JumpId = gate.Id },
             new() { Name = "另一个网络的桌面", Protocol = RemoteProtocol.Vnc, Host = "127.0.0.1", Port = vnc.Port }, gate]);
@@ -513,7 +511,6 @@ public sealed partial class MainPageTests
         Assert.Equal(stored.Single(p => p.Name == "入口").Id, stored.Single(p => p.Name == "桌面").JumpId);
 
         Click($"profile-{stored.FindIndex(p => p.Name == "桌面")}");
-        ClickInForm("more-options");
         ClickInForm("gateway");
         Screenshot("vnc-gateway");
         _window.TypeKey(PhysicalKey.Escape);
@@ -534,9 +531,8 @@ public sealed partial class MainPageTests
     public void Agent_forwarding_is_off_until_chosen()
     {
         Click("new-profile");
-        Click("protocol-ssh");
+        Segment("SSH");
         Fill("host", "server");
-        ClickInForm("more-options");
         ClickInForm("forward-agent");
         Screenshot("ssh-agent-option");
         Click("save");
@@ -553,7 +549,7 @@ public sealed partial class MainPageTests
     public void Files_dropped_on_a_vnc_screen_go_through_the_linked_ssh_connection()
     {
         using var ssh = new LocalSshd();
-        using var vnc = new FakeVncServer { Width = 500, Height = 328 };
+        using var vnc = new FakeVncServer { Width = 500, Height = 330 };
         string local = Path.Combine(_directory, "a.txt"), folder = Path.Combine(_directory, "图片");
         File.WriteAllText(local, "one");
         Directory.CreateDirectory(folder);
@@ -566,7 +562,6 @@ public sealed partial class MainPageTests
         Assert.Null(stored.Single(p => p.Name == "失效").FilesId); // 不会用上本机的其他连接
 
         Click($"profile-{stored.FindIndex(p => p.Name == "桌面")}");
-        ClickInForm("more-options");
         Screenshot("vnc-files-link");
         ClickInForm("save"); // 保存之后关联还在
         Assert.Equal(stored.Single(p => p.Name == "文件").Id, Profiles.Load().Single(p => p.Name == "桌面").FilesId);
@@ -592,16 +587,16 @@ public sealed partial class MainPageTests
     [Fact]
     public void Dropping_on_a_vnc_screen_without_a_link_explains_why_not()
     {
-        using var vnc = new FakeVncServer { Width = 500, Height = 328 };
+        using var vnc = new FakeVncServer { Width = 500, Height = 330 };
         string local = Path.Combine(_directory, "a.txt");
         File.WriteAllText(local, "one");
         Click("new-profile");
-        Click("protocol-vnc");
+        Segment("VNC");
         Fill("host", "127.0.0.1");
         Fill("port", vnc.Port.ToString());
         Click("connect");
         Until(() => vnc.UpdateRequests.Count > 0, "客户端请求画面");
-        _ = vnc.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (_, _) => 0xFF0000u));
+        _ = vnc.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 330, (_, _) => 0xFF0000u));
         Until(() => _window.Framebuffer!.GetPixel(100, 400) == Color.FromRgb(255, 0, 0), "画面显示");
         Assert.Null(Find("toggle-files"));
 
@@ -622,7 +617,7 @@ public sealed partial class MainPageTests
 
         // RDP 收到文件之后的动作：点一下放下的位置，再按 Ctrl+V
         while (vnc.Pointers.TryTake(out _)) { }
-        _app.Page.ActiveScreen!.PasteAt(new Point(600, 44 + 200));
+        _app.Page.ActiveTab!.Screen!.PasteAt(new Point(600, 40 + 200));
         Assert.Equal([(0, 300, 100), (1, 300, 100), (0, 300, 100)], Enumerable.Range(0, 3).Select(_ => vnc.Pointers.Take()));
         Assert.Equal([(0xFFE3u, true), (0x76u, true), (0x76u, false), (0xFFE3u, false)], Enumerable.Range(0, 4).Select(_ => vnc.Keys.Take()));
         Assert.Empty(_errors);
@@ -649,9 +644,10 @@ public sealed partial class MainPageTests
 
     void Import(List<ConnectionProfile> connections)
     {
-        var file = Storage.CreateTempFile("in.json", ConnectionFiles.ToJson(new ExportPackage { Connections = connections }));
+        // 临时文件放在所有测试进程共用的文件夹里，名字要不同
+        var file = Storage.CreateTempFile($"{Guid.NewGuid():N}.json", ConnectionFiles.ToJson(new ExportPackage { Connections = connections }));
         Storage.EnqueueOpenFiles(file);
-        Click("import");
+        Menu("transfer", "导入文件");
         Until(() => Find("message") is not null, "导入完成");
     }
 }

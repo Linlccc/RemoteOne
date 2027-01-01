@@ -6,7 +6,7 @@ using RemoteOne.Core;
 namespace RemoteOne.Tests;
 
 /// <summary>工具栏“更多”里的功能，以及各协议新增的选项。</summary>
-public sealed partial class MainPageTests
+public sealed partial class ShellTests
 {
     ConnectionProfile Saved(string host) => Profiles.Load().Single(p => p.Host == host);
 
@@ -14,6 +14,7 @@ public sealed partial class MainPageTests
     void Choose(string id, int steps)
     {
         ClickInForm(id);
+        Frames(20);
         for (int i = 0; i < steps; i++) _window.TypeKey(PhysicalKey.ArrowDown);
         _window.TypeKey(PhysicalKey.Enter);
         Frames(20);
@@ -31,8 +32,7 @@ public sealed partial class MainPageTests
     {
         Click("new-profile");
         Fill("host", "pc");
-        ClickInForm("more-options");
-        Choose("desktop-size", 30); // 最后一项是自定义
+        Choose("desktop-size", 6); // 最后一项是自定义
         FillInForm("desktop-width", "1920");
         Click("save");
         Assert.NotNull(Find("error")); // 没填高
@@ -63,9 +63,8 @@ public sealed partial class MainPageTests
     public void Ssh_options_are_saved()
     {
         Click("new-profile");
-        Click("protocol-ssh");
+        Segment("SSH");
         Fill("host", "box");
-        ClickInForm("more-options");
         Choose("proxy", 1);
         Click("save");
         Assert.NotNull(Find("error")); // 选了代理却没填地址
@@ -88,42 +87,36 @@ public sealed partial class MainPageTests
     [Fact]
     public void Screenshot_info_typing_and_duplicate_work_from_the_menu()
     {
-        using var server = new FakeVncServer { MaxClients = 2, Width = 500, Height = 328 };
+        using var server = new FakeVncServer { MaxClients = 2, Width = 500, Height = 330 };
         OpenVnc(server.Port);
         Until(() => server.UpdateRequests.Count > 0, "连接");
-        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 328, (x, _) => x < 250 ? 0xFF0000u : 0x0000FFu));
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 500, 330, (x, _) => x < 250 ? 0xFF0000u : 0x0000FFu));
         Until(() => _window.Framebuffer!.GetPixel(100, 400) == Color.FromRgb(255, 0, 0), "画面显示");
 
-        Click("more-keys");
-        Screenshot("menu-vnc");
         string path = Path.Combine(_directory, "shot.png");
         _app.Page.PickSavePath = name => { Assert.EndsWith(".png", name); return Task.FromResult<string?>(path); };
-        Click("screenshot");
+        Menu("more", "截图", "menu-vnc");
         Until(() => File.Exists(path) && new FileInfo(path).Length > 0, "保存截图");
         using (var image = AwAUI.Imaging.PngCodec.Decode(File.ReadAllBytes(path)))
-            Assert.Equal((500, 328, Color.FromRgb(255, 0, 0), Color.FromRgb(0, 0, 255)), (image.Width, image.Height, image.GetPixel(0, 0), image.GetPixel(499, 327)));
+            Assert.Equal((500, 330, Color.FromRgb(255, 0, 0), Color.FromRgb(0, 0, 255)), (image.Width, image.Height, image.GetPixel(0, 0), image.GetPixel(499, 329)));
 
-        Click("more-keys");
-        Click("toggle-info");
-        Until(() => Find("session-info") is { } info && TextOf(info).Contains("500 × 328"), "连接信息");
+        Menu("more", "显示连接信息");
+        Until(() => Find("session-info") is { } info && TextOf(info).Contains("500 × 330"), "连接信息");
         Screenshot("session-info");
 
         _platform.HeadlessClipboard.Text = "a中\n";
         while (server.Keys.TryTake(out _)) { }
-        Click("more-keys");
-        Click("type-clipboard");
+        Menu("keys", "逐字输入");
         foreach (var key in new[] { (0x61u, true), (0x61u, false), (0x01004e2du, true), (0x01004e2du, false), (0xff0du, true), (0xff0du, false) }) Expect(key, server.Keys);
 
-        // 原始大小：500×328 的画面在中间，不放大
-        Click("more-keys");
-        Click("toggle-actual-size");
+        // 原始大小：500×330 的画面在中间，不放大
+        Menu("more", "按原始大小显示");
         Frames();
         Screenshot("actual-size");
         Assert.NotEqual(Color.FromRgb(255, 0, 0), _window.Framebuffer!.GetPixel(100, 400));
         Assert.Equal(Color.FromRgb(255, 0, 0), _window.Framebuffer!.GetPixel(300, 400));
 
-        Click("more-keys");
-        Click("duplicate");
+        Menu("more", "再开一个");
         Assert.Equal(2, _app.Page.Tabs.Count);
         Click("disconnect");
         Until(() => _app.Page.Tabs.Count == 1, "关掉新开的");
@@ -135,13 +128,12 @@ public sealed partial class MainPageTests
     [Fact]
     public void Actual_size_pans_with_the_mouse()
     {
-        using var server = new FakeVncServer { Width = 2000, Height = 328 };
+        using var server = new FakeVncServer { Width = 2000, Height = 330 };
         OpenVnc(server.Port);
         Until(() => server.UpdateRequests.Count > 0, "连接");
-        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 2000, 328, (x, _) => x < 1000 ? 0xFF0000u : 0x0000FFu));
+        _ = server.SendUpdateAsync(FakeVncServer.Raw(0, 0, 2000, 330, (x, _) => x < 1000 ? 0xFF0000u : 0x0000FFu));
         Until(() => _window.Framebuffer!.GetPixel(100, 370) == Color.FromRgb(255, 0, 0), "画面显示");
-        Click("more-keys");
-        Click("toggle-actual-size");
+        Menu("more", "按原始大小显示");
         ClickAt(new Point(995, 372)); // 最右边
         Assert.Equal(Color.FromRgb(0, 0, 255), _window.Framebuffer!.GetPixel(10, 372));
         ClickAt(new Point(5, 372));
@@ -158,11 +150,10 @@ public sealed partial class MainPageTests
     {
         using var server = new LocalSshd();
         OpenSsh(server);
-        Click("more-keys");
         Screenshot("menu-ssh");
-        Click("open-look");
+        Menu("more", "外观");
         Choose("terminal-theme", 4);
-        Until(() => _app.Page.ActiveTerminal!.Screen.Palette.Background is { R: 0x28, G: 0x2a, B: 0x36 }, "换配色");
+        Until(() => _app.Page.ActiveTab!.Terminal!.Screen.Palette.Background is { R: 0x28, G: 0x2a, B: 0x36 }, "换配色");
         Choose("terminal-cursor", 2);
         Choose("terminal-scrollback", 1);
         Click("copy-on-select");
@@ -171,8 +162,7 @@ public sealed partial class MainPageTests
         Assert.Equal(new TerminalLook { Theme = "dracula", Cursor = TerminalCursor.Bar, Scrollback = 50_000, CopyOnSelect = true }, look);
         Click("close-look");
 
-        Click("more-keys");
-        Click("open-snippets");
+        Menu("more", "常用命令");
         Fill("snippet-command", "echo snip$((1+1))");
         Click("snippet-add");
         Screenshot("snippets");
@@ -182,14 +172,12 @@ public sealed partial class MainPageTests
         Click("close-snippets");
 
         // 再开一个，并排后同时输入
-        var first = _app.Page.ActiveTerminal!;
-        Click("more-keys");
-        Click("duplicate");
-        Until(() => _app.Page.ActiveTerminal is { } second && second != first && Lines().Contains("ready>"), "第二个连上");
+        var first = _app.Page.ActiveTab!.Terminal!;
+        Menu("more", "再开一个");
+        Until(() => _app.Page.ActiveTab?.Terminal is { } second && second != first && Lines().Contains("ready>"), "第二个连上");
         _app.Page.Split(_app.Page.Tabs[1], _app.Page.Tabs[0], PaneSide.Right);
         Frames(20);
-        Click("more-keys");
-        Click("toggle-broadcast");
+        Menu("more", "同时输入");
         Assert.NotNull(Find("broadcast-note"));
         _window.TypeText("echo both$((1+2))");
         _window.TypeKey(PhysicalKey.Enter);
