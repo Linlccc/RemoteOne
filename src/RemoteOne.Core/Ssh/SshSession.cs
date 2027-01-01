@@ -9,9 +9,11 @@ namespace RemoteOne.Core.Ssh;
 /// <summary>SSH 命令行，基于 SSH.NET。</summary>
 /// <param name="forwards">登录后打开的端口转发；打不开的只在终端里说明，不影响使用。</param>
 /// <param name="forwardAgent">让服务器上的程序使用本机 ssh-agent 里的密钥；打不开时同样只说明。</param>
-public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadOnlyList<PortForward>? forwards = null, bool forwardAgent = false) : TerminalSession
+/// <param name="environment">登录时设置的环境变量，多个“名称=值”用分号或换行隔开；服务器可以不接受。</param>
+/// <param name="startCommand">登录后自动输入的命令。</param>
+public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadOnlyList<PortForward>? forwards = null, bool forwardAgent = false,
+    string environment = "", string startCommand = "") : TerminalSession
 {
-    internal static readonly TimeSpan KeepAlive = TimeSpan.FromSeconds(15);
     static readonly TimeSpan DirectoryTimeout = TimeSpan.FromSeconds(3);
 
     readonly Lock _gate = new();
@@ -54,17 +56,18 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
         var failed = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client.ErrorOccurred += (_, e) => failed.TrySetResult(e.Exception);
-        client.KeepAliveInterval = KeepAlive;
+        client.KeepAliveInterval = target.KeepAlive;
         using var closing = new Closing(client);
 
+        var probe = SshShell.FindCharacterTypeAsync(client, $"{target.Credentials.Username}@{target.Host}:{target.Port}", ct); // 打开转发时就先去问
         StartForwards(client, ct);
-        _characterType = await SshShell.FindCharacterTypeAsync(client, ct);
+        _characterType = await probe;
         using var agent = StartAgent(client, ct);
         (int columns, int rows) = Size();
         ShellStream shell;
         try
         {
-            shell = SshShell.Open(client, (uint)columns, (uint)rows, 64 * 1024, _characterType, agent, out bool forwardsAgent);
+            shell = SshShell.Open(client, (uint)columns, (uint)rows, 64 * 1024, _characterType, ReadEnvironment(environment), agent, out bool forwardsAgent);
             if (agent is not null && !forwardsAgent) ShowAgentError("服务器不允许", ct);
         }
         catch (SshException e) { throw new RemoteSessionException("服务器没有打开命令行：" + e.Message, e) { IsNetworkFailure = !client.IsConnected }; }
@@ -86,6 +89,7 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
             try
             {
                 Raise(new SessionConnected(target.Host));
+                if (startCommand.Trim() is { Length: > 0 } command) Write(Encoding.UTF8.GetBytes(command.ReplaceLineEndings("\r") + "\r"));
                 await ReadLoopAsync(shell, ct);
             }
             finally
@@ -103,6 +107,12 @@ public sealed class SshSession(SshTarget target, ServerIdentity identity, IReadO
         string reason = failed.Task.IsCompleted ? "网络错误：" + (await failed.Task).Message : "远端关闭了连接";
         throw new RemoteSessionException(reason) { IsNetworkFailure = true };
     }
+
+    /// <summary>空行和 # 开头的忽略。</summary>
+    internal static IReadOnlyList<(string Name, string Value)> ReadEnvironment(string text) =>
+        [.. text.Split(['\n', ';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line[0] != '#' && line.IndexOf('=') > 0)
+            .Select(line => (line[..line.IndexOf('=')].Trim(), line[(line.IndexOf('=') + 1)..].Trim()))];
 
     sealed class Closing(SshClient client) : IDisposable
     {

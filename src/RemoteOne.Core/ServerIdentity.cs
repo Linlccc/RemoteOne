@@ -8,6 +8,9 @@ namespace RemoteOne.Core;
 /// <param name="via">经哪台 SSH 服务器去连，如“nas:22”；直接连时为空。内网地址在每个网络里指的电脑不同，所以分开记。</param>
 public sealed class ServerIdentity(CertificateTrustStore trustStore, Func<CertificatePrompt, Task<bool>> confirm, string via = "")
 {
+    /// <summary>登录时服务器另外提的问题（例如验证码）由它去问用户，返回每个问题的回答，用户取消时返回 null；没有设置时不回答。</summary>
+    public Func<LoginQuestions, Task<string[]?>>? Ask { get; init; }
+
     string Endpoint(string host, int port) => CertificateTrustStore.Endpoint(host, port, via);
 
     /// <summary>显示给用户看的地址。</summary>

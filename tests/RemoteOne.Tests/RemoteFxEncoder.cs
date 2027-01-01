@@ -11,6 +11,14 @@ static class RemoteFxEncoder
     /// <param name="pixel">内存里依次是 R、G、B、255 的像素。</param>
     public static (byte[] Y, byte[] Cb, byte[] Cr) Encode(Func<int, int, uint> pixel)
     {
+        var planes = Transform(pixel);
+        return (WriteFirst(planes[0]), WriteFirst(planes[1]), WriteFirst(planes[2]));
+    }
+
+    /// <summary>三个平面量化后的系数。</summary>
+    /// <param name="extrapolated">用 Windows 的那种小波变换。</param>
+    public static short[][] Transform(Func<int, int, uint> pixel, bool extrapolated = false)
+    {
         short[] y = new short[4096], cb = new short[4096], cr = new short[4096];
         for (int i = 0; i < 4096; i++)
         {
@@ -20,18 +28,102 @@ static class RemoteFxEncoder
             cb[i] = (short)Math.Round((b - luma) / 1.772 * 32);
             cr[i] = (short)Math.Round((r - luma) / 1.402 * 32);
         }
-        return (EncodePlane(y), EncodePlane(cb), EncodePlane(cr));
+        return [TransformPlane(y, extrapolated), TransformPlane(cb, extrapolated), TransformPlane(cr, extrapolated)];
     }
 
-    static byte[] EncodePlane(short[] plane)
+    static short[] TransformPlane(short[] plane, bool extrapolated)
     {
         var output = new short[4096];
-        Split(plane, 32, output, 0);
-        Split(output[3072..], 16, output, 3072);
-        Split(output[3840..], 8, output, 3840);
+        if (extrapolated)
+        {
+            SplitExtrapolated(plane, 33, 31, output, 0);
+            SplitExtrapolated(output[3007..], 17, 16, output, 3007);
+            SplitExtrapolated(output[3807..], 9, 8, output, 3807);
+        }
+        else
+        {
+            Split(plane, 32, output, 0);
+            Split(output[3072..], 16, output, 3072);
+            Split(output[3840..], 8, output, 3840);
+        }
         for (int i = 0; i < output.Length; i++) output[i] = (short)(output[i] + (1 << Shift - 1) >> Shift);
-        for (int i = 4095; i > 4032; i--) output[i] -= output[i - 1];
+        return output;
+    }
+
+    /// <summary>第一次传的内容，省掉每个系数最低的 <paramref name="missing"/> 位。</summary>
+    public static byte[] WriteFirst(short[] coefficients, int missing = 0, int lowest = 64)
+    {
+        var output = new short[4096];
+        int start = 4096 - lowest;
+        for (int i = 0; i < 4096; i++) output[i] = (short)(i >= start ? coefficients[i] >> missing : coefficients[i] / (1 << missing));
+        for (int i = 4095; i > start; i--) output[i] -= output[i - 1];
         return WriteCoefficients(output);
+    }
+
+    /// <summary>补上之前省掉的 <paramref name="missing"/> 位，还省掉 <paramref name="still"/> 位。</summary>
+    public static (byte[] Sparse, byte[] Bits) WriteUpgrade(short[] coefficients, int missing, int still, int lowest = 64)
+    {
+        List<bool> sparse = [], bits = [];
+        int count = missing - still, parameter = 8, zeros = 0;
+        void Zeros()
+        {
+            for (; zeros >= 1 << (parameter >> 3); parameter = Math.Min(parameter + 4, 80))
+            {
+                sparse.Add(false);
+                zeros -= 1 << (parameter >> 3);
+            }
+            sparse.Add(true);
+            for (int i = (parameter >> 3) - 1; i >= 0; i--) sparse.Add((zeros >> i & 1) != 0);
+            parameter = Math.Max(parameter - 6, 0);
+            zeros = 0;
+        }
+
+        for (int i = 0; i < 4096; i++)
+        {
+            int value = coefficients[i];
+            if (i < 4096 - lowest && value / (1 << missing) == 0)
+            {
+                int magnitude = Math.Abs(value) >> still;
+                if (magnitude == 0)
+                {
+                    zeros++;
+                    continue;
+                }
+                Zeros();
+                sparse.Add(value < 0);
+                for (int n = 1; n < magnitude; n++) sparse.Add(false);
+                if (magnitude < (1 << count) - 1) sparse.Add(true);
+                continue;
+            }
+            int rest = (i < 4096 - lowest ? Math.Abs(value) : value) >> still & (1 << count) - 1;
+            for (int n = count - 1; n >= 0; n--) bits.Add((rest >> n & 1) != 0);
+        }
+        if (zeros > 0) Zeros();
+        return (Pack(sparse), Pack(bits));
+    }
+
+    /// <summary>另一种小波变换一层：低频多一两个，依次写出 HL、LH、HH、LL。</summary>
+    static void SplitExtrapolated(short[] input, int low, int high, short[] output, int at)
+    {
+        int size = low + high;
+        var columns = new short[size * size];
+        for (int x = 0; x < size; x++) SplitLineExtrapolated(input, x, size, low, high, columns, x, x + low * size, size);
+        for (int row = 0; row < low; row++)
+            SplitLineExtrapolated(columns, row * size, 1, low, high, output, at + high * low * 2 + high * high + row * low, at + row * high, 1);
+        for (int row = 0; row < high; row++)
+            SplitLineExtrapolated(columns, (low + row) * size, 1, low, high, output, at + high * low + row * low, at + high * low * 2 + row * high, 1);
+    }
+
+    static void SplitLineExtrapolated(short[] input, int start, int step, int low, int high, short[] output, int lowAt, int highAt, int outputStep)
+    {
+        int In(int i) => input[start + i * step];
+        int High(int i) => output[highAt + i * outputStep];
+        void Low(int i, int value) => output[lowAt + i * outputStep] = (short)value;
+        for (int i = 0; i < high; i++) output[highAt + i * outputStep] = (short)(In(i * 2 + 1) - (In(i * 2) + In(i * 2 + 2) >> 1) >> 1);
+        Low(0, In(0) + High(0));
+        for (int i = 1; i < high; i++) Low(i, In(i * 2) + (High(i - 1) + High(i) >> 1));
+        Low(high, In(high * 2) + (low == high + 1 ? High(high - 1) : High(high - 1) >> 1));
+        if (low > high + 1) Low(high + 1, 2 * In(low + high - 1) - In(low + high - 2));
     }
 
     /// <summary>小波变换一层，依次写出 HL、LH、HH、LL。</summary>
@@ -109,6 +201,11 @@ static class RemoteFxEncoder
             run = Math.Max(run - 6, 0);
         }
 
+        return Pack(bits);
+    }
+
+    static byte[] Pack(List<bool> bits)
+    {
         var output = new byte[(bits.Count + 7) / 8];
         for (int i = 0; i < bits.Count; i++)
             if (bits[i]) output[i / 8] |= (byte)(0x80 >> i % 8);

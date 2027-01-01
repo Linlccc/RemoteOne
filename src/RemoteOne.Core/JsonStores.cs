@@ -54,14 +54,40 @@ public sealed record ViewSettings
 
     /// <summary>命令行的字号，0 表示默认。</summary>
     public int TerminalFontSize { get; init; }
+
+    public TerminalLook Terminal { get; init; } = new();
+
+    /// <summary>命令行里点一下就输入的命令。</summary>
+    public List<Snippet> Snippets { get; init; } = [];
 }
+
+public enum TerminalCursor { Default, Block, Bar, Underline }
+
+/// <summary>命令行的外观和习惯，对所有 SSH 连接有效。</summary>
+public sealed record TerminalLook
+{
+    /// <summary>配色的名字，空表示默认。</summary>
+    public string Theme { get; init; } = "";
+
+    /// <summary>字体，空表示用系统自带的等宽字体。</summary>
+    public string Font { get; init; } = "";
+    public TerminalCursor Cursor { get; init; }
+
+    /// <summary>往回能看多少行，0 表示默认；新打开的连接才用它。</summary>
+    public int Scrollback { get; init; }
+
+    /// <summary>选中文字就复制。</summary>
+    public bool CopyOnSelect { get; init; }
+}
+
+public sealed record Snippet(string Name, string Command);
 
 /// <summary>只影响显示，读写失败都不打扰用户。</summary>
 public sealed class ViewSettingsStore(string path)
 {
     public ViewSettings Load()
     {
-        try { return JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.ViewSettings) is { CollapsedGroups: not null } saved ? saved : new(); }
+        try { return JsonSerializer.Deserialize(File.ReadAllBytes(path), StoreJson.Default.ViewSettings) is { CollapsedGroups: not null, Terminal: { Theme: not null, Font: not null }, Snippets: not null } saved ? saved : new(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return new(); }
     }
 

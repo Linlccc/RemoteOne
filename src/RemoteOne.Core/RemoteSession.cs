@@ -7,6 +7,9 @@ public sealed class RemoteSessionException(string message, Exception? inner = nu
 {
     /// <summary>网络原因造成，稍后重试可能成功；登录失败、证书不受信任等不算。</summary>
     public bool IsNetworkFailure { get; init; }
+
+    /// <summary>画面编码不支持，换一种传画面的方式重新连接就行。</summary>
+    internal bool IsUnsupportedGraphics { get; init; }
 }
 
 /// <param name="KeyFile">SSH 私钥文件；填写时 <paramref name="Password"/> 是它的口令。</param>
@@ -27,10 +30,18 @@ public enum IdentityKind
 /// <param name="Changed">和上次信任的不同。</param>
 public sealed record CertificatePrompt(string Endpoint, string Subject, string Fingerprint, bool Changed, IdentityKind Kind = IdentityKind.Certificate);
 
+/// <param name="Text">服务器给的文字，例如“Verification code:”。</param>
+/// <param name="IsEchoed">输入时可以显示出来；否则像密码一样遮住。</param>
+public sealed record LoginQuestion(string Text, bool IsEchoed);
+
+/// <param name="Instruction">服务器对这一组问题的说明，可能为空。</param>
+public sealed record LoginQuestions(string Endpoint, string Instruction, IReadOnlyList<LoginQuestion> Questions);
+
 /// <summary>远端光标：预乘 Alpha 的 BGRA 像素。尺寸为 0 表示隐藏。</summary>
 public sealed record CursorImage(int Width, int Height, int HotspotX, int HotspotY, byte[] Pixels);
 
-public sealed record SessionConnected(string DesktopName);
+/// <param name="IsSilent">用户还没答复系统的声音权限，这次连接没有声音。</param>
+public sealed record SessionConnected(string DesktopName, bool IsSilent = false);
 public sealed record FrameUpdated;
 /// <summary><paramref name="Image"/> 为 null 表示用本地默认光标。</summary>
 public sealed record CursorChanged(CursorImage? Image);

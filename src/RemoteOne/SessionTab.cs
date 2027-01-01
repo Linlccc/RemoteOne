@@ -15,7 +15,7 @@ namespace RemoteOne;
 /// <param name="filesTarget">画面会话传文件用的 SSH 连接，用到时才求值；没有选用时为 null。</param>
 internal sealed class SessionTab(
     ConnectionProfile profile, Credentials credentials, UIHost initialHost, IDispatcher dispatcher, CertificateTrustStore trust, SshTarget? jump = null,
-    Func<SshTarget>? filesTarget = null)
+    Func<SshTarget>? filesTarget = null, Func<TerminalLook>? terminalSettings = null)
 {
     static readonly int[] RetrySeconds = [1, 2, 5, 10, 15, 30];
 
@@ -36,6 +36,8 @@ internal sealed class SessionTab(
     readonly State<RemoteSession?> _session = new(null);
     readonly State<FileBrowser?> _files = new(null);
     readonly State<CertificatePrompt?> _prompt = new(null);
+    readonly State<LoginQuestions?> _questions = new(null);
+    TaskCompletionSource<string[]?>? _questionAnswer;
     readonly State<string> _status = new(""), _error = new(""), _retry = new(""), _notice = new("");
     readonly State<string?> _directory = new(null), _pendingText = new(null);
     ServerIdentity? _identity;
@@ -74,6 +76,15 @@ internal sealed class SessionTab(
     }
 
     public ConnectionProfile Profile => profile;
+
+    /// <summary>用同样的登录方式再开一个。</summary>
+    internal SessionTab Duplicate() => new(profile, credentials, Host, dispatcher, trust, jump, filesTarget, terminalSettings);
+
+    /// <summary>画面按原始大小显示，不缩放。</summary>
+    internal State<bool> ActualSize { get; } = new(profile.ActualSize);
+
+    /// <summary>显示帧率、流量和延迟。</summary>
+    internal State<bool> ShowsInfo { get; } = new(false);
     public string Password => credentials.Password;
 
     /// <summary>运行中的会话；连接失败或断开后为 null，原因在 <see cref="Error"/>。</summary>
@@ -240,11 +251,36 @@ internal sealed class SessionTab(
     /// <summary>传文件的进展，过几秒消失。</summary>
     public string Notice => _notice.Value;
 
-    async void Notify(string text, TimeSpan? time = null)
+    internal async void Notify(string text, TimeSpan? time = null)
     {
         _notice.Value = text;
         await Task.Delay(time ?? NoticeTime);
         if (_notice.Value == text) _notice.Value = "";
+    }
+
+    const int MaxTyped = 10_000, TypedAtOnce = 20;
+    static readonly TimeSpan TypingPause = TimeSpan.FromMilliseconds(15);
+
+    /// <summary>把本机剪贴板里的文字一个个敲给远端，用在登录界面等不能粘贴的地方。分批发，远端的程序才跟得上。</summary>
+    internal async void TypeClipboard()
+    {
+        if (Session is not DesktopSession session || profile.ViewOnly || Host.Window.Clipboard is not { } clipboard) return;
+        try
+        {
+            string text = (await clipboard.GetTextAsync() ?? "").ReplaceLineEndings("\n");
+            Screen?.Focus();
+            if (text.Length == 0) { Notify("剪贴板里没有文字"); return; }
+            if (text.Length > MaxTyped) { Notify($"文字太长，最多能输入 {MaxTyped} 个字"); return; }
+            int count = 0;
+            foreach (var character in text.EnumerateRunes())
+            {
+                if (Session != session) return;
+                if (character.Value is not ('\n' or '\t') && System.Text.Rune.IsControl(character)) continue;
+                session.SendCharacter(character);
+                if (++count % TypedAtOnce == 0) await Task.Delay(TypingPause);
+            }
+        }
+        catch (Exception e) { Notify("读不到剪贴板：" + e.Message); }
     }
 
     int _pasting;
@@ -313,7 +349,7 @@ internal sealed class SessionTab(
     public string Retry => _retry.Value;
 
     /// <summary>显示在标签上的状态，已连接时为空。</summary>
-    public string Status => _prompt.Value is not null ? "等待确认" : _status.Value;
+    public string Status => _prompt.Value is not null ? "等待确认" : _questions.Value is not null ? "等待填写" : _status.Value;
 
     /// <summary>会话正常结束（例如在远端注销），没有错误要给用户看。</summary>
     public event Action<SessionTab>? Ended;
@@ -370,17 +406,20 @@ internal sealed class SessionTab(
         RdpClipboard? rdpClipboard = null;
         bool syncClipboard = profile.SyncClipboard && !profile.ViewOnly;
         bool tunneled = jump is not null && profile.Protocol != RemoteProtocol.Ssh;
-        var identity = _identity = new ServerIdentity(trust, AskAsync, tunneled ? CertificateTrustStore.Endpoint(jump!.Host, jump.Port) : "");
+        var identity = _identity = new ServerIdentity(trust, AskAsync, tunneled ? CertificateTrustStore.Endpoint(jump!.Host, jump.Port) : "") { Ask = AskQuestionsAsync };
         var gateway = tunneled ? new SshGateway(jump!, identity) : null;
+        TerminalLog? log = null;
         RemoteSession session;
         if (profile.Protocol == RemoteProtocol.Vnc)
         {
             session = new VncSession(profile.Host, profile.Port, credentials, syncClipboard,
-                identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly, profile.PreferSmoothness) { Gateway = gateway };
+                identity, profile.RequireEncryption, profile.ResizeRemote && !profile.ViewOnly, profile.PreferSmoothness,
+                profile.PreferSmoothness && profile.Quality == PictureQuality.Auto ? PictureQuality.Fast : profile.Quality, profile.IsExclusive) { Gateway = gateway };
         }
         else if (profile.Protocol == RemoteProtocol.Ssh)
         {
-            session = new SshSession(new SshTarget(profile.Host, profile.Port, credentials, jump), identity, profile.Forwards, profile.ForwardAgent);
+            log = profile.LogFolder.Length > 0 ? new(profile.LogFolder, profile.DisplayName) : null;
+            session = new SshSession(TargetOf(profile, credentials, jump), identity, profile.Forwards, profile.ForwardAgent, profile.Environment, profile.StartCommand) { Log = log };
         }
         else
         {
@@ -389,18 +428,20 @@ internal sealed class SessionTab(
             _rdpClipboard = rdpClipboard;
         }
 
-        var terminal = Terminal = session is TerminalSession commands ? new Terminal(commands, dispatcher) : null;
+        var terminal = Terminal = session is TerminalSession commands ? new Terminal(commands, dispatcher, terminalSettings?.Invoke()) : null;
         _textSync = session is DesktopSession { SyncsClipboardText: true } desktop ? new ClipboardTextSync(desktop, Host, dispatcher, () => _isActive) : null;
         long? connectedAt = null;
         session.EventRaised += e =>
         {
-            if (e is not SessionConnected) return;
+            if (e is not SessionConnected connected) return;
             connectedAt = Environment.TickCount64;
             dispatcher.Post(() =>
             {
                 _hasConnected = true;
                 _status.Value = "";
                 if (_wantsFiles) OpenFiles(); // 重连后照原样打开
+                if (session is VncSession { IgnoresExclusive: true }) Notify("Mac 不支持独占，其他人可能还连着这台电脑");
+                if (connected.IsSilent) Notify("还没有答复麦克风权限，这次连接没有声音；答复后重新连接就有", NoticeTime * 2);
             });
         };
         _error.Value = "";
@@ -413,6 +454,9 @@ internal sealed class SessionTab(
             try { await session.RunAsync(stop.Token); }
             catch (Exception e) { failure = e; } // async void：任何异常都要变成界面上的提示，否则进程会退出
         }
+        string? logError = log?.Error;
+        log?.Dispose();
+        if (logError is not null && failure is null) failure = new RemoteSessionException("会话已经结束，但没能记录下来：" + logError);
         dispatcher.Post(() =>
         {
             _textSync?.Dispose();
@@ -420,6 +464,7 @@ internal sealed class SessionTab(
             ForgetDirectory();
             if (rdpClipboard is not null) _ = ReleaseAsync(rdpClipboard, Host);
             AnswerPrompt(false);
+            AnswerQuestions(null);
             (_stop, _textSync, _rdpClipboard) = (null, null, null);
             CloseFiles();
             _session.Value = null;
@@ -437,6 +482,7 @@ internal sealed class SessionTab(
     {
         CancelRetry();
         AnswerPrompt(false);
+        AnswerQuestions(null);
         _stop?.Cancel();
     }
 
@@ -467,6 +513,46 @@ internal sealed class SessionTab(
         _prompt.Value = null;
         _promptAnswer?.TrySetResult(accept);
         _promptAnswer = null;
+    }
+
+    /// <summary>服务器在登录时提的问题，例如验证码；没有时为 null。</summary>
+    public LoginQuestions? Questions => _questions.Value;
+
+    /// <summary>填写中的回答，和问题一一对应。</summary>
+    internal List<State<string>> Answers { get; private set; } = [];
+
+    /// <param name="answers">null 表示用户取消。</param>
+    public void AnswerQuestions(string[]? answers)
+    {
+        _questions.Value = null;
+        Answers = [];
+        _questionAnswer?.TrySetResult(answers);
+        _questionAnswer = null;
+    }
+
+    internal Task<string[]?> AskQuestionsAsync(LoginQuestions questions)
+    {
+        var answer = new TaskCompletionSource<string[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        dispatcher.Post(() =>
+        {
+            if (_stop is null or { IsCancellationRequested: true }) { answer.SetResult(null); return; }
+            _questionAnswer?.TrySetResult(null); // 上一组没有回答就超时了
+            _questionAnswer = answer;
+            Answers = [.. questions.Questions.Select(_ => new State<string>(""))];
+            _questions.Value = questions;
+        });
+        return answer.Task;
+    }
+
+    /// <summary>按连接里的设置登录这台 SSH 服务器。</summary>
+    internal static SshTarget TargetOf(ConnectionProfile profile, Credentials credentials, SshTarget? jump)
+    {
+        var target = new SshTarget(profile.Host, profile.Port, credentials, jump)
+        {
+            Compress = profile.Compress,
+            Proxy = profile.Proxy == ProxyKind.None ? null : new(profile.Proxy, profile.ProxyHost, profile.ProxyPort),
+        };
+        return profile.KeepAliveSeconds > 0 ? target with { KeepAlive = TimeSpan.FromSeconds(profile.KeepAliveSeconds) } : target;
     }
 
     /// <summary>在网络线程上调用：把确认框切到界面线程，等用户回答。</summary>

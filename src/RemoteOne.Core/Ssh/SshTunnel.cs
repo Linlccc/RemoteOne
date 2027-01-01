@@ -15,7 +15,7 @@ internal sealed class SshTunnel : IDisposable
     SshTunnel(SshRoute route, SshClient client, string host, int port)
     {
         (_route, _client) = (route, client);
-        client.KeepAliveInterval = SshSession.KeepAlive;
+        client.KeepAliveInterval = route.KeepAlive;
         _port = new("127.0.0.1", 0, host, (uint)port);
         _port.Exception += (_, e) => _error = e.Exception;
         client.AddForwardedPort(_port);

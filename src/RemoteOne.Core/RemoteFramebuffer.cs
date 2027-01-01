@@ -8,6 +8,7 @@ public enum PixelOrder { Bgra, Rgba }
 public readonly record struct PixelRegion(int X, int Y, int Width, int Height)
 {
     public bool IsEmpty => Width <= 0 || Height <= 0;
+    public long Area => (long)Width * Height;
 
     public PixelRegion Union(PixelRegion other)
     {
@@ -27,7 +28,10 @@ public sealed class RemoteFramebuffer(PixelOrder order)
     public const int MaxDimension = 16384;
     const long MaxPixels = 64L << 20;
 
-    PixelRegion _dirty;
+    const int MaxDirty = 32;
+
+    /// <summary>分开记，免得角落里的时钟和光标一起变时，中间整片都要重新复制。</summary>
+    readonly List<PixelRegion> _dirty = [];
 
     public Lock Gate { get; } = new();
     public PixelOrder Order { get; } = order;
@@ -44,14 +48,28 @@ public sealed class RemoteFramebuffer(PixelOrder order)
         {
             Pixels = new byte[width * height * 4];
             (Width, Height) = (width, height);
-            _dirty = new(0, 0, width, height);
+            _dirty.Clear();
+            _dirty.Add(new(0, 0, width, height));
         }
     }
 
     /// <summary>把写过的区域并入待显示的脏区。</summary>
     public void MarkDirty(PixelRegion region)
     {
-        lock (Gate) _dirty = _dirty.Union(region);
+        if (region.IsEmpty) return;
+        lock (Gate)
+        {
+            // 合起来不比分开多复制多少的才合并；合并后的可能又能和别的合
+            for (int i = 0; i < _dirty.Count; i++)
+            {
+                var union = _dirty[i].Union(region);
+                if (_dirty.Count < MaxDirty && union.Area > (_dirty[i].Area + region.Area) * 5 / 4) continue;
+                _dirty.RemoveAt(i);
+                region = union;
+                i = -1;
+            }
+            _dirty.Add(region);
+        }
     }
 
     /// <summary>
@@ -63,15 +81,19 @@ public sealed class RemoteFramebuffer(PixelOrder order)
         lock (Gate)
         {
             if (width != Width || height != Height) return false;
-            var r = full ? new PixelRegion(0, 0, Width, Height) : _dirty;
-            _dirty = default;
-            if (r.IsEmpty) return true;
-            var source = MemoryMarshal.Cast<byte, uint>(Pixels.AsSpan());
-            for (int y = r.Y; y < r.Y + r.Height; y++)
+            if (full)
             {
-                var target = new Span<uint>((byte*)destination + (long)y * rowBytes + r.X * 4L, r.Width);
-                CopyOpaque(source.Slice(y * Width + r.X, r.Width), target);
+                _dirty.Clear();
+                _dirty.Add(new(0, 0, Width, Height));
             }
+            var source = MemoryMarshal.Cast<byte, uint>(Pixels.AsSpan());
+            foreach (var r in _dirty)
+                for (int y = r.Y; y < r.Y + r.Height; y++)
+                {
+                    var target = new Span<uint>((byte*)destination + (long)y * rowBytes + r.X * 4L, r.Width);
+                    CopyOpaque(source.Slice(y * Width + r.X, r.Width), target);
+                }
+            _dirty.Clear();
             return true;
         }
     }

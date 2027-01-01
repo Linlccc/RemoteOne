@@ -59,6 +59,12 @@ sealed class FakeVncServer : IDisposable
     /// <summary>加密握手的结果：null 表示客户端没有选择加密。</summary>
     public int? ChosenSubtype { get; private set; }
     public int Connections { get; private set; }
+    public bool Shared { get; private set; }
+
+    /// <summary>收到的同步消息、主动发送开关和带键码的按键，都不含类型字节。</summary>
+    public BlockingCollection<byte[]> Fences { get; } = [];
+    public BlockingCollection<byte[]> Continuous { get; } = [];
+    public BlockingCollection<byte[]> KeyCodes { get; } = [];
 
     public void DropClient() => _current!.Dispose();
 
@@ -143,7 +149,7 @@ sealed class FakeVncServer : IDisposable
             }
         }
 
-        await Read(s, 1);
+        Shared = (await Read(s, 1))[0] == 1;
         var init = new byte[24 + 4];
         BinaryPrimitives.WriteUInt16BigEndian(init, (ushort)Width);
         BinaryPrimitives.WriteUInt16BigEndian(init.AsSpan(2), (ushort)Height);
@@ -202,6 +208,12 @@ sealed class FakeVncServer : IDisposable
                         CutTexts.Add((length < 0, await Read(s, Math.Abs(length))));
                         break;
                     case 9: Pushes.Add((await Read(s, 15))[2] == 1); break;
+                    case 150: Continuous.Add(await Read(s, 9)); break;
+                    case 248:
+                        byte[] fence = await Read(s, 8);
+                        Fences.Add([.. fence, .. await Read(s, fence[7])]);
+                        break;
+                    case 255: KeyCodes.Add(await Read(s, 11)); break;
                     case 251:
                         byte[] size = await Read(s, 23);
                         DesktopSizes.Add((BinaryPrimitives.ReadUInt16BigEndian(size.AsSpan(1)), BinaryPrimitives.ReadUInt16BigEndian(size.AsSpan(3)), size[7..23]));
@@ -321,6 +333,9 @@ sealed class FakeVncServer : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(length, (uint)data.Length);
         return Rect(x, y, w, h, 16, [.. length, .. data]);
     }
+
+    /// <summary>Tight 矩形：控制字节和它后面的内容。</summary>
+    public static byte[] Tight(int x, int y, int w, int h, params byte[] body) => Rect(x, y, w, h, 7, body);
 
     /// <summary>只发更新的开头，矩形由 <see cref="SendRectAsync"/> 另外发。</summary>
     public async Task BeginUpdateAsync(byte rects) => await (await _client.Task).WriteAsync(new byte[] { 0, 0, 0, rects });

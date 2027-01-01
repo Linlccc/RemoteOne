@@ -24,10 +24,10 @@ public sealed class SshFiles : IDisposable
     readonly SshRoute? _ownRoute;
 
     /// <param name="ownRoute">只为传输文件而连的路，用完一起断开。</param>
-    SshFiles(SftpClient client, SshRoute? ownRoute)
+    SshFiles(SftpClient client, SshRoute? ownRoute, TimeSpan keepAlive)
     {
         (_client, _ownRoute) = (client, ownRoute);
-        client.KeepAliveInterval = SshSession.KeepAlive;
+        client.KeepAliveInterval = keepAlive;
         Home = client.WorkingDirectory;
     }
 
@@ -54,7 +54,7 @@ public sealed class SshFiles : IDisposable
 
     internal static async Task<SshFiles> OpenAsync(SshRoute route, SshRoute? ownRoute, CancellationToken ct)
     {
-        try { return new SshFiles(await route.ConnectAsync(info => new SftpClient(info), null, ct), ownRoute); }
+        try { return new SshFiles(await route.ConnectAsync(info => new SftpClient(info), null, ct), ownRoute, route.KeepAlive); }
         catch (RemoteSessionException e) when (e.InnerException is SshException and not (SshConnectionException or SshAuthenticationException or SshOperationTimeoutException))
         {
             throw new RemoteSessionException("服务器没有打开文件传输（SFTP）", e);

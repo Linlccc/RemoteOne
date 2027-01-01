@@ -1,9 +1,9 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading.Channels;
 
 namespace RemoteOne.Core.Vnc;
 
@@ -12,12 +12,18 @@ namespace RemoteOne.Core.Vnc;
 /// <param name="requireEncryption">服务器不支持加密时拒绝连接。</param>
 /// <param name="resizeRemote">让远端桌面跟随窗口改变尺寸。</param>
 /// <param name="highColor">用 16 位色传画面：数据少一些，画面更流畅，但渐变处会有色带。</param>
+/// <param name="quality">画面压缩到什么程度。Mac 用自己的编码，不受它影响。</param>
+/// <param name="exclusive">连上时断开正在看这台电脑的其他人。</param>
 public sealed class VncSession(
     string host, int port, Credentials credentials, bool syncClipboard = true,
-    ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false, bool highColor = false) : DesktopSession(PixelOrder.Bgra)
+    ServerIdentity? identity = null, bool requireEncryption = false, bool resizeRemote = false, bool highColor = false,
+    PictureQuality quality = PictureQuality.Auto, bool exclusive = false) : DesktopSession(PixelOrder.Bgra)
 {
-    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingZrle = 16, EncodingMvs = 1011, EncodingAppleKey = 1103, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
-        EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE);
+    const int EncodingRaw = 0, EncodingCopyRect = 1, EncodingTight = 7, EncodingZrle = 16, EncodingMvs = 1011, EncodingAppleKey = 1103, EncodingCursor = -239, EncodingDesktopSize = -223, EncodingExtendedDesktopSize = -308,
+        EncodingExtendedClipboard = unchecked((int)0xC0A1E5CE), EncodingLastRect = -224, EncodingFence = -312, EncodingContinuous = -313, EncodingAlphaCursor = -314,
+        EncodingKeyCodes = -258, EncodingMoreButtons = -316, EncodingLowestJpeg = -32, EncodingLowestCompression = -256;
+    const uint FenceRequest = 1u << 31, FenceKnown = 7;
+    const int MaxFence = 64;
     const byte SecurityNone = 1, SecurityVnc = 2, SecurityVeNCrypt = 19, SecurityApple = 30, SecurityAppleRsa = 33;
     // VeNCrypt 的子类型。只用带证书的 X509 系列：TLS 系列（257-259）是匿名握手，.NET 不支持，也防不了冒充
     const int VeNCryptPlain = 256, VeNCryptX509None = 260, VeNCryptX509Vnc = 261, VeNCryptX509Plain = 262;
@@ -27,7 +33,9 @@ public sealed class VncSession(
     static readonly TimeSpan PushTimeout = TimeSpan.FromSeconds(2);
     static readonly TimeSpan ResizeDelay = TimeSpan.FromMilliseconds(400);
 
-    readonly Channel<byte[]> _outgoing = Channel.CreateUnbounded<byte[]>(new() { SingleReader = true });
+    static readonly TimeSpan MeasureInterval = TimeSpan.FromSeconds(2);
+
+    readonly OutgoingQueue _outgoing = new();
     readonly byte[] _small = new byte[16];
     volatile MvsDecoder? _mvs; // 对方是 Mac 时才有值；解码出错后去掉，改用其他编码
     long _lastUpdate;
@@ -43,8 +51,12 @@ public sealed class VncSession(
     readonly Lock _clipboardGate = new();
     uint _serverClipboard; // 服务器声明的扩展剪贴板能力，0 表示不支持
     string? _clipboardText;
-    byte _buttons;
+    int _buttons;
     int _wheelX, _wheelY;
+    TightDecoder _tight = null!; // 每次连接新建
+    volatile bool _hasFence, _sendsKeyCodes, _sendsMoreButtons;
+    bool _continuous; // 服务器有变化就主动发，不用逐帧请求
+    int _jpeg; // 当前要求的 JPEG 画质，0 到 9；-1 表示不用有损压缩
 
     /// <summary>服务器支持 VeNCrypt，但没有我们能用的子类型。要重新连接才能改选其他认证方式。</summary>
     sealed class EncryptionUnavailableException : Exception;
@@ -63,11 +75,19 @@ public sealed class VncSession(
     async Task RunConnectionAsync(CancellationToken cancellationToken)
     {
         using var client = await ConnectTcpAsync(host, port, cancellationToken);
-        await using var network = client.GetStream();
+        await using var network = new MeteredStream(client.GetStream(), Metrics);
         (_stream, _output) = (new BufferedStream(network, 64 * 1024), network);
 
         string name;
         using var zrle = new ZrleDecoder(highColor);
+        using var tight = _tight = new TightDecoder(highColor);
+        (_hasFence, _sendsKeyCodes, _sendsMoreButtons, _continuous, _jpeg) = (false, false, false, false, quality switch
+        {
+            PictureQuality.Best => -1,
+            PictureQuality.Balanced => 6,
+            PictureQuality.Fast => 2,
+            _ => 8,
+        });
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             timeout.CancelAfter(ConnectTimeout);
@@ -84,6 +104,7 @@ public sealed class VncSession(
 
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var pushes = KeepPushingAsync(stop.Token);
+        var measuring = MeasureAsync(stop.Token);
         var writer = WriteLoopAsync(_output, stop.Token);
         var reader = ReadLoopAsync(zrle, stop.Token);
         try { await await Task.WhenAny(reader, writer); }
@@ -91,11 +112,14 @@ public sealed class VncSession(
         {
             _ready = false;
             await stop.CancelAsync();
-            await Task.WhenAll(reader, writer, pushes).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(reader, writer, pushes, measuring).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
     // ---------------------------------------------------------------- 握手
+
+    /// <summary>要求了独占，但对方是 Mac：实测它收到后不会断开其他人。</summary>
+    public bool IgnoresExclusive => exclusive && _mvs is not null;
 
     async Task<string> HandshakeAsync(CancellationTokenSource timeout, ZrleDecoder zrle, CancellationToken sessionToken)
     {
@@ -144,7 +168,7 @@ public sealed class VncSession(
             throw new RemoteSessionException(reason.Length > 0 ? $"认证失败：{reason}" : "认证失败，请检查用户名和密码");
         }
 
-        await _output.WriteAsync(new byte[] { 1 }, ct); // 共享会话，不踢掉其他人
+        await _output.WriteAsync(new byte[] { exclusive ? (byte)0 : (byte)1 }, ct); // 默认是共享会话，不踢掉其他人
         int width = await ReadUInt16Async(ct), height = await ReadUInt16Async(ct);
         await ReadAsync(16, ct); // 服务器的像素格式，下面会改成我们的
         string name = await ReadTextAsync(ct);
@@ -213,7 +237,13 @@ public sealed class VncSession(
         // 按优先顺序排列
         int[] encodings = [.. _mvs is null ? Array.Empty<int>() : [EncodingMvs],
             .. _loginKey is null ? Array.Empty<int>() : [EncodingAppleKey],
-            EncodingZrle, EncodingCopyRect, EncodingRaw, EncodingCursor, EncodingDesktopSize, EncodingExtendedDesktopSize,
+            .. _mvs is not null ? [EncodingZrle] : _jpeg < 0 ? [EncodingZrle, EncodingTight] : (int[])[EncodingTight, EncodingZrle],
+            EncodingCopyRect, EncodingRaw,
+            // Mac 不认识的不发给它
+            .. _mvs is not null ? Array.Empty<int>() :
+                [EncodingLastRect, EncodingFence, EncodingContinuous, EncodingAlphaCursor, EncodingKeyCodes, EncodingMoreButtons, EncodingLowestCompression + Compression],
+            .. _mvs is not null || _jpeg < 0 ? Array.Empty<int>() : [EncodingLowestJpeg + _jpeg],
+            EncodingCursor, EncodingDesktopSize, EncodingExtendedDesktopSize,
             .. syncClipboard ? [EncodingExtendedClipboard] : Array.Empty<int>()];
         var set = new byte[4 + encodings.Length * 4];
         set[0] = 2;
@@ -221,6 +251,9 @@ public sealed class VncSession(
         for (int i = 0; i < encodings.Length; i++) BinaryPrimitives.WriteInt32BigEndian(set.AsSpan(4 + i * 4), encodings[i]);
         return set;
     }
+
+    /// <summary>zlib 的压缩级别：网络越慢，越值得让服务器多花些时间压缩。</summary>
+    int Compression => _jpeg is >= 0 and < 6 ? 6 : 2;
 
     async Task<byte> NegotiateSecurityAsync(int version, CancellationTokenSource timeout)
     {
@@ -327,18 +360,88 @@ public sealed class VncSession(
                 await ReadSmallAsync(1, ct);
                 await SkipAsync(await ReadUInt16Async(ct), ct);
                 break;
+            case 150: // 服务器表明支持主动发送，或确认已经停止
+                if (_mvs is not null || _continuous) break;
+                _continuous = true;
+                EnableContinuous();
+                break;
+            case 248:
+                await ReadFenceAsync(ct);
+                break;
             default:
                 throw new RemoteSessionException($"收到未知的 VNC 消息（类型 {type}）");
         }
+    }
+
+    /// <summary>服务器靠我们的应答判断网络有多堵，决定发多快。自己发出去的那些用来量延迟。</summary>
+    async Task ReadFenceAsync(CancellationToken ct)
+    {
+        byte[] head = await ReadAsync(8, ct);
+        uint flags = BinaryPrimitives.ReadUInt32BigEndian(head.AsSpan(3));
+        if (head[7] > MaxFence) throw new RemoteSessionException("服务器发来的同步消息无效");
+        byte[] payload = await ReadAsync(head[7], ct);
+        _hasFence = true;
+        if ((flags & FenceRequest) != 0) SendFence(flags & FenceKnown, payload);
+        else if (payload.Length == sizeof(long)) Metrics.SetLatency(Stopwatch.GetElapsedTime(BinaryPrimitives.ReadInt64BigEndian(payload)));
+    }
+
+    void SendFence(uint flags, byte[] payload)
+    {
+        var m = new byte[9 + payload.Length];
+        m[0] = 248;
+        BinaryPrimitives.WriteUInt32BigEndian(m.AsSpan(4), flags);
+        m[8] = (byte)payload.Length;
+        payload.CopyTo(m, 9);
+        Send(m);
+    }
+
+    async Task MeasureAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(MeasureInterval);
+        while (await timer.WaitForNextTickAsync(ct))
+        {
+            if (!_hasFence) continue;
+            var now = new byte[sizeof(long)];
+            BinaryPrimitives.WriteInt64BigEndian(now, Stopwatch.GetTimestamp());
+            SendFence(FenceRequest | 1, now); // 1：处理完前面的消息再应答
+        }
+    }
+
+    /// <summary>有变化就主动发整个桌面，省掉每一帧一来一回的等待。</summary>
+    void EnableContinuous()
+    {
+        var m = new byte[10];
+        (m[0], m[1]) = (150, 1);
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(6), (ushort)Framebuffer.Width);
+        BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(8), (ushort)Framebuffer.Height);
+        Send(m);
+    }
+
+    const int SpeedSample = 32 * 1024;
+    double _speed; // 每秒比特数，平滑过
+
+    /// <summary>自动档按实际速度选画质，界线和 TigerVNC 一样在 16 Mbps；很慢时再降一档。</summary>
+    void AdjustQuality(long bytes, TimeSpan elapsed)
+    {
+        if (quality != PictureQuality.Auto || _mvs is not null || bytes < SpeedSample || elapsed <= TimeSpan.Zero) return;
+        double sample = bytes * 8 / elapsed.TotalSeconds;
+        _speed = _speed == 0 ? sample : _speed * 0.8 + sample * 0.2;
+        // 回升时多留一些余地，避免在界线附近来回切换
+        int wanted = _speed < (_jpeg <= 3 ? 5e6 : 4e6) ? 3 : _speed < (_jpeg <= 6 ? 20e6 : 16e6) ? 6 : 8;
+        if (wanted == _jpeg) return;
+        _jpeg = wanted;
+        Send(SetEncodings());
     }
 
     async Task ReadFramebufferUpdateAsync(ZrleDecoder zrle, CancellationToken ct)
     {
         // 不等这一帧收完就请求下一帧，服务器可以趁我们接收和解码时先准备。
         // 下一次请求要等处理完这一帧才会发，所以来不及显示时最多积压一帧
-        if (_mvs is null) RequestUpdate(incremental: true);
+        if (_mvs is null && !_continuous) RequestUpdate(incremental: true);
         await ReadSmallAsync(1, ct);
         int count = await ReadUInt16Async(ct);
+        long bytes = Metrics.BytesReceived, started = Stopwatch.GetTimestamp();
+        string used = "";
         bool refresh = false; // 尺寸变了或画面有误，要重新取整个画面
         for (int i = 0; i < count; i++)
         {
@@ -358,9 +461,16 @@ public sealed class VncSession(
                 refresh = true;
                 continue;
             }
-            if (encoding == EncodingCursor)
+            if (encoding == EncodingLastRect) break; // 服务器事先不知道有几个时，用它表示结束
+            if (encoding is EncodingCursor or EncodingAlphaCursor)
             {
-                await ReadCursorAsync(x, y, w, h, ct);
+                await (encoding == EncodingCursor ? ReadCursorAsync(x, y, w, h, ct) : ReadAlphaCursorAsync(x, y, w, h, ct));
+                continue;
+            }
+            if (encoding is EncodingKeyCodes or EncodingMoreButtons) // 没有内容，只表示支持
+            {
+                if (encoding == EncodingKeyCodes) _sendsKeyCodes = true;
+                else _sendsMoreButtons = true;
                 continue;
             }
 
@@ -380,12 +490,17 @@ public sealed class VncSession(
                     if (await ReadUInt32Async(ct) != 1) throw new RemoteSessionException("Mac 使用了不支持的加密方式");
                     _sessionKey = await ReadAsync(32, ct);
                     break;
+                case EncodingTight:
+                    used = await _tight.ReadAsync(_stream, Framebuffer, region, ct) ? "Tight + JPEG" : used.Length > 0 ? used : "Tight";
+                    break;
                 case EncodingZrle:
+                    used = "ZRLE";
                     byte[] data = await ReadAsync(CheckLength(await ReadUInt32Async(ct), MaxMessage), ct);
                     lock (Framebuffer.Gate)
                         zrle.Decode(data, MemoryMarshal.Cast<byte, uint>(Framebuffer.Pixels.AsSpan()), Framebuffer.Width, x, y, w, h);
                     break;
                 case EncodingMvs:
+                    used = "Apple MVS";
                     byte[] mvs = await ReadAsync(CheckLength(await ReadUInt32Async(ct), MaxMessage), ct);
                     refresh |= !DecodeMvs(mvs, region);
                     break;
@@ -394,7 +509,10 @@ public sealed class VncSession(
             }
             Framebuffer.MarkDirty(region);
         }
+        if (used.Length > 0) Metrics.SetEncoding(used);
+        Metrics.AddFrame();
         Raise(new FrameUpdated());
+        AdjustQuality(Metrics.BytesReceived - bytes, Stopwatch.GetElapsedTime(started));
         Volatile.Write(ref _lastUpdate, Environment.TickCount64);
         if (refresh) RequestAll();
     }
@@ -538,6 +656,16 @@ public sealed class VncSession(
         Raise(new CursorChanged(new CursorImage(w, h, hotX, hotY, pixels)));
     }
 
+    /// <summary>带半透明的光标：已经预乘，顺序是红、绿、蓝、透明度。</summary>
+    async Task ReadAlphaCursorAsync(int hotX, int hotY, int w, int h, CancellationToken ct)
+    {
+        if (w > 512 || h > 512) throw new RemoteSessionException("远端光标尺寸无效");
+        if (await ReadUInt32Async(ct) != EncodingRaw) throw new RemoteSessionException("服务器用了不支持的光标编码");
+        byte[] pixels = await ReadAsync(w * h * 4, ct);
+        for (int i = 0; i < pixels.Length; i += 4) (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
+        Raise(new CursorChanged(new CursorImage(w, h, hotX, hotY, pixels)));
+    }
+
     /// <summary>负的长度表示扩展剪贴板消息。</summary>
     async Task ReadCutTextAsync(int signedLength, CancellationToken ct)
     {
@@ -600,18 +728,19 @@ public sealed class VncSession(
 
     async Task WriteLoopAsync(Stream output, CancellationToken ct)
     {
-        await foreach (byte[] message in _outgoing.Reader.ReadAllAsync(ct)) await output.WriteAsync(message, ct);
+        while (true) await output.WriteAsync(await _outgoing.TakeAsync(ct), ct);
     }
 
     void Send(byte[] message)
     {
-        if (_ready) _outgoing.Writer.TryWrite(message);
+        if (_ready) _outgoing.Add(message);
     }
 
     /// <summary>重新取整个画面。</summary>
     void RequestAll()
     {
         RequestUpdate(incremental: false);
+        if (_continuous) EnableContinuous(); // 尺寸可能变了
         if (_mvs is not null) Push(true);
     }
 
@@ -652,11 +781,15 @@ public sealed class VncSession(
 
     public override void SendPointer(int x, int y, RemoteButtons buttons)
     {
-        // RFB 的位序是左、中、右，与常见的左、右、中不同
-        _buttons = (byte)((buttons.HasFlag(RemoteButtons.Left) ? 1 : 0)
+        // RFB 的位序是左、中、右，与常见的左、右、中不同。后退和前进在扩展的那个字节里
+        int mask = (buttons.HasFlag(RemoteButtons.Left) ? 1 : 0)
             | (buttons.HasFlag(RemoteButtons.Middle) ? 2 : 0)
-            | (buttons.HasFlag(RemoteButtons.Right) ? 4 : 0));
-        SendPointerMessage(x, y, _buttons);
+            | (buttons.HasFlag(RemoteButtons.Right) ? 4 : 0)
+            | (_sendsMoreButtons && buttons.HasFlag(RemoteButtons.X1) ? 0x100 : 0)
+            | (_sendsMoreButtons && buttons.HasFlag(RemoteButtons.X2) ? 0x200 : 0);
+        bool onlyMoved = mask == _buttons;
+        _buttons = mask;
+        SendPointerMessage(x, y, mask, onlyMoved);
     }
 
     public override void SendWheel(int x, int y, int horizontal, int vertical)
@@ -669,29 +802,69 @@ public sealed class VncSession(
 
         void Click(int button)
         {
-            SendPointerMessage(x, y, (byte)(_buttons | button));
+            SendPointerMessage(x, y, _buttons | button);
             SendPointerMessage(x, y, _buttons);
         }
     }
 
-    void SendPointerMessage(int x, int y, byte mask)
+    void SendPointerMessage(int x, int y, int mask, bool onlyMoved = false)
     {
-        var m = new byte[6];
+        bool extended = mask > 0xff;
+        var m = new byte[extended ? 7 : 6];
         m[0] = 5;
-        m[1] = mask;
+        m[1] = (byte)(extended ? mask & 0x7f | 0x80 : mask);
+        if (extended) m[6] = (byte)(mask >> 8);
         BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(2), (ushort)Math.Clamp(x, 0, ushort.MaxValue));
         BinaryPrimitives.WriteUInt16BigEndian(m.AsSpan(4), (ushort)Math.Clamp(y, 0, ushort.MaxValue));
-        Send(m);
+        if (!_ready) return;
+        if (onlyMoved) _outgoing.AddMove(m);
+        else _outgoing.Add(m);
     }
 
     public override void SendKey(KeyInput key)
     {
-        if (Keysyms.Find(key) is not { } keysym) return;
+        uint? keysym = Keysyms.Find(key);
+        // 连物理键的位置一起发，远端就不用按自己的键盘布局倒推，游戏和快捷键也认得准
+        if (_sendsKeyCodes && KeyCode(key.Code) is { } code)
+        {
+            var extended = new byte[12];
+            extended[0] = 255;
+            extended[3] = key.Down ? (byte)1 : (byte)0;
+            BinaryPrimitives.WriteUInt32BigEndian(extended.AsSpan(4), keysym ?? 0);
+            BinaryPrimitives.WriteUInt32BigEndian(extended.AsSpan(8), code);
+            Send(extended);
+        }
+        else if (keysym is { } sym) SendKeysym(sym, key.Down);
+    }
+
+    /// <summary>协议用的键码：带 E0 前缀的去掉前缀、最高位置 1，有两个键另有规定。</summary>
+    static uint? KeyCode(string code) => code switch
+    {
+        "PrintScreen" => 0x54,
+        "Pause" => 0xc6,
+        _ => Rdp.Scancodes.Find(code) is { } value ? (uint)(value > 0xff ? value & 0x7f | 0x80 : value) : null,
+    };
+
+    void SendKeysym(uint keysym, bool down)
+    {
         var m = new byte[8];
         m[0] = 4;
-        m[1] = key.Down ? (byte)1 : (byte)0;
+        m[1] = down ? (byte)1 : (byte)0;
         BinaryPrimitives.WriteUInt32BigEndian(m.AsSpan(4), keysym);
         Send(m);
+    }
+
+    public override void SendCharacter(Rune character)
+    {
+        uint keysym = character.Value switch
+        {
+            '\n' => 0xff0d,
+            '\t' => 0xff09,
+            <= 0xff => (uint)character.Value,
+            _ => 0x01000000 | (uint)character.Value,
+        };
+        SendKeysym(keysym, true);
+        SendKeysym(keysym, false);
     }
 
     public override bool SyncsClipboardText => syncClipboard;

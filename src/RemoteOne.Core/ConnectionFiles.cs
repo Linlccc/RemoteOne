@@ -38,13 +38,26 @@ public static class ConnectionFiles
                 throw new RemoteSessionException($"{fileName} 里有不完整的内容");
             return package with
             {
-                // 麦克风、文件和本机的密钥是这台电脑的权限，要由用户自己打开
-                Connections = [.. package.Connections.Select(p => p with { UseMicrophone = false, TransferFiles = false, ForwardAgent = false, KeyFile = LocalPath(p.KeyFile), Forwards = SafeForwards(p.Forwards) })],
+                Connections = [.. package.Connections.Select(Restrict)],
                 Credentials = [.. package.Credentials.Select(c => c with { KeyFile = LocalPath(c.KeyFile) })],
             };
         }
         catch (JsonException e) { throw new RemoteSessionException($"{fileName} 不是 RemoteOne 导出的文件", e); }
     }
+
+    /// <summary>
+    /// 麦克风、文件和本机的密钥是这台电脑的权限，要由用户自己打开。登录后的命令和代理也去掉：
+    /// 别人给的文件不该让用户的账号去执行他写的命令，或让连接绕到他的服务器。
+    /// </summary>
+    static ConnectionProfile Restrict(ConnectionProfile p) => p with
+    {
+        UseMicrophone = false, TransferFiles = false, ForwardAgent = false, SharedFolder = "", LogFolder = "",
+        StartCommand = "", Environment = "", Proxy = ProxyKind.None, ProxyHost = "", ProxyPort = 0,
+        KeyFile = LocalPath(p.KeyFile), Forwards = SafeForwards(p.Forwards),
+        Quality = Enum.IsDefined(p.Quality) ? p.Quality : PictureQuality.Auto,
+        DesktopScale = p.DesktopScale is >= 100 and <= 500 ? p.DesktopScale : 0,
+        KeepAliveSeconds = Math.Clamp(p.KeepAliveSeconds, 0, 3600),
+    };
 
     /// <summary>别人给的文件不能让这台电脑去读网络上的“私钥”：Windows 读网络路径时会向对方登录。</summary>
     static string LocalPath(string? path)
@@ -85,10 +98,11 @@ public static class ConnectionFiles
             $"username:s:{p.Username}",
             $"domain:s:{p.Domain}",
             $"redirectclipboard:i:{(p.SyncClipboard ? 1 : 0)}",
-            $"audiomode:i:{(p.PlayAudio ? 0 : 2)}",
+            $"audiomode:i:{(p.PlayAudio ? 0 : p.PlayAudioRemotely ? 1 : 2)}",
             $"audiocapturemode:i:{(p.UseMicrophone ? 1 : 0)}",
             $"dynamic resolution:i:{(fixedSize ? 0 : 1)}",
         ];
+        if (p.DesktopScale > 0) lines.Add($"desktopscalefactor:i:{p.DesktopScale}");
         if (fixedSize) lines.AddRange([$"desktopwidth:i:{p.DesktopWidth}", $"desktopheight:i:{p.DesktopHeight}"]);
         return [.. Encoding.Unicode.Preamble, .. Encoding.Unicode.GetBytes(string.Join("\r\n", lines) + "\r\n")];
     }
@@ -126,6 +140,7 @@ public static class ConnectionFiles
             Domain = domain,
             SyncClipboard = Number("redirectclipboard", 1) != 0,
             PlayAudio = Number("audiomode", 0) == 0,
+            PlayAudioRemotely = Number("audiomode", 0) == 1,
             // 麦克风是隐私权限，不因为打开别人给的文件就启用
             DesktopWidth = fixedSize ? width : 0,
             DesktopHeight = fixedSize ? height : 0,
