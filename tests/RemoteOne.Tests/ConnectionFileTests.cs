@@ -60,6 +60,25 @@ public sealed class ConnectionFileTests
     }
 
     [Fact]
+    public void Json_shows_text_as_is()
+    {
+        const string name = "办公室　电脑 🖥️ é <a+b>&'";
+        string json = Encoding.UTF8.GetString(ConnectionFiles.ToJson(new() { Connections = [s_profile with { Name = name }] }));
+        Assert.Contains(name, json);
+        Assert.DoesNotContain("\\u", json);
+    }
+
+    [Fact]
+    public void Json_stays_valid_with_special_characters()
+    {
+        Assert.Equal("引号\"反斜杠\\换行\n控制\u0001🖥️", NameAfterExport("引号\"反斜杠\\换行\n控制\u0001🖥️"));
+        Assert.Equal("不成对\ufffd的", NameAfterExport("不成对\ud83d的"));
+
+        static string NameAfterExport(string name) =>
+            ConnectionFiles.Read("a.json", ConnectionFiles.ToJson(new() { Connections = [s_profile with { Name = name }] })).Connections.Single().Name;
+    }
+
+    [Fact]
     public void Reads_the_plain_list_written_by_earlier_versions() =>
         Assert.Equal("pc", ConnectionFiles.Read("old.json", """[{"Host":"pc","Port":3389}]"""u8.ToArray()).Connections.Single().Host);
 
