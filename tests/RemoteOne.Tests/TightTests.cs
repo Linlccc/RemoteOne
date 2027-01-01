@@ -257,7 +257,9 @@ public sealed class TightTests : IDisposable
         using var server = new FakeVncServer();
         var (session, run) = await Connect(server);
         await server.SendUpdateAsync(FakeVncServer.Rect(0, 0, 0, 0, -258, []));
-        Assert.True(server.UpdateRequests.TryTake(out _, Wait));
+        // 客户端读完这一帧之前就会请求下一帧，所以用同步消息的应答来确认它已经处理完
+        await server.SendRawAsync([248, 0, 0, 0, 0x80, 0, 0, 1, 1, 7]);
+        Assert.True(server.Fences.TryTake(out _, Wait));
         session.SendKey(new("KeyA", "a", true));
         Assert.True(server.KeyCodes.TryTake(out byte[]? key, Wait));
         Assert.Equal((1, 0x61u, 0x1eu), (key[2], BinaryPrimitives.ReadUInt32BigEndian(key.AsSpan(3)), BinaryPrimitives.ReadUInt32BigEndian(key.AsSpan(7))));
