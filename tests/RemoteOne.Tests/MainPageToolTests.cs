@@ -146,8 +146,8 @@ public sealed partial class MainPageTests
         Assert.Equal(Color.FromRgb(0, 0, 255), _window.Framebuffer!.GetPixel(10, 372));
         ClickAt(new Point(5, 372));
         Assert.Equal(Color.FromRgb(255, 0, 0), _window.Framebuffer!.GetPixel(990, 372));
-        Assert.Contains(server.Pointers, p => p is { Mask: 1, X: 1995 });
-        Assert.Contains(server.Pointers, p => p is { Mask: 1, X: 5 });
+        Until(() => server.Pointers.Any(p => p is { Mask: 1, X: 1995 }), "收到 1995 处的点击");
+        Until(() => server.Pointers.Any(p => p is { Mask: 1, X: 5 }), "收到 5 处的点击");
         Click("disconnect");
         Until(() => Find("nav-connections") is not null, "返回主页");
         Assert.Empty(_errors);
