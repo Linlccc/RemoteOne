@@ -85,10 +85,10 @@ public sealed class RdpServerTests : IDisposable
     {
         readonly CancellationTokenSource _stop = new();
 
-        public Running(int port, string directory, string userSuffix = "", ConnectionProfile? profile = null)
+        public Running(int port, string directory, string userSuffix = "", RdpWay? way = null)
         {
             var trust = new CertificateTrustStore(Path.Combine(directory, "certs.json"));
-            Session = new RdpSession((profile ?? new()) with { Host = "127.0.0.1", Port = port }, Login with { Username = Login.Username + userSuffix },
+            Session = new RdpSession("127.0.0.1", (way ?? new()) with { Port = port }, Login with { Username = Login.Username + userSuffix },
                 1024, 768, new ServerIdentity(trust, _ => Task.FromResult(true)));
             Completion = Session.RunAsync(_stop.Token);
         }
@@ -145,9 +145,9 @@ public sealed class RdpServerTests : IDisposable
     {
         using var proxy = new Proxy();
         await using var running = new Running(proxy.Port, _directory,
-            profile: new()
+            way: new()
             {
-                DesktopWidth = 1280, DesktopHeight = 720, DesktopScale = 150, LowBandwidth = true, UseMicrophone = true, TransferFiles = true, SharedFolder = _directory, KeyboardLayout = 0x409, Quality = PictureQuality.Fast,
+                Width = 1280, Height = 720, Scale = 150, FewerColors = true, UseMicrophone = true, TransferFiles = true, SharedFolder = _directory, KeyboardLayout = 0x409,
             });
         running.Session.RequestResize(1600, 900, 1);
         await running.Desktop();

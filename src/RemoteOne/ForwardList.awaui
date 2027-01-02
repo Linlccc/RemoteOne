@@ -1,0 +1,53 @@
+<div class="forwards">
+    <text class="field-label">端口转发</text>
+    @foreach (var forward in Forwards)
+    {
+        <div @key="forward" class="forward">
+            <text class="cut grow">@forward.ToString()</text>
+            <IconButton Id="@($"forward-remove-{forward.ListenPort}")" Kind="small" Icon="@ArcIcons.X" Size="13px" Tip="删除" Run="@(() => Changed?.Invoke([.. Forwards.Where(f => f != forward)]))" />
+        </div>
+    }
+    <SegmentedControl id="forward-kind" Size="ControlSize.Small" FullWidth="true" Options="@([new("Local", "本机到远端"), new("Remote", "远端到本机"), new("Dynamic", "SOCKS 代理")])" Value="@_kind.Value.ToString()" ValueChanged="@(value => _kind.Value = Enum.Parse<PortForwardKind>(value))" />
+    <div class="add">
+        <Entry Id="forward-listen" Label="监听端口" ShowsLabel="false" Class="short" Placeholder="端口" Value="@_listen.Value" Typed="@(text => _listen.Value = text)" Submit="@Add" />
+        @if (_kind.Value != PortForwardKind.Dynamic)
+        {
+            <Entry Id="forward-target" Label="目标" ShowsLabel="false" Placeholder="到哪里，如 192.168.1.5:80" Value="@_target.Value" Typed="@(text => _target.Value = text)" Submit="@Add" />
+        }
+        <AwAUI.UI.Button id="forward-add" class="pill" @onclick="Add"><text>添加</text></AwAUI.UI.Button>
+    </div>
+    @if (_error.Value.Length > 0)
+    {
+        <text id="forward-error" class="error">@_error.Value</text>
+    }
+</div>
+
+@code {
+    public List<PortForward> Forwards { get; set; } = [];
+    public Action<List<PortForward>>? Changed { get; set; }
+
+    readonly State<PortForwardKind> _kind = new(PortForwardKind.Local);
+    readonly State<string> _listen = new(""), _target = new(""), _error = new("");
+
+    void Add()
+    {
+        string target = _target.Value.Trim();
+        int colon = target.LastIndexOf(':');
+        _ = int.TryParse(_listen.Value.Trim(), out int listen);
+        int port = 0;
+        if (colon > 0) _ = int.TryParse(target[(colon + 1)..], out port);
+        var forward = _kind.Value == PortForwardKind.Dynamic ? new PortForward(_kind.Value, listen) : new(_kind.Value, listen, colon > 0 ? target[..colon].Trim('[', ']') : "", port);
+        _error.Value = !forward.IsValid ? _kind.Value == PortForwardKind.Dynamic ? "请填写 1 到 65535 的端口" : "请填写端口，以及像 192.168.1.5:80 这样的目标"
+            : Forwards.Exists(f => f.ListenPort == listen && f.Kind == PortForwardKind.Remote == (forward.Kind == PortForwardKind.Remote)) ? $"端口 {listen} 已经用了" : "";
+        if (_error.Value.Length > 0) return;
+        Changed?.Invoke([.. Forwards, forward]);
+        (_listen.Value, _target.Value) = ("", "");
+    }
+}
+
+<style>
+.forwards { display:flex; flex-direction:column; gap:8px; }
+.forward { display:flex; align-items:center; gap:8px; height:34px; padding:0 4px 0 12px; border-radius:11px; background-color:var(--arc-surface-muted); font-size:12px; }
+.add { display:flex; align-items:center; gap:8px; }
+.grow { flex:1; }
+</style>

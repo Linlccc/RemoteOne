@@ -165,7 +165,7 @@ public sealed class VncSession(
         if ((security != SecurityNone || version == 8) && await ReadUInt32Async(ct) != 0)
         {
             string reason = version == 8 ? await ReadFailureReasonAsync(ct) : "";
-            throw new RemoteSessionException(reason.Length > 0 ? $"认证失败：{reason}" : "认证失败，请检查用户名和密码");
+            throw new RemoteSessionException(reason.Length > 0 ? $"认证失败：{reason}" : "认证失败，请检查用户名和密码") { RejectedBy = host };
         }
 
         await _output.WriteAsync(new byte[] { exclusive ? (byte)0 : (byte)1 }, ct); // 默认是共享会话，不踢掉其他人
@@ -297,8 +297,8 @@ public sealed class VncSession(
         int chosen = offered.Contains(VeNCryptX509Plain) && hasUser && hasPassword ? VeNCryptX509Plain
             : offered.Contains(VeNCryptX509Vnc) && hasPassword ? VeNCryptX509Vnc
             : offered.Contains(VeNCryptX509None) ? VeNCryptX509None
-            : offered.Contains(VeNCryptX509Vnc) ? throw new RemoteSessionException("服务器需要密码")
-            : offered.Contains(VeNCryptX509Plain) ? throw new RemoteSessionException("服务器需要用户名和密码")
+            : offered.Contains(VeNCryptX509Vnc) ? throw new RemoteSessionException("服务器需要密码") { RejectedBy = host }
+            : offered.Contains(VeNCryptX509Plain) ? throw new RemoteSessionException("服务器需要用户名和密码") { RejectedBy = host }
             : throw new EncryptionUnavailableException();
         var choice = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(choice, chosen);
@@ -320,12 +320,12 @@ public sealed class VncSession(
         bool encryptedMac = identity is not null && _mvs is not null && offered.Contains(SecurityAppleRsa);
         if (encryptedMac && hasUser && hasPassword) return SecurityAppleRsa;
         if (requireEncryption)
-            throw new RemoteSessionException(encryptedMac ? "加密连接 Mac 需要用户名和密码（Mac 的登录账户）" : "服务器不支持加密，已取消连接");
+            throw new RemoteSessionException(encryptedMac ? "加密连接 Mac 需要用户名和密码（Mac 的登录账户）" : "服务器不支持加密，已取消连接") { RejectedBy = encryptedMac ? host : null };
         if (offered.Contains(SecurityApple) && hasUser && hasPassword) return SecurityApple;
         if (offered.Contains(SecurityVnc) && hasPassword) return SecurityVnc;
         if (offered.Contains(SecurityNone)) return SecurityNone;
-        if (offered.Contains(SecurityVnc)) throw new RemoteSessionException("服务器需要密码");
-        if (offered.Contains(SecurityApple)) throw new RemoteSessionException("服务器需要用户名和密码（Mac 的登录账户）");
+        if (offered.Contains(SecurityVnc)) throw new RemoteSessionException("服务器需要密码") { RejectedBy = host };
+        if (offered.Contains(SecurityApple)) throw new RemoteSessionException("服务器需要用户名和密码（Mac 的登录账户）") { RejectedBy = host };
         throw new RemoteSessionException($"服务器只提供暂不支持的认证方式（类型 {string.Join("、", offered)}）");
     }
 

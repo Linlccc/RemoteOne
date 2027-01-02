@@ -1,0 +1,117 @@
+<div id="rail" class="@(Shell.IsRailTarget ? "rail target" : "rail")" @onpointerenter="_ => Shell.KeepRail()" @onpointerleave="_ => Shell.HideRailLater()">
+    <div class="rail-top" data-window-region="caption" style="@($"height:{Shell.TopInset}px")"></div>
+    @if (Shell.IsMain)
+    {
+        <AwAUI.UI.Button id="home" class="@(Shell.ShownPage == Page.Wall ? "home on" : "home")" aria-label="主页" @onclick="() => Shell.Show(Page.Wall)">
+            <Icon Document="@ArcIcons.LayoutGrid" Size="20px" />
+        </AwAUI.UI.Button>
+    }
+    <IconButton Id="find" Icon="@ArcIcons.Search" Tip="@($"找任何东西（{(Shell.Shown is null ? Shortcuts.Find : Shortcuts.Anywhere + "K")}）")" Side="Side.Right" Run="@Shell.OpenFinder" />
+    <div class="line"></div>
+    <div id="thumbs" class="thumbs" @onpointermove="Shell.MoveThumb" @onpointerleave="Shell.MoveThumb" @onpointerup="Shell.DropThumb" @onpointercancel="_ => Shell.CancelThumb()">
+        @foreach (var session in Shell.Live)
+        {
+            <div @key="session" id="@Shell.ThumbId(session)">
+            <ContextMenu Items="@MenuOf(session)" OpenChanged="@(open => { if (!open) Shell.FocusLater(); })">
+                <div class="@ThumbClass(session)" @onpointerdown="e => Shell.GrabThumb(e, session)" @ondragenter="e => Shell.DragOverThumb(e, session)" @ondragover="e => Shell.DragOverThumb(e, session)" @ondragleave="_ => Shell.LeaveThumb()" @ondrop="e => Shell.DropOnThumb(e, session)">
+                    <AwAUI.UI.Button id="@($"thumb-{Shell.Live.IndexOf(session)}")" class="thumb-main" aria-label="@($"{session.Title}，{Say.NameOf(session.Device, session.Way)}")" @onclick="() => { if (!Shell.WasDragged()) Shell.Activate(session); }">
+                        <div class="thumb-screen" style="@($"border-color:{(Shell.IsVisible(session) ? Tints.Solid(session.Device.Tint) : "transparent")}")">
+                            @if (session.Phase == LivePhase.Live)
+                            {
+                                @(new LivePicture(session, 144, 92, 7) { Key = (object?)session.Session ?? session.Files })
+                            }
+                            else
+                            {
+                                <div class="live-picture none" style="@Tints.Art(session.Device.Tint)">
+                                    @if (session.Phase == LivePhase.Connecting)
+                                    {
+                                        <div class="spinner"></div>
+                                    }
+                                    else
+                                    {
+                                        <Icon Document="@(session.Phase switch { LivePhase.Login => ArcIcons.Key, LivePhase.Asking => Icons.ShieldAlert, _ => Icons.WifiOff })" Size="17px" />
+                                    }
+                                </div>
+                            }
+                            <div class="thumb-way"><Icon Document="@Icons.Of(session.Way)" Size="10px" /></div>
+                        </div>
+                        <text class="thumb-name">@session.Title</text>
+                        @if (session.Files?.Progress is { } progress)
+                        {
+                            <div class="thumb-progress"><div class="thumb-done" style="@($"width:{Tints.Css(progress * 100, "%")}")"></div></div>
+                        }
+                    </AwAUI.UI.Button>
+                    <AwAUI.UI.Button id="@($"close-{Shell.Live.IndexOf(session)}")" class="thumb-close" aria-label="@($"关闭 {session.Title}")" @onclick="() => { if (!Shell.WasDragged()) Shell.Close(session); }"><Icon Document="@ArcIcons.X" Size="11px" /></AwAUI.UI.Button>
+                </div>
+            </ContextMenu>
+            </div>
+        }
+    </div>
+    <div class="rail-tools">
+        @if (Shell.Shown is { Phase: LivePhase.Live } shown)
+        {
+            <IconButton Id="controls" Kind="main" Icon="@ArcIcons.SlidersHorizontal" Tip="@($"控制中心（{Shortcuts.Anywhere}J）")" Side="Side.Right" IsOn="@Shell.HasControls" Run="@Shell.ToggleControls" />
+            @if (shown.Way != Way.Files && shown.Device.Ssh is not null)
+            {
+                <IconButton Id="files-beside" Icon="@ArcIcons.Folder" Tip="在旁边打开文件" Side="Side.Right" Run="@(() => Shell.OpenFilesBeside(shown))" />
+            }
+        }
+        @if (Shell.Shown is not null)
+        {
+            <IconButton Id="full-screen" Icon="@(Shell.IsFullScreen ? ArcIcons.Minimize2 : ArcIcons.Maximize2)" Tip="@($"{(Shell.IsFullScreen ? "退出全屏" : "全屏")}（{Shortcuts.Anywhere}{Shortcuts.Enter}）")" Side="Side.Right" Run="@Shell.ToggleFullScreen" />
+        }
+        @if (Shell.IsMain)
+        {
+            <IconButton Id="settings" Icon="@ArcIcons.Settings" Tip="设置" Side="Side.Right" IsOn="@(Shell.ShownPage == Page.Settings)" Run="@(() => Shell.Show(Page.Settings))" />
+        }
+        else
+        {
+            <IconButton Id="return-main" Icon="@ArcIcons.CornerDownLeft" Tip="放回主窗口" Side="Side.Right" Run="@Shell.ReturnToMain" />
+        }
+    </div>
+</div>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+
+    string ThumbClass(LiveSession session) => "thumb" + (session == Shell.Shown ? " on" : "") + (Shell.IsDragging(session) ? " dragging" : "") + (Shell.IsDropTarget(session) ? " drop" : "");
+
+    List<ArcMenuItem> MenuOf(LiveSession session) =>
+    [
+        .. session.Device.Ways.Where(w => w != session.Way).Select(w => new ArcMenuItem("also-" + w, $"打开{Say.NameOf(session.Device, w)}", Icon: Icons.Of(w), OnClick: () => Shell.Open(session.Device, w))),
+        new("another", "再开一个", Icon: ArcIcons.CopyCheck, IsEnabled: session.Way != Way.Rdp, OnClick: () => Shell.Open(session.Device, session.Way, another: true)),
+        ArcMenuItem.Separator("line-1"),
+        .. Shell.IsSplit(session) ? [new ArcMenuItem("unsplit", "移出分屏", Icon: ArcIcons.Expand, OnClick: () => Shell.Unsplit(session)), new("save-scene", "把这样的摆法存为现场", Icon: ArcIcons.LayoutTemplate, OnClick: () => Shell.SaveScene(session))] : Array.Empty<ArcMenuItem>(),
+        new("detach", "放到新窗口", Icon: Icons.WindowPlus, IsEnabled: Shell.OpenWindow is not null && (Shell.IsMain || Shell.Live.Count > 1), OnClick: () => Shell.Detach(session, null)),
+        new("details", "设备详情", Icon: ArcIcons.Info, OnClick: () => Shell.Inspect(session.Device.Id)),
+        ArcMenuItem.Separator("line-2"),
+        new("close-others", "关闭其他", IsEnabled: Shell.Live.Count > 1, OnClick: () => { foreach (var other in Shell.Live.Where(s => s != session).ToList()) Shell.Close(other); }),
+        new("close", "关闭", Icon: ArcIcons.X, OnClick: () => Shell.Close(session)),
+    ];
+}
+
+<style>
+.rail { display:flex; flex-direction:column; align-items:center; gap:6px; flex-shrink:0; width:88px; height:100%; padding-bottom:10px; box-sizing:border-box; background-color:var(--arc-background); z-index:5; }
+.rail.target { background-color:var(--arc-accent-subtle); }
+.rail-top { flex-shrink:0; width:100%; }
+.home { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:52px; height:40px; padding:0; border:none; border-radius:14px; background-color:transparent; color:var(--arc-text-secondary); transition:background-color 140ms, color 140ms; }
+.home:hover { background-color:var(--arc-surface-muted); color:var(--arc-foreground); }
+.home.on { background-color:var(--arc-accent); color:var(--arc-accent-foreground); }
+.home:focus-visible, .thumb-main:focus-visible { outline:2px solid var(--arc-focus-ring); outline-offset:2px; }
+.line { flex-shrink:0; width:32px; height:1px; margin:4px 0; background-color:var(--arc-border); }
+.thumbs { display:flex; flex-direction:column; align-items:center; gap:10px; flex:1; min-height:0; width:100%; padding:4px 0; box-sizing:border-box; overflow-y:auto; }
+.thumb { position:relative; width:76px; flex-shrink:0; border-radius:12px; }
+.thumb-main { display:flex; flex-direction:column; align-items:center; gap:4px; width:76px; padding:0; border:none; border-radius:12px; background-color:transparent; color:var(--arc-text-muted); }
+.thumb:hover .thumb-main, .thumb.on .thumb-main { color:var(--arc-foreground); }
+.thumb-screen { position:relative; width:72px; height:46px; box-sizing:border-box; padding:2px; border:2px solid transparent; border-radius:12px; overflow:hidden; transition:transform 160ms cubic-bezier(.2,.8,.2,1); }
+.thumb:hover .thumb-screen { transform:scale(1.04); }
+.thumb.dragging .thumb-screen { transform:scale(.92); }
+.thumb.drop .thumb-screen { border-color:var(--arc-accent); }
+.thumb-way { position:absolute; right:3px; bottom:3px; display:flex; align-items:center; justify-content:center; width:17px; height:17px; border-radius:6px; background-color:rgba(10,10,12,.78); color:#FFFFFF; }
+.thumb-name { width:74px; text-align:center; font-size:11px; line-height:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.thumb-close { position:absolute; right:-1px; top:-4px; display:none; align-items:center; justify-content:center; width:20px; height:20px; padding:0; border:2px solid var(--arc-background); border-radius:10px; background-color:var(--arc-foreground); color:var(--arc-background); }
+.thumb:hover .thumb-close, .thumb-close:focus-visible { display:flex; }
+.thumb-progress { width:60px; height:3px; border-radius:2px; background-color:var(--arc-surface-muted); overflow:hidden; }
+.thumb-done { height:3px; background-color:var(--arc-accent); }
+.rail-tools { display:flex; flex-direction:column; align-items:center; gap:2px; flex-shrink:0; }
+</style>

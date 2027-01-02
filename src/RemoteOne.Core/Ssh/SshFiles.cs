@@ -14,7 +14,7 @@ public sealed record RemoteFile(string Name, string Path, bool IsDirectory, bool
     internal ISftpFile Source { get; init; } = null!;
 
     /// <summary>能读出内容的普通文件；管道、设备和指向的东西已经不在的链接不是。</summary>
-    internal bool IsRegular { get; init; }
+    public bool IsRegular { get; init; }
 }
 
 /// <summary>服务器上的文件（SFTP）。方法可以同时调用；出错时抛 <see cref="RemoteSessionException"/>。</summary>
@@ -33,6 +33,8 @@ public sealed class SshFiles : IDisposable
 
     /// <summary>登录后所在的目录。</summary>
     public string Home { get; }
+
+    public bool IsConnected => _client.IsConnected;
 
     public void Dispose()
     {

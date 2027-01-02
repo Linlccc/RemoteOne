@@ -1,0 +1,79 @@
+<div class="login">
+    @if (Form.Error.Length > 0)
+    {
+        <text id="login-error" class="login-error">@Form.Error</text>
+    }
+    @if (!Form.NeedsPassphrase)
+    {
+        <input id="login-username" class="entry" aria-label="用户名" placeholder="@(Session.Way == Way.Vnc ? "用户名（有的不需要）" : "用户名")" value="@Form.Username" @oninput="e => Session.Fill(f => f with { Username = e.Value })" @onsubmit="Session.SubmitForm" />
+    }
+    @if (IsSsh && !Form.NeedsPassphrase)
+    {
+        <div class="kinds">
+            <AwAUI.UI.Button id="use-password" class="@(Form.UsesKey ? "kind" : "kind on")" @onclick="() => Session.Fill(f => f with { UsesKey = false })">密码</AwAUI.UI.Button>
+            <AwAUI.UI.Button id="use-key" class="@(Form.UsesKey ? "kind on" : "kind")" @onclick="@(() => Session.Fill(f => f with { UsesKey = true, KeyFile = f.KeyFile.Length > 0 ? f.KeyFile : Keys.FirstOrDefault() ?? "" }))">密钥</AwAUI.UI.Button>
+        </div>
+    }
+    @if (Form.UsesKey && !Form.NeedsPassphrase)
+    {
+        <div class="keys">
+            @foreach (string key in Keys)
+            {
+                <AwAUI.UI.Button @key="key" id="@($"key-{KeyName(key)}")" class="@(key == Form.KeyFile ? "choice on" : "choice")" @onclick="() => Session.Fill(f => f with { KeyFile = key })"><Icon Document="@ArcIcons.Key" Size="13px" /><text class="cut">@KeyName(key)</text></AwAUI.UI.Button>
+            }
+            <AwAUI.UI.Button id="key-pick" class="choice" @onclick="PickKey"><Icon Document="@ArcIcons.FolderOpen" Size="13px" /><text>@(Form.KeyFile.Length > 0 && !Keys.Contains(Form.KeyFile) ? KeyName(Form.KeyFile) : "选文件…")</text></AwAUI.UI.Button>
+        </div>
+    }
+    <input id="login-password" class="entry" type="password" aria-label="@(Form.UsesKey ? "密钥的口令" : "密码")" placeholder="@(Form.UsesKey ? "密钥的口令（没有就留空）" : "密码")" value="@Form.Password" @oninput="e => Session.Fill(f => f with { Password = e.Value })" @onsubmit="Session.SubmitForm" />
+    @if (Session.Way == Way.Rdp && Form.Domain.Length > 0)
+    {
+        <input id="login-domain" class="entry" aria-label="域" placeholder="域" value="@Form.Domain" @oninput="e => Session.Fill(f => f with { Domain = e.Value })" @onsubmit="Session.SubmitForm" />
+    }
+    <AwAUI.UI.Button id="remember" class="remember" role="checkbox" aria-checked="@Form.Remember" @onclick="() => Session.Fill(f => f with { Remember = !f.Remember })">
+        <div class="@(Form.Remember ? "box on" : "box")">@if (Form.Remember) { <Icon Document="@ArcIcons.Check" Size="12px" /> }</div>
+        <text>记住，下次直接进入</text>
+    </AwAUI.UI.Button>
+    <AwAUI.UI.Button id="login" class="wide-button" @onclick="Session.SubmitForm">登录</AwAUI.UI.Button>
+    @if (Accounts.Count > 0 && !Form.NeedsPassphrase)
+    {
+        <text class="small center">或者用已有的账户</text>
+        <div class="keys">
+            @foreach (var account in Accounts.Take(6))
+            {
+                <AwAUI.UI.Button @key="account.Id" id="@($"use-{account.DisplayName}")" class="choice" @onclick="() => Use(account)"><Icon Document="@(account.KeyFile.Length > 0 ? ArcIcons.Key : ArcIcons.User)" Size="13px" /><text class="cut">@account.DisplayName</text></AwAUI.UI.Button>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public LiveSession Session { get; set; } = null!;
+
+    LoginForm Form => Session.Form ?? new();
+    bool IsSsh => Session.Way is Way.Shell or Way.Files;
+
+    /// <summary>本机找到的密钥，打开时看一次。</summary>
+    List<string> Keys => field ??= IsSsh ? Shell.Workspace.FindKeys() : [];
+
+    /// <summary>能用在这里的账户：桌面不能用密钥登录。</summary>
+    List<Account> Accounts => Shell.Workspace.Library.Accounts.FindAll(a => IsSsh || a.KeyFile.Length == 0);
+
+    /// <summary>用已有的账户登录，并记在这台设备上。</summary>
+    void Use(Account account)
+    {
+        Shell.Workspace.Change(Session.Device.Id, d => d.AccountId is null ? d with { AccountId = account.Id } : d.With(Session.Way, d[Session.Way]! with { AccountId = account.Id }));
+        Session.Connect();
+    }
+
+    async void PickKey()
+    {
+        try
+        {
+            if (await Root!.Host!.Platform.Files.OpenFilesAsync(new() { Title = "选择 SSH 私钥" }) is [{ Path: { Length: > 0 } path }, ..]) Session.Fill(f => f with { KeyFile = path });
+        }
+        catch (Exception) { } // async void：选文件的窗口出错时当作取消
+    }
+
+    static string KeyName(string path) => RemoteOne.Core.Ssh.SshAgent.IsAgent(path) ? "ssh-agent" : System.IO.Path.GetFileName(path);
+}

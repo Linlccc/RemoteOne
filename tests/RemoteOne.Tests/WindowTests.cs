@@ -5,10 +5,12 @@ using AwAUI.Headless;
 using AwAUI.Imaging;
 using AwAUI.Platform;
 using AwAUI.UI;
+using RemoteOne.Core;
+using PreferencesStore = RemoteOne.Core.PreferencesStore;
 
 namespace RemoteOne.Tests;
 
-/// <summary>标签拖成独立窗口。用真正的多窗口程序运行，只是没有显示出来。</summary>
+/// <summary>会话拖成独立窗口。用真正的多窗口程序运行，只是没有显示出来。</summary>
 [Collection("界面")]
 public sealed class WindowTests : IDisposable
 {
@@ -103,23 +105,22 @@ public sealed class WindowTests : IDisposable
 
     async Task OpenVnc(FakeVncServer server, string name)
     {
-        await Click(0, "new-profile");
-        await Until(() => ShellTests.Slot(Windows[0].Host!.Root.RootElement, "arc-segmented-item", "VNC") is not null, "表单");
-        await ClickAt(0, Center(ShellTests.Slot(Windows[0].Host!.Root.RootElement, "arc-segmented-item", "VNC")!));
-        foreach (var (id, text) in new[] { ("host", "127.0.0.1"), ("port", server.Port.ToString()), ("name", name) })
-        {
-            await Click(0, id);
-            for (int i = 0; i < 6; i++) Native(0).TypeKey(PhysicalKey.Backspace);
-            Native(0).TypeText(text);
-        }
-        await Click(0, "connect");
+        await Until(() => Find(0, "wall") is not null, "主页");
+        await Click(0, "device-" + name);
         await Until(() => server.UpdateRequests.Count > 0, "连上");
     }
 
+    void Prepare(params (string Name, FakeVncServer Server)[] servers)
+    {
+        new LibraryStore(Path.Combine(_directory, "library.json")).Save(new() { Devices = [.. servers.Select(s => new Device { Name = s.Name, Address = "127.0.0.1", Vnc = new() { Port = s.Server.Port } })] });
+        new PreferencesStore(Path.Combine(_directory, "preferences.json")).Save(new() { ChecksPresence = false });
+    }
+
     [Fact]
-    public void Tabs_move_between_windows_without_reconnecting()
+    public void Sessions_move_between_windows_without_reconnecting()
     {
         using FakeVncServer first = new(), second = new();
+        Prepare(("甲", first), ("乙", second));
         Run(async () =>
         {
             await OpenVnc(first, "甲");
@@ -127,67 +128,68 @@ public sealed class WindowTests : IDisposable
             await OpenVnc(second, "乙");
 
             // 拖出窗口
-            await Drag(0, "tab-1", new Point(1300, 300));
-            await Until(() => Windows.Count == 2 && Find(1, "tab-0") is not null, "新窗口");
+            await Drag(0, "thumb-1", new Point(1300, 300));
+            await Until(() => Windows.Count == 2 && Find(1, "thumb-0") is not null, "新窗口");
             Assert.Equal("乙", Windows[1].Title);
-            Assert.Null(Find(0, "tab-1"));
+            Assert.Null(Find(0, "thumb-1"));
             Assert.Null(Find(1, "home"));
-            Assert.Equal(new Point(1300 + 100 - 120, 300 + 100 - 24), Windows[1].Position);
+            Assert.Equal(new Point(1300 + 100 - 44, 300 + 100 - 80), Windows[1].Position);
             while (second.Keys.TryTake(out _)) { }
             Native(1).TypeKey(PhysicalKey.KeyB);
             Assert.True(second.Keys.TryTake(out var key, 2000)); // 还是原来的连接
-            Assert.Equal(0x62u, key.Item1);
+            Assert.Equal(0x62u, key.Keysym);
 
-            // 只有一个标签的窗口：拖的是整个窗口
-            await Drag(1, "tab-0", new Point(-300, 700));
+            // 只有一个会话的窗口：拖的是整个窗口
+            await Drag(1, "thumb-0", new Point(-300, 700));
             Assert.Equal(2, Windows.Count);
-            Assert.Equal(new Point(1280 - 300 - 120, 376 + 700 - 24), Windows[1].Position);
+            Assert.Equal(new Point(1356 - 300 - 44, 320 + 700 - 80), Windows[1].Position);
             Windows[1].Position = new Point(1300, 100);
 
-            // 主窗口的标签拖进独立窗口，和那边的并排
-            await Drag(0, "tab-0", new Point(1200 + 40, 250));
-            await Until(() => Find(1, "tab-1") is not null, "放进另一个窗口");
-            Assert.Equal(2, Find(1, "panes")!.Children.Count(c => c.Id?.StartsWith("pane-tab-item-") == true));
-            Assert.NotNull(Find(0, "nav-connections")); // 主窗口回到主页
+            // 主窗口的拖进独立窗口，和那边的并排
+            await Drag(0, "thumb-0", new Point(1200 + 88 + 40, 250));
+            await Until(() => Find(1, "thumb-1") is not null, "放进另一个窗口");
+            Assert.Equal(2, Find(1, "panes")!.Children.Count(c => c.Id?.StartsWith("pane-") == true));
+            Assert.NotNull(Find(0, "wall")); // 主窗口回到主页
             Screenshot(1, "window-split");
 
-            // 在主页点已经打开的连接，会切到它所在的窗口
-            await Click(0, "profile-connect-1");
-            Assert.Null(Find(0, "tab-0"));
+            // 在主页点已经打开的设备，会切到它所在的窗口
+            await Click(0, "device-乙");
+            Assert.Null(Find(0, "thumb-0"));
             Assert.True(Windows[1].IsActive);
-            Assert.Contains("selected", Find(1, "tab-0")!.Parent!.ClassName + Find(1, "tab-1")!.Parent!.ClassName);
+            Assert.Equal("乙", Windows[1].Title);
 
             // 关主窗口会结束程序，先问
             Native(0).Close();
-            await Until(() => Find(0, "confirm-ok") is not null, "先确认");
+            await Until(() => Find(0, "closing-ok") is not null, "先确认");
             Screenshot(0, "window-close");
-            await Click(0, "confirm-cancel");
+            await Click(0, "closing-cancel");
             Assert.Equal(2, Windows.Count);
 
             await Click(1, "return-main");
-            await Until(() => Windows.Count == 1 && Find(0, "tab-1") is not null, "放回主窗口");
-            await Click(0, "tab-1");
+            await Until(() => Windows.Count == 1 && Find(0, "thumb-1") is not null, "放回主窗口");
+            await Click(0, "thumb-1");
             foreach (var server in new[] { first, second }) while (server.Keys.TryTake(out _)) { }
             Native(0).TypeKey(PhysicalKey.KeyC);
-            Assert.True(FakeVncServerKeys(first, second));
+            Assert.True(first.Keys.TryTake(out _, 1000) || second.Keys.TryTake(out _, 1000));
         });
         Assert.Empty(_errors);
-
-        static bool FakeVncServerKeys(FakeVncServer a, FakeVncServer b) => a.Keys.TryTake(out _, 1000) || b.Keys.TryTake(out _, 1000);
     }
 
     [Fact]
-    public void Closing_the_last_tab_closes_its_window()
+    public void Closing_the_last_session_closes_its_window()
     {
         using var server = new FakeVncServer();
+        Prepare(("甲", server));
         Run(async () =>
         {
             await OpenVnc(server, "甲");
-            await Drag(0, "tab-0", new Point(-200, 300));
-            await Until(() => Windows.Count == 2 && Find(1, "disconnect") is not null, "新窗口");
-            await Click(1, "disconnect");
+            await Drag(0, "thumb-0", new Point(-200, 300));
+            await Until(() => Windows.Count == 2 && Find(1, "close-0") is not null, "新窗口");
+            Send(1, RawPointerEventType.Move, Center(Find(1, "thumb-0")!), PointerButtons.None, PointerButtons.None); // 指到才出现关闭按钮
+            await Task.Delay(120);
+            await Click(1, "close-0");
             await Until(() => Windows.Count == 1, "窗口关闭");
-            Assert.NotNull(Find(0, "nav-connections"));
+            Assert.NotNull(Find(0, "wall"));
         });
         Assert.Empty(_errors);
     }

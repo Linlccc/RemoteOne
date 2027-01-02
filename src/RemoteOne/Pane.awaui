@@ -1,0 +1,150 @@
+@using AwAUI.Platform
+<div class="@(IsSplit ? IsActive ? "pane split active" : "pane split" : "pane")" style="@(IsSplit && IsActive ? $"border-color:{Tints.Solid(Session.Device.Tint)}" : null)">
+    @if (Session.Session is { } session)
+    {
+        @if (Session.Terminal is { } terminal)
+        {
+            <div id="terminal" class="screen" @ondragenter="DragOverCommand" @ondragover="DragOverCommand" @ondragleave="_ => EndDrag()" @ondrop="DropOnCommand">
+                @(new TerminalScreen(terminal, () => Workspace.FontSize, screen => Session.CommandLine = screen, Shell.TerminalShortcut, () => Session.IsActive, () => Workspace.Preferences.Terminal, input => Shell.SendInput(Session, input)) { Key = session })
+                @if (_commandDrop.Value)
+                {
+                    <div id="drop-hint" class="drop-hint">
+                        <Icon Document="@ArcIcons.Upload" Size="24px" />
+                        <text id="drop-hint-text" class="drop-text">@(Session.CommandHint(_lastDrag!) ?? "")</text>
+                    </div>
+                }
+                @if (IsActive && Shell.Searching)
+                {
+                    <div class="search" @onkeydown="Shell.SearchKey">
+                        <FocusScope OnMountAutoFocus="@(e => AskCard.FocusOn(e, "terminal-search-text"))">
+                            <div class="search-row">
+                                <input id="terminal-search-text" class="field-input" aria-label="查找" placeholder="查找" value="@Shell.SearchText" @oninput="e => Shell.SearchTerminal(e.Value)" />
+                                <text id="terminal-search-count" class="search-count">@Shell.SearchCount(terminal)</text>
+                                <IconButton Id="search-previous" Kind="small" Icon="@ArcIcons.ChevronUp" Size="15px" Tip="上一个" Run="@(() => Shell.NextResult(false))" />
+                                <IconButton Id="search-next" Kind="small" Icon="@ArcIcons.ChevronDown" Size="15px" Tip="下一个" Run="@(() => Shell.NextResult(true))" />
+                                <IconButton Id="search-close" Kind="small" Icon="@ArcIcons.X" Size="15px" Tip="关上" Run="@Shell.CloseSearch" />
+                            </div>
+                        </FocusScope>
+                    </div>
+                }
+                @if (Shell.Broadcasts(Session))
+                {
+                    <div class="broadcast" style="@($"background-color:{Tints.Solid(Session.Device.Tint)}")"><Icon Document="@Icons.Broadcast" Size="13px" /><text id="broadcast-note">同时输入</text></div>
+                }
+            </div>
+        }
+        @if (session is DesktopSession desktop && Session.Device[Session.Way] is ScreenWay options)
+        {
+            <div id="desktop" class="screen" @ondragenter="DragOverScreen" @ondragover="DragOverScreen" @ondragleave="_ => EndDrag()" @ondrop="DropOnScreen">
+                @(new RemoteScreen(desktop, options.ViewOnly, options.CommandAsControl, screen => Session.Screen = screen, () => Session.IsActive, Session.ActualSize) { Key = session })
+                @if (_screenDrop.Value is { Length: > 0 } hint)
+                {
+                    <div class="pane-note over"><text id="drop-note" @key="hint" class="pane-note-text">@hint</text></div>
+                }
+            </div>
+        }
+    }
+    @if (Session.Files is { } browser && Session.Phase == LivePhase.Live)
+    {
+        <FilesPane @key="browser" Shell="@Shell" Session="@Session" Browser="@browser" />
+    }
+    @if (_screenDrop.Value is null && Session.Notice is { Length: > 0 } note)
+    {
+        <div class="pane-note"><text id="pane-note" @key="note" class="pane-note-text">@note</text></div>
+    }
+    @if (Session.Phase != LivePhase.Live)
+    {
+        <Gate Shell="@Shell" Session="@Session" />
+    }
+    @if (IsSplit)
+    {
+        <div class="split-tools">
+            <IconButton Id="@($"unsplit-{Session.Title}")" Kind="small" Icon="@ArcIcons.Expand" Size="13px" Tip="单独显示" Run="@(() => Shell.Unsplit(Session))" />
+            <IconButton Id="@($"close-pane-{Session.Title}")" Kind="small" Icon="@ArcIcons.X" Size="13px" Tip="关闭" Run="@(() => Shell.Close(Session))" />
+        </div>
+    }
+    @if (Session.PendingText is { } text)
+    {
+        <AskCard Class="in-pane" Title="@($"粘贴 {text.Split('\n').Length} 行文字？")" Detail="里面有多行，命令行可能会立刻逐行执行。" Icon="@ArcIcons.ClipboardPaste" Focus="paste-ok" OnClose="@(() => Session.AnswerPaste(false))">
+            <text id="paste-preview" class="preview">@Preview(text)</text>
+            <Footer>
+                <Button id="paste-cancel" Variant="ButtonVariant.Secondary" OnClick="@(_ => Session.AnswerPaste(false))">取消</Button>
+                <Button id="paste-ok" OnClick="@(_ => Session.AnswerPaste(true))">粘贴</Button>
+            </Footer>
+        </AskCard>
+    }
+</div>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public LiveSession Session { get; set; } = null!;
+
+    Workspace Workspace => Shell.Workspace;
+
+    /// <summary>键盘和工具对着的那一格。</summary>
+    public bool IsActive { get; set; }
+    public bool IsSplit { get; set; }
+
+    readonly State<bool> _commandDrop = new(false);
+    readonly State<string?> _screenDrop = new(null);
+    DragEvent? _lastDrag;
+
+    void EndDrag()
+    {
+        (_commandDrop.Value, _screenDrop.Value) = (false, null);
+        Session.ForgetDirectory();
+    }
+
+    void DragOverCommand(DragEvent e)
+    {
+        _lastDrag = e;
+        bool accepts = Session.CommandHint(e) is not null;
+        e.Effect = !accepts ? DragDropEffects.None : (e.AllowedEffects & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : e.AllowedEffects;
+        _commandDrop.Value = accepts;
+    }
+
+    void DropOnCommand(DragEvent e)
+    {
+        DragOverCommand(e);
+        _commandDrop.Value = false;
+        Session.DropOnCommand(e); // 要用到刚才问的文件夹，由它来忘掉
+    }
+
+    void DragOverScreen(DragEvent e)
+    {
+        _screenDrop.Value = Session.ScreenHint(e, out bool accepts); // 不能放下时也说明原因
+        e.Effect = accepts ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    void DropOnScreen(DragEvent e)
+    {
+        DragOverScreen(e);
+        EndDrag();
+        Session.DropOnScreen(e);
+    }
+
+    static string Preview(string text)
+    {
+        const int MaxLines = 8;
+        string[] lines = text.Split('\n');
+        return string.Join('\n', lines.Take(MaxLines)) + (lines.Length > MaxLines ? $"\n…（还有 {lines.Length - MaxLines} 行）" : "");
+    }
+}
+
+<style>
+.pane { position:relative; width:100%; height:100%; background-color:#000000; overflow:hidden; }
+.pane.split { box-sizing:border-box; border:2px solid var(--arc-background); border-radius:14px; }
+.screen { display:flex; position:absolute; left:0; top:0; right:0; bottom:0; }
+.split-tools { position:absolute; right:8px; top:8px; display:none; gap:2px; padding:3px; border-radius:12px; background-color:var(--arc-surface-raised); box-shadow:0 6px 20px rgba(0,0,0,.3); }
+.pane.split:hover .split-tools { display:flex; }
+.drop-hint { position:absolute; left:16px; right:16px; top:16px; bottom:16px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; border:2px dashed var(--arc-accent); border-radius:20px; background-color:rgba(10,10,13,.78); color:#FFFFFF; }
+.drop-text { max-width:80%; text-align:center; font-size:15px; line-height:22px; font-weight:600; }
+.search { position:absolute; right:14px; top:14px; width:330px; max-width:calc(100% - 28px); padding:6px; box-sizing:border-box; border:1px solid var(--arc-border); border-radius:16px; background-color:var(--arc-surface-raised); box-shadow:0 10px 30px rgba(0,0,0,.35); }
+.search-row { display:flex; align-items:center; gap:4px; }
+.search-count { flex-shrink:0; padding:0 6px; font-size:12px; color:var(--arc-text-muted); }
+.broadcast { position:absolute; right:14px; bottom:14px; display:flex; align-items:center; gap:7px; height:28px; padding:0 12px; border-radius:14px; color:#FFFFFF; font-size:12px; font-weight:600; }
+.pane-note { position:absolute; left:0; right:0; bottom:28px; display:flex; justify-content:center; pointer-events:none; }
+.pane-note-text { max-width:74%; padding:9px 18px; border-radius:20px; background-color:rgba(14,14,17,.90); color:#FFFFFF; font-size:13px; line-height:20px; text-align:center; }
+.pane-note.over { top:0; bottom:0; align-items:center; }
+.preview { padding:12px 14px; border-radius:12px; background-color:var(--arc-surface-muted); font-family:monospace; font-size:12px; line-height:18px; white-space:pre-wrap; }
+</style>

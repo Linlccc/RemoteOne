@@ -1,0 +1,80 @@
+<div id="nearby-panel" class="near">
+    <div class="near-head">
+        <text class="near-title">附近的设备</text>
+        <text class="hint grow">@(_looking.Value ? $"正在看同一网段里的 {_total.Value} 个地址，只连一下就走，不登录" : _found.Value.Count == 0 ? "没有找到开着远程桌面、屏幕共享或 SSH 的设备" : $"找到 {_found.Value.Count} 台")</text>
+        @if (_looking.Value)
+        {
+            <div class="spinner"></div>
+        }
+        else
+        {
+            <IconButton Id="nearby-again" Kind="small" Icon="@ArcIcons.RefreshCw" Size="15px" Tip="再看一次" Run="@Look" />
+        }
+        <IconButton Id="nearby-close" Kind="small" Icon="@ArcIcons.X" Size="15px" Tip="收起" Run="@(() => OnClose?.Invoke())" />
+    </div>
+    @if (_found.Value.Count > 0)
+    {
+        <div class="near-list">
+            @foreach (var neighbor in _found.Value)
+            {
+                bool known = Shell.Workspace.Library.Devices.Exists(d => d.Address.Equals(neighbor.Address, StringComparison.OrdinalIgnoreCase) || neighbor.Name.Length > 0 && d.Address.Equals(neighbor.Name, StringComparison.OrdinalIgnoreCase));
+                <AwAUI.UI.Button @key="neighbor.Address" id="@($"near-{neighbor.Address}")" class="near-item" disabled="@known" @onclick="() => Add(neighbor)">
+                    <Icon Document="@Icons.Of(Scout.SystemOf(neighbor.Findings))" Size="18px" />
+                    <div class="near-text">
+                        <text class="near-name">@(neighbor.Name.Length > 0 ? neighbor.Name : neighbor.Address)</text>
+                        <text class="hint">@(string.Join(" · ", neighbor.Findings.Select(f => f.Way switch { Way.Rdp => "远程桌面", Way.Vnc => "屏幕共享", _ => "SSH" })))</text>
+                    </div>
+                    <Icon Document="@(known ? ArcIcons.Check : ArcIcons.Plus)" Size="16px" />
+                </AwAUI.UI.Button>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public Action? OnClose { get; set; }
+
+    readonly State<List<Neighbor>> _found = new([]);
+    readonly State<bool> _looking = new(false);
+    readonly State<int> _total = new(0);
+    CancellationTokenSource? _stop;
+
+    protected override void OnMount() => Look();
+    protected override void OnUnmount() => _stop?.Cancel();
+
+    async void Look()
+    {
+        _stop?.Cancel();
+        var stop = _stop = new();
+        var addresses = Scout.NearbyAddresses();
+        (_found.Value, _total.Value, _looking.Value) = ([], addresses.Count, true);
+        try
+        {
+            await foreach (var neighbor in Scout.NearbyAsync(addresses, stop.Token))
+                if (!stop.IsCancellationRequested) _found.Value = [.. _found.Value, neighbor];
+        }
+        catch (Exception) { } // async void：网络断开等，已经找到的留着
+        if (!stop.IsCancellationRequested) _looking.Value = false;
+    }
+
+    void Add(Neighbor neighbor)
+    {
+        var workspace = Shell.Workspace;
+        var device = Scout.Describe(new(neighbor.Address, null, 0, ""), neighbor.Findings, workspace.NextTint) with { Name = neighbor.Name };
+        if (workspace.Save(workspace.Library.Put(device))) workspace.Tell($"已添加“{device.DisplayName}”", "", "打开", () => Shell.Open(device));
+    }
+}
+
+<style>
+.near { display:flex; flex-direction:column; gap:12px; flex-shrink:0; padding:14px 14px 14px 18px; border:1px solid var(--arc-border-subtle); border-radius:20px; background-color:var(--arc-surface); animation:rise 200ms cubic-bezier(.2,.8,.2,1); }
+.near-head { display:flex; align-items:center; gap:10px; min-height:30px; }
+.near-title { font-size:14px; font-weight:650; }
+.near-list { display:grid; grid-template-columns:repeat(auto-fill, minmax(232px, 1fr)); gap:8px; }
+.near-item { display:flex; align-items:center; gap:12px; height:54px; padding:0 14px; border:none; border-radius:14px; background-color:var(--arc-surface-muted); color:var(--arc-foreground); text-align:left; }
+.near-item:hover { background-color:var(--arc-border); }
+.near-item:disabled { color:var(--arc-text-muted); background-color:transparent; }
+.near-text { display:flex; flex-direction:column; flex:1; min-width:0; }
+.near-name { font-size:13px; line-height:18px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.grow { flex:1; min-width:0; }
+</style>

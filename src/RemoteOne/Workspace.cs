@@ -1,187 +1,200 @@
 using System.Text.Json;
+using AwA.Arc;
+using AwAUI.Platform;
 using AwAUI.UI;
 using RemoteOne.Core;
 using RemoteOne.Core.Ssh;
+using PreferencesStore = RemoteOne.Core.PreferencesStore;
 
 namespace RemoteOne;
 
-/// <summary>还缺什么，决定接下来打开哪个窗口让用户补上。</summary>
-public enum Missing { Settings, Password, Passphrase }
+/// <summary>登录画面上填的内容。</summary>
+/// <param name="NeedsPassphrase">只差密钥的口令。</param>
+/// <param name="Error">上次为什么没有登录成功。</param>
+public sealed record LoginForm(string Username = "", string Domain = "", string Password = "", string KeyFile = "", bool UsesKey = false, bool Remember = true, bool NeedsPassphrase = false, string Error = "");
 
-/// <summary>现在还不能连接，<see cref="Exception.Message"/> 给用户看。</summary>
-internal sealed class NotReadyException(string message, Missing missing) : Exception(message)
+/// <summary>还缺登录信息，把 <see cref="Form"/> 给用户填。</summary>
+internal sealed class LoginNeededException(LoginForm form) : Exception(form.Error)
 {
-    public Missing Missing => missing;
+    public LoginForm Form => form;
 }
 
-/// <summary>连接时要交出去的登录信息。</summary>
-internal sealed record Login(ConnectionProfile Profile, Credentials Credentials, SshTarget? Jump);
+/// <summary>连接时要交出去的东西。</summary>
+/// <param name="Connected">登录成功后调用：这时才把填写的内容存下来，填错的不存。</param>
+internal sealed record Login(Credentials Credentials, SshTarget? Via, Action? Connected);
 
-/// <summary>给用户看一会儿的提示。</summary>
-internal sealed record Notice(string Text, bool IsError = false, string Action = "", Action? Run = null);
+/// <summary>一台设备在不在线。</summary>
+/// <param name="Latency">最近一次的延迟；null 表示不在线。</param>
+/// <param name="History">最近几次的延迟（毫秒），不在线的不记。</param>
+public sealed record Pulse(TimeSpan? Latency, List<double> History);
 
-/// <summary>所有窗口共用的一份数据：连接、凭证、信任过的证书、设置，以及打开着的窗口。只在界面线程上使用。</summary>
+/// <summary>所有窗口共用的一份数据：设备、账户、现场、偏好、信任过的证书，以及打开着的窗口。只在界面线程上使用。</summary>
 public sealed partial class Workspace
 {
     public const int DefaultFontSize = 14, MinFontSize = 8, MaxFontSize = 40;
 
-    readonly ProfileStore _profileStore;
-    readonly ViewSettingsStore _settingsStore;
-    readonly State<List<ConnectionProfile>> _profiles = new([]);
-    readonly State<List<SavedCredential>> _credentials = new([]);
-    readonly State<ViewSettings> _settings = new(new());
-    readonly State<Notice?> _notice = new(null);
+    readonly LibraryStore _store;
+    readonly PreferencesStore _preferencesStore;
+    readonly State<Library> _library = new(new());
+    readonly State<Preferences> _preferences = new(new());
 
     /// <param name="sshDirectory">在这里找 SSH 配置和可以直接选用的密钥。</param>
     public Workspace(string directory, string sshDirectory)
     {
         (Directory, SshDirectory) = (directory, sshDirectory);
-        _profileStore = new(Path.Combine(directory, "connections.json"));
-        _settingsStore = new(Path.Combine(directory, "view.json"));
+        _store = new(Path.Combine(directory, "library.json"));
+        _preferencesStore = new(Path.Combine(directory, "preferences.json"));
         Trust = new(Path.Combine(directory, "trusted-certificates.json"));
-        Vault = new(directory);
-        _settings.Value = _settingsStore.Load();
+        Passwords = new(Path.Combine(directory, "passwords.json"), Path.Combine(directory, "passwords.key"));
+        Pictures = new(Path.Combine(directory, "pictures"), Passwords);
+        _preferences.Value = _preferencesStore.Load();
         try
         {
-            Vault.Load();
-            _credentials.Value = Vault.Items;
-            _profiles.Value = _profileStore.Load();
+            if (_store.Load() is { } saved) _library.Value = saved;
+            else if (OldData.Read(directory) is { } old) Save(old);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
-            Warn("读取保存的连接和凭证失败：" + e.Message);
+            CannotRead = true;
+            Warn("读不出保存的设备", e.Message);
         }
     }
 
     public string Directory { get; }
     public string SshDirectory { get; }
     internal CertificateTrustStore Trust { get; }
-    internal CredentialVault Vault { get; }
+    internal PasswordStore Passwords { get; }
+    internal PictureStore Pictures { get; }
+
+    /// <summary>保存的内容读不懂。这时不能往回写，否则会盖掉它。</summary>
+    bool CannotRead { get; }
 
     /// <summary>主窗口在第一个。</summary>
     internal State<List<Shell>> Windows { get; } = new([]);
     internal Shell Main => Windows.Value[0];
-    internal IEnumerable<SessionTab> Tabs => Windows.Value.SelectMany(w => w.Tabs);
+    internal IEnumerable<LiveSession> Live => Windows.Value.SelectMany(w => w.Live);
 
     // ---------------------------------------------------------------- 提示
 
-    internal Notice? Notice => _notice.Value;
+    internal ToastStore Toasts { get; } = new();
 
-    internal void Tell(string text, string action = "", Action? run = null) => _notice.Value = new(text, Action: action, Run: run);
-    internal void Warn(string text) => _notice.Value = new(text, IsError: true);
-    internal void DismissNotice(Notice? notice)
+    internal void Tell(string text, string detail = "", string action = "", Action? run = null) =>
+        Toasts.Show(new ToastOptions { Title = text, Description = detail.Length > 0 ? detail : null, ActionLabel = run is null ? null : action, OnAction = run, DurationMs = run is null ? 4000 : 8000 });
+
+    internal void Warn(string text, string detail = "") =>
+        Toasts.Show(new ToastOptions { Title = text, Description = detail.Length > 0 ? detail : null, Tone = ToastTone.Danger, DurationMs = 10_000 });
+
+    // ---------------------------------------------------------------- 偏好
+
+    public Preferences Preferences => _preferences.Value;
+
+    public void Prefer(Func<Preferences, Preferences> change)
     {
-        if (ReferenceEquals(_notice.Value, notice)) _notice.Value = null;
+        _preferences.Value = change(_preferences.Value);
+        _preferencesStore.Save(_preferences.Value);
     }
 
-    // ---------------------------------------------------------------- 设置
+    public void SetLook(Func<TerminalLook, TerminalLook> change) => Prefer(p => p with { Terminal = change(p.Terminal) });
 
-    public ViewSettings Settings => _settings.Value;
+    public int FontSize => Preferences.Terminal.FontSize > 0 ? Math.Clamp(Preferences.Terminal.FontSize, MinFontSize, MaxFontSize) : DefaultFontSize;
 
-    public void Change(Func<ViewSettings, ViewSettings> change)
+    public void SetFontSize(int size) => SetLook(l => l with { FontSize = Math.Clamp(size, MinFontSize, MaxFontSize) });
+
+    // ---------------------------------------------------------------- 设备
+
+    public Library Library => _library.Value;
+
+    /// <summary>写不进去时提示原因，内容保持原样。</summary>
+    internal bool Save(Library next)
     {
-        _settings.Value = change(_settings.Value);
-        _settingsStore.Save(_settings.Value);
-    }
-
-    public int FontSize => Settings.TerminalFontSize > 0 ? Math.Clamp(Settings.TerminalFontSize, MinFontSize, MaxFontSize) : DefaultFontSize;
-
-    public void SetFontSize(int size) => Change(s => s with { TerminalFontSize = Math.Clamp(size, MinFontSize, MaxFontSize) });
-
-    public void SetLook(Func<TerminalLook, TerminalLook> change) => Change(s => s with { Terminal = change(s.Terminal) });
-
-    // ---------------------------------------------------------------- 连接
-
-    public List<ConnectionProfile> Profiles => _profiles.Value;
-
-    /// <summary>已有的分组名，忽略大小写合并。</summary>
-    public List<string> Groups =>
-        [.. Profiles.Select(p => p.Group).Where(g => g.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.CurrentCultureIgnoreCase)];
-
-    /// <summary>写不进去时提示原因，列表保持原样。</summary>
-    internal bool Store(List<ConnectionProfile> next)
-    {
+        if (ReferenceEquals(next, Library)) return true;
         try
         {
-            _profileStore.Save(next);
-            _profiles.Value = next;
+            if (CannotRead) throw new IOException("原来保存的内容读不出来，为了不盖掉它，这次的改动没有保存");
+            _store.Save(next);
+            _library.Value = next;
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            Warn("保存失败：" + e.Message);
+            Warn("没有保存", e.Message);
             return false;
         }
     }
 
-    internal bool Store(ConnectionProfile profile)
+    /// <summary>只换掉界面上看到的，不写文件；拖动途中用。</summary>
+    internal void Preview(Library next) => _library.Value = next;
+
+    /// <summary>改动一台已经保存的设备；不在了就什么也不做。</summary>
+    internal void Change(Guid id, Func<Device, Device> change)
     {
-        List<ConnectionProfile> next = [.. Profiles];
-        int index = next.FindIndex(p => p.Id == profile.Id);
-        if (index >= 0) next[index] = profile;
-        else next.Add(profile);
-        return Store(next);
+        if (Library.Find(id) is { } device && change(device) is var next && next != device) Save(Library.Put(next));
     }
 
-    /// <summary>直接删除，几秒内可以撤销。</summary>
+    /// <summary>直接删除，几秒内可以撤销。画面也一起删掉。</summary>
     internal void Delete(IReadOnlyCollection<Guid> ids)
     {
-        var before = Profiles;
-        List<ConnectionProfile> removed = [.. before.Where(p => ids.Contains(p.Id))];
-        if (removed.Count == 0 || !Store([.. before.Where(p => !ids.Contains(p.Id))])) return;
-        Tell(removed.Count == 1 ? $"已删除“{removed[0].DisplayName}”" : $"已删除 {removed.Count} 台电脑", "撤销", () =>
+        var before = Library;
+        List<Device> removed = [.. before.Devices.Where(d => ids.Contains(d.Id))];
+        if (removed.Count == 0) return;
+        if (!Save(before with
         {
-            List<ConnectionProfile> next = [.. Profiles]; // 这几秒里可能又加了别的
-            foreach (var profile in removed) next.Insert(Math.Min(before.IndexOf(profile), next.Count), profile);
-            Store(next);
+            Devices = [.. before.Devices.Where(d => !ids.Contains(d.Id))],
+            Scenes = [.. before.Scenes.Where(s => s.Layout.Leaves.TrueForAll(l => !ids.Contains(l.DeviceId)))],
+        })) return;
+        Tell(removed.Count == 1 ? $"已删除“{removed[0].DisplayName}”" : $"已删除 {removed.Count} 台设备", "", "撤销", () =>
+        {
+            var now = Library; // 这几秒里可能又加了别的
+            List<Device> devices = [.. now.Devices];
+            foreach (var device in removed) devices.Insert(Math.Min(before.Devices.IndexOf(device), devices.Count), device);
+            Save(now with { Devices = devices, Scenes = [.. now.Scenes, .. before.Scenes.Where(s => !now.Scenes.Exists(n => n.Id == s.Id))] });
         });
     }
 
-    internal static string AddressOf(ConnectionProfile p) =>
-        p.Port == ConnectionProfile.DefaultPort(p.Protocol) ? p.Host : p.Host.Contains(':') ? $"[{p.Host}]:{p.Port}" : $"{p.Host}:{p.Port}";
+    internal int NextTint => Library.Devices.Count == 0 ? 0 : (Library.Devices[^1].Tint + 1) % Device.TintCount;
 
-    internal string UsernameOf(ConnectionProfile p) => CredentialOf(p)?.Username ?? p.Username;
-
-    internal static bool IsSameTarget(ConnectionProfile a, ConnectionProfile b) =>
-        a.Protocol == b.Protocol && a.Port == b.Port && a.Username == b.Username && a.Domain == b.Domain && a.JumpId == b.JumpId
-        && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>空格隔开的每个词都要出现在名称、地址、用户名或分组里。</summary>
-    internal List<ConnectionProfile> Search(string text) =>
-        text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) is { Length: > 0 } words
-            ? [.. Profiles.Where(p => words.All(w => new[] { p.Name, p.Host, UsernameOf(p), p.Group }.Any(t => t.Contains(w, StringComparison.CurrentCultureIgnoreCase))))]
-            : Profiles;
-
-    /// <summary>输入的内容像地址、又不是已经保存的电脑时，可以直接连接。</summary>
-    internal List<ConnectionProfile> Quick(string text)
+    /// <summary>
+    /// 空格隔开的每个词都要出现在名称、地址、标签、备注或用户名里。固定的在最前，其余按用户排的顺序。
+    /// </summary>
+    internal List<Device> Search(string text, string? tag = null)
     {
-        bool looksLikeAddress = text.AsSpan().IndexOfAny(".:@") >= 0 || text.StartsWith("ssh ", StringComparison.OrdinalIgnoreCase);
-        if (!looksLikeAddress && Search(text).Count > 0) return [];
-        return [.. QuickConnect.Parse(text).Where(q => !Profiles.Exists(p => p.Protocol == q.Protocol && p.Port == q.Port && p.Host.Equals(q.Host, StringComparison.OrdinalIgnoreCase)
-            && (q.Username.Length == 0 || UsernameOf(p) == q.Username)))];
+        string[] words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return [.. Library.Devices.Where(d => (tag is null || d.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)) && Array.TrueForAll(words, w => Matches(d, w)))
+            .OrderByDescending(d => d.IsPinned)];
+
+        bool Matches(Device d, string word) => new[] { d.Name, d.Address, d.Note }.Concat(d.Tags).Concat(d.Ways.Select(w => Library.UsernameOf(d, w)))
+            .Any(t => t.Contains(word, StringComparison.CurrentCultureIgnoreCase));
     }
 
-    // ---------------------------------------------------------------- 凭证
+    /// <summary>输入的内容像一个还没有保存的地址时返回它。</summary>
+    internal QuickTarget? Recognize(string text)
+    {
+        if (text.AsSpan().IndexOfAny(".:@") < 0 && !text.TrimStart().StartsWith("ssh ", StringComparison.OrdinalIgnoreCase)) return null;
+        return QuickTarget.Parse(text) is { } target && !Library.Devices.Exists(d => d.Address.Equals(target.Address, StringComparison.OrdinalIgnoreCase)
+            && (target.Way is not { } way || d[way] is { } known && (target.Port == 0 || known.Port == target.Port) && (target.Username.Length == 0 || Library.UsernameOf(d, way) == target.Username))) ? target : null;
+    }
 
-    public List<SavedCredential> Credentials => _credentials.Value;
-
-    internal SavedCredential? CredentialOf(ConnectionProfile profile) => Credentials.Find(c => c.Id == profile.CredentialId);
-
-    internal int UseCount(Guid? id) => Profiles.Count(p => p.CredentialId is not null && p.CredentialId == id);
+    // ---------------------------------------------------------------- 账户
 
     /// <param name="password">null 表示不改动已保存的密码。</param>
-    internal void Save(SavedCredential credential, string? password)
+    internal void Save(Account account, string? password)
     {
-        Vault.Save(credential, password);
-        _credentials.Value = Vault.Items;
+        try
+        {
+            if (password is { Length: > 0 }) Passwords.Set(account.Id, password);
+            else if (password is not null) Passwords.Remove(account.Id);
+            Save(Library.Put(account));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Warn("账户没有保存", e.Message); }
     }
 
-    /// <summary>用它的连接改为每次询问密码。</summary>
-    internal void DeleteCredential(Guid id)
+    internal void DeleteAccount(Guid id)
     {
-        Vault.Delete(id);
-        _credentials.Value = Vault.Items;
-        if (UseCount(id) > 0) Store([.. Profiles.Select(p => p.CredentialId == id ? p with { CredentialId = null } : p)]);
+        try
+        {
+            if (Save(Library.RemoveAccount(id))) Passwords.Remove(id);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Warn("密码没有删掉", e.Message); }
     }
 
     /// <summary>可以直接选用的密钥，包括 ssh-agent。</summary>
@@ -189,86 +202,86 @@ public sealed partial class Workspace
 
     // ---------------------------------------------------------------- 登录
 
-    /// <summary>还没有保存登录方式、需要先问的。用密钥时一般不用填什么，需要口令再问。</summary>
-    internal static bool AsksFirst(ConnectionProfile profile) => profile.CredentialId is null && profile.Protocol switch
+    /// <summary>备齐登录要用的东西。缺什么时抛出 <see cref="LoginNeededException"/>，设置有问题时抛出 <see cref="RemoteSessionException"/>。</summary>
+    /// <param name="typed">用户刚填写的；没有问过时为 null。</param>
+    internal Login Prepare(Device device, Way way, LoginForm? typed)
     {
-        RemoteProtocol.Rdp => true,
-        RemoteProtocol.Vnc => profile.Username.Length > 0,
-        _ => profile.KeyFile.Length == 0,
-    };
-
-    /// <summary>把账户和密码存成新凭证，并让连接使用它。</summary>
-    internal ConnectionProfile Remember(ConnectionProfile profile, string password)
-    {
-        var credential = new SavedCredential
+        var options = device[way] ?? throw new RemoteSessionException($"“{device.DisplayName}”已经没有“{Say.NameOf(device, way)}”这种方式");
+        bool isSsh = way is Way.Shell or Way.Files;
+        var account = Library.FindAccount(device.AccountFor(way));
+        var form = typed ?? new LoginForm(options.Username, options.Domain);
+        Action? connected = null;
+        Credentials credentials;
+        if (typed is not null)
         {
-            Name = profile.Username.Length > 0 ? $"{profile.Username}@{profile.Host}" : profile.Host,
-            Username = profile.Username, Domain = profile.Domain, KeyFile = profile.KeyFile,
-        };
-        Save(credential, password.Length > 0 ? password : null);
-        return profile with { CredentialId = credential.Id, KeyFile = "" };
-    }
-
-    /// <summary>备齐登录要用的东西，并把这条连接记到列表里。缺什么时抛出 <see cref="NotReadyException"/>。</summary>
-    /// <param name="typed">用户刚填写的密码或口令；没有问过时为 null。</param>
-    /// <param name="remember">把用户名和密码存成凭证。</param>
-    internal Login Prepare(ConnectionProfile profile, string? typed, bool remember)
-    {
-        try
-        {
-            var credential = CredentialOf(profile);
-            if (profile.CredentialId is not null && credential is null) profile = profile with { CredentialId = null };
-            if (credential is not null) profile = profile with { Username = credential.Username, Domain = profile.Protocol == RemoteProtocol.Rdp ? credential.Domain : "", KeyFile = "" };
-            string keyFile = credential?.KeyFile ?? profile.KeyFile, password = typed ?? "";
-            bool isRdp = profile.Protocol == RemoteProtocol.Rdp, isSsh = profile.Protocol == RemoteProtocol.Ssh;
-            if (keyFile.Length > 0 && !isSsh)
-                throw new NotReadyException($"凭证“{credential!.DisplayName}”用的是 SSH 密钥，不能用来登录 {profile.Protocol.ToString().ToUpperInvariant()}", Missing.Settings);
-            if (credential is not null && typed is null)
-            {
-                if (Vault.GetPassword(credential.Id) is { } saved && (saved.Length > 0 || !isRdp)) password = saved;
-                else if (keyFile.Length == 0) throw new NotReadyException($"没有读到“{credential.DisplayName}”的密码，请填写", Missing.Password);
-            }
-            if (profile.Username.Length == 0 && (isRdp || isSsh))
-                throw credential is null ? new NotReadyException("请填写用户名", Missing.Password) : new($"凭证“{credential.DisplayName}”里没有用户名，请先补上", Missing.Settings);
-            if (password.Length == 0 && (isRdp || isSsh && keyFile.Length == 0))
-                throw new NotReadyException(isSsh && credential is null ? "请填写密码，或者改用密钥文件" : "请填写密码", Missing.Password);
-            if (isSsh && NeedsPassphrase(keyFile, password)) throw new NotReadyException("这个密钥需要口令", Missing.Passphrase);
-
-            var jump = ResolveJump(profile);
-            if (credential is not null && typed is not null) Save(credential, password);
-            if (credential is null && remember) profile = Remember(profile, password);
-
-            // 连接过的都留在列表里；同一台电脑和账户不重复添加
-            if (!Profiles.Exists(p => p.Id == profile.Id) && Profiles.Find(p => IsSameTarget(p, profile)) is { } known)
-                profile = profile with
-                {
-                    Id = known.Id, IsFavorite = known.IsFavorite,
-                    Name = profile.Name.Length > 0 ? profile.Name : known.Name, Group = profile.Group.Length > 0 ? profile.Group : known.Group,
-                };
-            Store(profile);
-            return new(profile, new Credentials(profile.Username, password, profile.Domain, keyFile), jump);
+            string key = isSsh && typed.UsesKey ? typed.KeyFile.Trim() : "";
+            credentials = new(typed.Username.Trim(), typed.Password, way == Way.Rdp ? typed.Domain.Trim() : "", key);
+            connected = () => Remember(device.Id, way, credentials, typed.Remember);
         }
-        catch (RemoteSessionException e) { throw new NotReadyException(e.Message, Missing.Settings); } // 密钥文件或跳板机有问题
-        catch (Exception e) when (e is not NotReadyException) { throw new NotReadyException("读写凭证失败：" + e.Message, Missing.Password); }
+        else if (account is not null)
+        {
+            credentials = new(account.Username, Passwords.Get(account.Id) ?? "", way == Way.Rdp ? account.Domain : "", account.KeyFile);
+            form = form with { Username = account.Username, Domain = account.Domain, KeyFile = account.KeyFile, UsesKey = account.KeyFile.Length > 0 };
+            if (!isSsh && account.KeyFile.Length > 0) throw new LoginNeededException(new(Error: $"账户“{account.DisplayName}”用的是 SSH 密钥，登录桌面要另外填写"));
+        }
+        // 同一台设备上已经登录过、又没有保存的，不再问一次
+        else if (Live.FirstOrDefault(s => s.Device.Id == device.Id && s.Credentials is not null && s.Way is Way.Shell or Way.Files == isSsh && s.Phase == LivePhase.Live) is { } other)
+            credentials = other.Credentials!;
+        // 有的 VNC 不用密码，先试一次
+        else if (way == Way.Vnc && options.Username.Length == 0) credentials = new("", "");
+        else throw new LoginNeededException(form);
+
+        if (credentials.Username.Length == 0 && way != Way.Vnc) throw new LoginNeededException(form with { Error = typed is null ? "" : "请填写用户名" });
+        if (isSsh && typed is { UsesKey: true } && credentials.KeyFile.Length == 0) throw new LoginNeededException(form with { Error = "请选一个密钥" });
+        if (credentials.Password.Length == 0 && (way == Way.Rdp || isSsh && credentials.KeyFile.Length == 0))
+            throw new LoginNeededException(form with { Error = typed is null ? "没有保存密码，请填写" : "请填写密码" });
+        if (isSsh && NeedsPassphrase(credentials.KeyFile, credentials.Password)) throw new LoginNeededException(form with { NeedsPassphrase = true, Error = "这个密钥需要口令" });
+        return new(credentials, ResolveVia(device), connected);
     }
 
-    SshTarget? ResolveJump(ConnectionProfile profile, params Guid[] visited) =>
-        profile.JumpId is { } id ? ResolveLink(id, profile.Protocol == RemoteProtocol.Ssh ? "跳板机" : "SSH 连接", [.. visited, profile.Id]) : null;
-
-    /// <summary>关联的连接用它自己保存的登录方式，连接时没有机会再问，缺什么要先说清楚。</summary>
-    internal SshTarget ResolveLink(Guid id, string role, params Guid[] visited)
+    /// <summary>登录成功后，把填写的内容存成账户；用户不想保存时只记住用户名。</summary>
+    void Remember(Guid id, Way way, Credentials typed, bool keeps)
     {
-        if (visited.Contains(id)) throw new RemoteSessionException("跳板机的设置绕了一圈又回到自己，请修改其中一条");
-        var link = Profiles.Find(p => p.Id == id && p.Protocol == RemoteProtocol.Ssh)
-            ?? throw new RemoteSessionException($"选用的{role}已经从列表里删除，请重新选择");
-        var credential = CredentialOf(link);
-        string username = credential?.Username ?? link.Username, keyFile = credential?.KeyFile ?? link.KeyFile;
-        string password = (credential is null ? null : Vault.GetPassword(credential.Id)) ?? "";
-        if (username.Length == 0) throw new RemoteSessionException($"{role}“{link.DisplayName}”没有填写用户名");
-        if (keyFile.Length == 0 && password.Length == 0)
-            throw new RemoteSessionException($"{role}“{link.DisplayName}”没有保存密码。请先给它选一份凭证，或改用密钥登录");
-        if (NeedsPassphrase(keyFile, password)) throw new RemoteSessionException($"{role}“{link.DisplayName}”的密钥需要口令。请先把它存成凭证");
-        return SessionTab.TargetOf(link, new(username, password, KeyFile: keyFile), ResolveJump(link, visited));
+        if (Library.Find(id) is not { } device || device[way] is not { } options) return;
+        if (!keeps)
+        {
+            Change(id, d => d.With(way, options with { Username = typed.Username, Domain = typed.Domain }));
+            return;
+        }
+        var account = Library.FindAccount(device.AccountFor(way));
+        bool isSame = account is not null && account.Username == typed.Username && account.KeyFile == typed.KeyFile;
+        account = isSame ? account! with { Domain = typed.Domain.Length > 0 ? typed.Domain : account.Domain }
+            : new() { Name = typed.Username.Length > 0 ? $"{typed.Username}@{device.DisplayName}" : device.DisplayName, Username = typed.Username, Domain = typed.Domain, KeyFile = typed.KeyFile };
+        Save(account, typed.Password);
+        if (isSame) return;
+        // 设备还没有账户时给整台设备用；已经有了，说明这种方式的登录方式不同
+        Change(id, d => d.AccountId is null ? d with { AccountId = account.Id } : d.With(way, d[way]! with { AccountId = account.Id }));
+    }
+
+    SshTarget? ResolveVia(Device device, params Guid[] visited) => device.ViaId is { } id ? ResolveLink(id, [.. visited, device.Id]) : null;
+
+    /// <summary>被经由的设备用它自己保存的登录方式，连接时没有机会再问，缺什么要先说清楚。</summary>
+    SshTarget ResolveLink(Guid id, Guid[] visited)
+    {
+        if (visited.Contains(id)) throw new RemoteSessionException("“经由”绕了一圈又回到自己，请修改其中一台");
+        var link = Library.Find(id) is { Ssh: not null } found ? found : throw new RemoteSessionException("要经由的那台设备已经删除，或者没有开启命令行，请重新选择");
+        var account = Library.FindAccount(link.AccountFor(Way.Shell));
+        string password = (account is null ? null : Passwords.Get(account.Id)) ?? "";
+        if (account is null || account.Username.Length == 0 || account.KeyFile.Length == 0 && password.Length == 0)
+            throw new RemoteSessionException($"要经由“{link.DisplayName}”，但它还没有保存登录方式。请先打开一次它的命令行并记住登录");
+        if (NeedsPassphrase(account.KeyFile, password)) throw new RemoteSessionException($"要经由“{link.DisplayName}”，但它的密钥需要口令。请先打开一次它的命令行并记住登录");
+        return TargetOf(link, new(account.Username, password, KeyFile: account.KeyFile), ResolveVia(link, visited));
+    }
+
+    internal static SshTarget TargetOf(Device device, Credentials credentials, SshTarget? via)
+    {
+        var ssh = device.Ssh!;
+        var target = new SshTarget(device.Address, ssh.Port, credentials, via)
+        {
+            Compress = ssh.Compress,
+            Proxy = ssh.Proxy == ProxyKind.None ? null : new(ssh.Proxy, ssh.ProxyHost, ssh.ProxyPort),
+        };
+        return ssh.KeepAliveSeconds > 0 ? target with { KeepAlive = TimeSpan.FromSeconds(ssh.KeepAliveSeconds) } : target;
     }
 
     /// <summary>有口令时在后台读，解开要花点时间；没有口令时在这里先看看要不要问。</summary>
@@ -281,36 +294,85 @@ public sealed partial class Workspace
 
     // ---------------------------------------------------------------- 已信任的证书
 
-    List<string> TrustedEndpoints(ConnectionProfile profile)
+    List<string> TrustedEndpoints(Device device)
     {
-        if (profile.Protocol == RemoteProtocol.Ssh) return [CertificateTrustStore.SshEndpoint(profile.Host, profile.Port)];
-        string via = Profiles.Find(p => p.Id == profile.JumpId) is { } jump ? CertificateTrustStore.Endpoint(jump.Host, jump.Port) : "";
-        return [CertificateTrustStore.Endpoint(profile.Host, profile.Port, via), CertificateTrustStore.MacEndpoint(profile.Host, profile.Port, via)];
+        string via = Library.Find(device.ViaId) is { Ssh: { } ssh } link ? CertificateTrustStore.Endpoint(link.Address, ssh.Port) : "";
+        List<string> result = [];
+        if (device.Ssh is not null) result.Add(CertificateTrustStore.SshEndpoint(device.Address, device.Ssh.Port));
+        if (device.Rdp is not null) result.Add(CertificateTrustStore.Endpoint(device.Address, device.Rdp.Port, via));
+        if (device.Vnc is not null) result.AddRange([CertificateTrustStore.Endpoint(device.Address, device.Vnc.Port, via), CertificateTrustStore.MacEndpoint(device.Address, device.Vnc.Port, via)]);
+        return result;
     }
 
-    internal bool IsTrusted(ConnectionProfile profile)
+    internal bool IsTrusted(Device device)
     {
-        try { return TrustedEndpoints(profile).Exists(e => Trust.Find(e) is not null); }
+        try { return TrustedEndpoints(device).Exists(e => Trust.Find(e) is not null); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return false; }
     }
 
-    internal void Distrust(ConnectionProfile profile)
+    internal void Distrust(Device device)
     {
         try
         {
-            TrustedEndpoints(profile).ForEach(Trust.Remove);
-            Tell($"已清除，下次连接会重新确认{(profile.Protocol == RemoteProtocol.Ssh ? "指纹" : "证书")}");
+            TrustedEndpoints(device).ForEach(Trust.Remove);
+            Tell("已经忘记它的身份", "下次连接时会重新请你核对");
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { Warn("清除失败：" + e.Message); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { Warn("没有清除", e.Message); }
     }
 
-    internal async void Wake(string macAddress)
+    internal async void Wake(Device device)
     {
         try
         {
-            await WakeOnLan.SendAsync(macAddress);
-            Tell("已发送唤醒消息，对方开机通常要等一会儿");
+            await WakeOnLan.SendAsync(device.MacAddress);
+            Tell($"已经唤醒“{device.DisplayName}”", "开机通常要等一会儿");
         }
-        catch (Exception e) { Warn(e.Message); } // async void：不能让程序退出
+        catch (Exception e) { Warn("没有唤醒", e.Message); } // async void：不能让程序退出
+    }
+
+    // ---------------------------------------------------------------- 在不在线
+
+    static readonly TimeSpan PulseInterval = TimeSpan.FromSeconds(30);
+    const int PulsesKept = 20;
+
+    readonly State<Dictionary<Guid, Pulse>> _pulses = new([]);
+    CancellationTokenSource? _watching;
+
+    internal Pulse? PulseOf(Device device) => Preferences.ChecksPresence ? _pulses.Value.GetValueOrDefault(device.Id) : null;
+
+    /// <summary>设备墙显示着的时候隔一会儿看一次；看不到它时不打扰那些设备。</summary>
+    internal void WatchPresence(PostToUI post, bool on)
+    {
+        _watching?.Cancel();
+        _watching = on ? new() : null;
+        if (_watching is { } watching) _ = WatchAsync(post, watching.Token);
+    }
+
+    async Task WatchAsync(PostToUI post, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            if (Preferences.ChecksPresence)
+                foreach (var device in Library.Devices) _ = CheckAsync(device, post, ct);
+            await Task.Delay(PulseInterval, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+        }
+    }
+
+    async Task CheckAsync(Device device, PostToUI post, CancellationToken ct)
+    {
+        // 要经由别的设备或代理才能到的，从这里看不见
+        if (device.Ways.Count == 0 || device.ViaId is not null || device.Ssh is { Proxy: not ProxyKind.None }) return;
+        var latency = await Task.Run(() => Scout.PulseAsync(device, ct), CancellationToken.None).ConfigureAwait(false);
+        if (ct.IsCancellationRequested) return;
+        post(() =>
+        {
+            var next = new Dictionary<Guid, Pulse>(_pulses.Value);
+            if (latency == Timeout.InfiniteTimeSpan) next.Remove(device.Id); // 不知道
+            else next[device.Id] = new(latency, [.. (next.GetValueOrDefault(device.Id)?.History ?? []).TakeLast(PulsesKept - 1), .. latency is { } time ? [time.TotalMilliseconds] : Array.Empty<double>()]);
+            _pulses.Value = next;
+        });
     }
 }
+
+/// <summary>回到界面线程。</summary>
+internal delegate void PostToUI(Action action);

@@ -1,0 +1,149 @@
+<div class="gate" style="@Tints.Art(Session.Device.Tint)">
+    <div class="sheet" @onkeydown="OnKey">
+        <FocusScope @key="Session.Phase" OnMountAutoFocus="@FocusFirst">
+        <div class="head">
+            <div class="badge">
+                <Icon Document="@Icons.Of(Session.Device.System)" Size="30px" />
+            </div>
+            <text class="title">@Session.Title</text>
+            <text id="gate-state" class="sub">@SubTitle</text>
+        </div>
+        @switch (Session.Phase)
+        {
+            case LivePhase.Connecting:
+                <div class="track"><div class="runner"></div></div>
+                <AwAUI.UI.Button id="cancel-connecting" class="wide-button quiet" @onclick="() => Shell.Close(Session)">取消</AwAUI.UI.Button>
+                break;
+            case LivePhase.Login:
+                <LoginPanel Shell="@Shell" Session="@Session" />
+                break;
+            case LivePhase.Asking when Session.Prompt is { } prompt:
+                <div class="body">
+                    <text id="prompt-title" class="@(prompt.Changed ? "ask-title warn" : "ask-title")">@LiveSession.PromptTitle(prompt)</text>
+                    <text class="text">@LiveSession.PromptText(prompt)</text>
+                    <div class="identity">
+                        <text class="small">@prompt.Endpoint</text>
+                        @if (prompt.Fingerprint.Length > 0)
+                        {
+                            <text id="fingerprint" class="finger">@(prompt.Kind == IdentityKind.SshKey ? prompt.Fingerprint : $"SHA-256 {prompt.Fingerprint}")</text>
+                        }
+                    </div>
+                    <AwAUI.UI.Button id="cert-trust" class="@(prompt.Changed ? "wide-button quiet" : "wide-button")" @onclick="() => Session.AnswerPrompt(true)">@(prompt.Kind == IdentityKind.MacWithoutEncryption ? "不加密，继续连接" : "是它，继续")</AwAUI.UI.Button>
+                    <AwAUI.UI.Button id="cert-cancel" class="@(prompt.Changed ? "wide-button" : "wide-button quiet")" @onclick="() => Session.AnswerPrompt(false)">不连接</AwAUI.UI.Button>
+                </div>
+                break;
+            case LivePhase.Asking when Session.Questions is { } questions:
+                <div class="body">
+                    @if (questions.Instruction.Trim() is { Length: > 0 } instruction)
+                    {
+                        <text id="question-instruction" class="text">@instruction</text>
+                    }
+                    @for (int i = 0; i < questions.Questions.Count && i < Session.Answers.Count; i++)
+                    {
+                        var (question, answer, index) = (questions.Questions[i], Session.Answers[i], i);
+                        <input @key="index" id="@($"answer-{index}")" class="entry" type="@(question.IsEchoed ? "text" : "password")" aria-label="@question.Text" placeholder="@question.Text.TrimEnd(':', '：', ' ')" value="@answer.Value" @oninput="e => answer.Value = e.Value" @onsubmit="SubmitAnswers" />
+                    }
+                    <AwAUI.UI.Button id="answer-ok" class="wide-button" @onclick="SubmitAnswers">继续</AwAUI.UI.Button>
+                    <AwAUI.UI.Button id="answer-cancel" class="wide-button quiet" @onclick="() => Session.AnswerQuestions(null)">取消</AwAUI.UI.Button>
+                </div>
+                break;
+            default:
+                <div class="body">
+                    <text id="session-error" class="text">@(Session.Error.Length > 0 ? Session.Error : "连接已经断开")</text>
+                    @if (Session.Retry.Length > 0)
+                    {
+                        <text id="retry" class="small">@Session.Retry</text>
+                    }
+                    <AwAUI.UI.Button id="reconnect" class="wide-button" @onclick="Session.Connect">@(Session.Retry.Length > 0 ? "现在就连" : "重新连接")</AwAUI.UI.Button>
+                    <div class="pair">
+                        <AwAUI.UI.Button id="other-login" class="wide-button quiet" @onclick="() => Session.AskLogin()">换个登录方式</AwAUI.UI.Button>
+                        <AwAUI.UI.Button id="failed-details" class="wide-button quiet" @onclick="() => Shell.Inspect(Session.Device.Id)">设备设置</AwAUI.UI.Button>
+                    </div>
+                    @if (Session.Device.MacAddress.Length > 0)
+                    {
+                        <AwAUI.UI.Button id="wake-failed" class="wide-button quiet" @onclick="() => Shell.Workspace.Wake(Session.Device)">唤醒它</AwAUI.UI.Button>
+                    }
+                </div>
+                break;
+        }
+        </FocusScope>
+    </div>
+</div>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public LiveSession Session { get; set; } = null!;
+
+    string SubTitle => Session.Phase switch
+    {
+        LivePhase.Connecting => $"正在进入{Say.NameOf(Session.Device, Session.Way)} · {Say.AddressOf(Session.Device, Session.Way)}",
+        LivePhase.Login => $"登录{Say.NameOf(Session.Device, Session.Way)} · {Say.AddressOf(Session.Device, Session.Way)}",
+        LivePhase.Asking => Say.AddressOf(Session.Device, Session.Way),
+        _ => "没有连上",
+    };
+
+    void FocusFirst(FocusScopeAutoFocusEvent e)
+    {
+        string id = Session.Phase switch
+        {
+            LivePhase.Login when Session.Form is { NeedsPassphrase: false, Username.Length: 0 } => "login-username",
+            LivePhase.Login => "login-password",
+            LivePhase.Asking => Session.Prompt is { } prompt ? prompt.Changed ? "cert-cancel" : "cert-trust" : "answer-0",
+            LivePhase.Connecting => "cancel-connecting",
+            _ => "reconnect",
+        };
+        if (Session.IsActive) AskCard.FocusOn(e, id);
+        else e.PreventDefault();
+    }
+
+    void OnKey(KeyEvent e)
+    {
+        if (e.Key != "Escape") return;
+        e.PreventDefault();
+        if (Session.Prompt is not null) Session.AnswerPrompt(false);
+        else if (Session.Questions is not null) Session.AnswerQuestions(null);
+        else Shell.Close(Session);
+    }
+
+    void SubmitAnswers() => Session.AnswerQuestions([.. Session.Answers.Select(a => a.Value)]);
+}
+
+<style global>
+.gate { position:absolute; left:0; top:0; right:0; bottom:0; display:flex; align-items:center; justify-content:center; padding:20px; box-sizing:border-box; overflow-y:auto; color:#FFFFFF; }
+.gate .sheet { width:340px; max-width:100%; margin:auto; animation:gate-in 260ms cubic-bezier(.2,.8,.2,1); }
+.gate .head { display:flex; flex-direction:column; align-items:center; gap:4px; margin-bottom:22px; }
+.gate .badge { display:flex; align-items:center; justify-content:center; width:76px; height:76px; margin-bottom:12px; border-radius:26px; background-color:rgba(0,0,0,.28); }
+.gate .title { max-width:100%; font-size:28px; line-height:36px; font-weight:700; letter-spacing:-0.4px; text-align:center; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.gate .sub { font-size:13px; line-height:19px; color:rgba(255,255,255,.82); text-align:center; }
+.gate .body, .gate .login { display:flex; flex-direction:column; gap:10px; width:100%; }
+.gate .entry { width:100%; height:46px; padding:0 17px; box-sizing:border-box; border:1px solid rgba(255,255,255,.16); border-radius:15px; background-color:rgba(0,0,0,.30); color:#FFFFFF; font-size:15px; line-height:20px; }
+.gate .entry::placeholder { color:rgba(255,255,255,.62); }
+.gate .entry:focus { border-color:rgba(255,255,255,.85); outline:none; }
+.gate .wide-button { display:flex; align-items:center; justify-content:center; width:100%; height:46px; padding:0 14px; border:none; border-radius:15px; background-color:#FFFFFF; color:#111113; font-size:14px; font-weight:650; transition:background-color 120ms; }
+.gate .wide-button:hover { background-color:#E8E8EE; }
+.gate .wide-button.quiet { background-color:rgba(0,0,0,.26); color:#FFFFFF; }
+.gate .wide-button.quiet:hover { background-color:rgba(0,0,0,.42); }
+.gate .wide-button:focus-visible, .gate .choice:focus-visible, .gate .kind:focus-visible, .gate .remember:focus-visible { outline:2px solid #FFFFFF; outline-offset:2px; }
+.gate .pair { display:flex; gap:10px; }
+.gate .text { font-size:13px; line-height:21px; text-align:center; color:rgba(255,255,255,.92); margin-bottom:6px; }
+.gate .small { font-size:12px; line-height:18px; color:rgba(255,255,255,.78); text-align:center; }
+.gate .small.center { margin-top:8px; }
+.gate .ask-title { font-size:17px; line-height:24px; font-weight:650; text-align:center; }
+.gate .ask-title.warn { color:#FFD9A0; }
+.gate .identity { display:flex; flex-direction:column; gap:3px; margin-bottom:6px; padding:12px 15px; border-radius:15px; background-color:rgba(0,0,0,.28); }
+.gate .finger { font-family:monospace; font-size:12px; line-height:18px; text-align:center; overflow-wrap:anywhere; }
+.gate .login-error { margin-bottom:2px; padding:10px 15px; border-radius:15px; background-color:rgba(0,0,0,.34); font-size:13px; line-height:19px; text-align:center; color:#FFD9A0; }
+.gate .kinds { display:flex; gap:4px; padding:4px; border-radius:15px; background-color:rgba(0,0,0,.28); }
+.gate .kind { flex:1; height:34px; padding:0; border:none; border-radius:11px; background-color:transparent; color:rgba(255,255,255,.8); font-size:13px; font-weight:600; }
+.gate .kind.on { background-color:rgba(255,255,255,.22); color:#FFFFFF; }
+.gate .keys { display:flex; flex-wrap:wrap; justify-content:center; gap:7px; }
+.gate .choice { display:flex; align-items:center; gap:7px; max-width:100%; height:34px; padding:0 13px; box-sizing:border-box; border:1px solid transparent; border-radius:12px; background-color:rgba(0,0,0,.26); color:#FFFFFF; font-size:12px; font-weight:600; }
+.gate .choice:hover { background-color:rgba(0,0,0,.42); }
+.gate .choice.on { border-color:#FFFFFF; }
+.gate .remember { display:flex; align-items:center; justify-content:center; gap:9px; height:32px; padding:0 8px; border:none; border-radius:10px; background-color:transparent; color:#FFFFFF; font-size:13px; }
+.gate .box { display:flex; align-items:center; justify-content:center; width:19px; height:19px; box-sizing:border-box; border:1.5px solid rgba(255,255,255,.7); border-radius:6px; }
+.gate .box.on { border-color:#FFFFFF; background-color:#FFFFFF; color:#111113; }
+.gate .track { height:4px; margin:6px 60px 26px 60px; border-radius:2px; background-color:rgba(0,0,0,.3); overflow:hidden; }
+.gate .runner { width:70px; height:4px; border-radius:2px; background-color:#FFFFFF; animation:gate-run 1.15s cubic-bezier(.45,.05,.55,.95) infinite; }
+@keyframes gate-run { from { transform:translateX(-70px); } to { transform:translateX(220px); } }
+</style>

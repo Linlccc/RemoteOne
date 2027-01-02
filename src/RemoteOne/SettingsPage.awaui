@@ -1,0 +1,172 @@
+<div id="settings-page" class="settings">
+    <div class="settings-head" data-window-region="caption">
+        <text class="settings-title">设置</text>
+        <SegmentedControl id="settings-tabs" Options="@Tabs" Value="@_tab.Value" ValueChanged="@(value => _tab.Value = value)" />
+    </div>
+    <div class="settings-body">
+        <div class="settings-column" @key="_tab.Value">
+        @switch (_tab.Value)
+        {
+            case "look":
+                <div class="box">
+                    <Row Label="深浅"><Pick Id="appearance" Label="深浅" Items="@(["跟随系统", "浅色", "深色"])" Index="@((int)Workspace.Preferences.Appearance)" Changed="@(i => Shell.SetAppearance(p => p with { Appearance = (AppearanceMode)i }))" /></Row>
+                    <Row Label="强调色" Hint="主按钮和选中的东西">
+                        @foreach (var accent in AppTheme.Accents)
+                        {
+                            <AwAUI.UI.Button @key="accent.Name" id="@($"accent-{accent.Name}")" class="@(accent.Name == Workspace.Preferences.Accent ? "accent on" : "accent")" aria-label="@accent.Label" style="@($"background-color:{(accent.Name.Length == 0 ? "#8E8E98" : accent.Light)}")" @onclick="() => Shell.SetAppearance(p => p with { Accent = accent.Name })"></AwAUI.UI.Button>
+                        }
+                    </Row>
+                </div>
+                <div class="box">
+                    <Toggle Id="checks-presence" Label="看看设备在不在线" Hint="主页显示着时每半分钟连一下各台设备的端口，不登录" On="@Workspace.Preferences.ChecksPresence" Changed="@(on => Workspace.Prefer(p => p with { ChecksPresence = on }))" />
+                    <Toggle Id="keeps-pictures" Label="卡片上显示最后的画面" Hint="断开时留下一张小图，加密后存在这台电脑上。关掉会删除已有的" On="@Workspace.Preferences.KeepsPictures" Changed="@SetKeepsPictures" />
+                    <Toggle Id="closes-without-asking" Label="还连着时直接关窗口" Hint="不再问一次" On="@Workspace.Preferences.ClosesWithoutAsking" Changed="@(on => Workspace.Prefer(p => p with { ClosesWithoutAsking = on }))" />
+                </div>
+                break;
+            case "terminal":
+                <div class="sample" style="@($"background-color:{Css(Palette.Background)};color:{Css(Palette.Foreground)};font-size:{Workspace.FontSize}px;line-height:{Workspace.FontSize * 1.5:0}px")">
+                    <text class="sample-line" style="@SampleFont">@("$ ls -la")</text>
+                    <text class="sample-line" style="@($"{SampleFont};color:{Css(Palette.Colors[4])}")">drwxr-xr-x  projects</text>
+                    <text class="sample-line" style="@($"{SampleFont};color:{Css(Palette.Colors[2])}")">-rwxr-xr-x  deploy.sh</text>
+                </div>
+                <div class="box">
+                    <Row Label="配色"><Pick Id="terminal-theme" Label="配色" Items="@TerminalThemes.All.Select(t => t.Label).ToList()" Index="@Math.Max(0, Array.FindIndex(TerminalThemes.All, t => t.Name == Look.Theme))" Changed="@(i => Workspace.SetLook(l => l with { Theme = TerminalThemes.All[i].Name }))" /></Row>
+                    <Row Label="字号"><Slider id="terminal-size" Class="size-slider" Min="Workspace.MinFontSize" Max="28" Value="@Workspace.FontSize" ValueChanged="@(value => Workspace.SetFontSize((int)value))" /><text id="settings-font-size" class="number">@Workspace.FontSize.ToString()</text></Row>
+                    <Row Label="光标"><Pick Id="terminal-cursor" Label="光标" Items="@(["默认", "方块", "竖线", "下划线"])" Index="@((int)Look.Cursor)" Changed="@(i => Workspace.SetLook(l => l with { Cursor = (TerminalCursor)i }))" /></Row>
+                    <Row Label="能往回看多少行" Hint="新打开的命令行才生效"><Pick Id="terminal-scrollback" Label="能往回看多少行" Items="@Scrollbacks.Select(n => n.ToString("N0")).ToList()" Index="@(Look.Scrollback == 0 ? 1 : Math.Max(0, Array.IndexOf(Scrollbacks, Look.Scrollback)))" Changed="@(i => Workspace.SetLook(l => l with { Scrollback = Scrollbacks[i] }))" /></Row>
+                    <Toggle Id="copy-on-select" Label="选中文字就复制" On="@Look.CopyOnSelect" Changed="@(on => Workspace.SetLook(l => l with { CopyOnSelect = on }))" />
+                    <Entry Id="terminal-font" Label="字体" Placeholder="系统自带的等宽字体" Value="@Look.Font" Commit="@(text => { Workspace.SetLook(l => l with { Font = text.Trim() }); return true; })" />
+                </div>
+                <text class="group">片段</text>
+                <div class="box">
+                    @if (Snippets.Count == 0)
+                    {
+                        <text class="hint">存几条常用命令，在命令行的控制中心里点一下就执行。</text>
+                    }
+                    @for (int i = 0; i < Snippets.Count; i++)
+                    {
+                        var (snippet, at) = (Snippets[i], i);
+                        <div @key="at" class="snippet-row">
+                            <Entry Id="@($"snippet-name-{at}")" Label="名称" ShowsLabel="false" Class="name" Value="@snippet.Name" Commit="@(text => SetSnippet(at, snippet with { Name = text.Trim().Length > 0 ? text.Trim() : snippet.Command }))" />
+                            <Entry Id="@($"snippet-command-{at}")" Label="命令" ShowsLabel="false" Class="mono" Value="@snippet.Command" Commit="@(text => text.Trim().Length > 0 && SetSnippet(at, snippet with { Command = text.Trim() }))" />
+                            <IconButton Id="@($"snippet-remove-{at}")" Kind="small" Icon="@ArcIcons.Trash2" Size="14px" Tip="删除" Run="@(() => Workspace.Prefer(p => p with { Snippets = [.. p.Snippets.Where((_, j) => j != at)] }))" />
+                        </div>
+                    }
+                    <Entry Id="snippet-add" Label="新片段" ShowsLabel="false" Class="mono" Placeholder="新命令，按回车添加" Value="@_command.Value" Typed="@(text => _command.Value = text)" Submit="@AddSnippet" />
+                </div>
+                break;
+            case "accounts":
+                <div class="box list">
+                    @if (Workspace.Library.Accounts.Count == 0)
+                    {
+                        <EmptyState Icon="@ArcIcons.Key" Title="还没有账户" Description="登录设备时勾上“记住”，账户就会出现在这里，可以给几台设备共用。" />
+                    }
+                    @foreach (var account in Workspace.Library.Accounts)
+                    {
+                        int uses = Workspace.Library.Devices.Count(d => Workspace.Library.Uses(d, account.Id));
+                        <div @key="account.Id" class="account">
+                            <div class="account-icon"><Icon Document="@(account.KeyFile.Length > 0 ? ArcIcons.Key : ArcIcons.User)" Size="17px" /></div>
+                            <div class="account-text">
+                                <text class="account-name">@account.DisplayName</text>
+                                <text class="hint cut">@($"{account.Login}{(account.KeyFile.Length > 0 ? " · " + account.KeyFile : "")} · {(uses > 0 ? $"{uses} 台设备在用" : "没有设备在用")}")</text>
+                            </div>
+                            <IconButton Id="@($"account-edit-{account.DisplayName}")" Kind="small" Icon="@ArcIcons.Pencil" Size="15px" Tip="修改" Run="@(() => Shell.Ask(shell => new AccountCard { Shell = shell, Account = account }))" />
+                            <IconButton Id="@($"account-delete-{account.DisplayName}")" Kind="small danger" Icon="@ArcIcons.Trash2" Size="15px" Tip="删除" Run="@(() => AskDelete(account, uses))" />
+                        </div>
+                    }
+                </div>
+                <AwAUI.UI.Button id="account-add" class="pill own-width" @onclick="() => Shell.Ask(shell => new AccountCard { Shell = shell, Account = new() })"><Icon Document="@ArcIcons.Plus" Size="14px" /><text>新账户</text></AwAUI.UI.Button>
+                <text class="hint">密码加密后存在这台电脑上，密钥文件只记位置。</text>
+                break;
+            case "move":
+                <div class="doors">
+                    <AwAUI.UI.Button id="import-files" class="door" @onclick="Shell.PickImport"><Icon Document="@ArcIcons.Upload" Size="22px" /><text class="door-title">从文件搬进来</text><text class="hint">RemoteOne 导出的文件，或远程桌面的 .rdp 文件</text></AwAUI.UI.Button>
+                    <AwAUI.UI.Button id="import-ssh" class="door" @onclick="Shell.PickSshConfig"><Icon Document="@ArcIcons.Terminal" Size="22px" /><text class="door-title">用我的 SSH 配置</text><text class="hint">从 ~/.ssh/config 里选几台</text></AwAUI.UI.Button>
+                    <AwAUI.UI.Button id="export" class="door" @onclick="() => Shell.Ask(shell => new ExportCard { Shell = shell })"><Icon Document="@ArcIcons.Download" Size="22px" /><text class="door-title">全部搬出去</text><text class="hint">存成一个文件，可以带上密码并加密</text></AwAUI.UI.Button>
+                </div>
+                break;
+            default:
+                <div class="box list">
+                    @foreach (var (keys, what) in Shortcuts.All)
+                    {
+                        <div @key="@(keys + what)" class="shortcut"><text class="grow">@what</text><text class="shortcut-keys">@keys</text></div>
+                    }
+                </div>
+                break;
+        }
+        </div>
+    </div>
+</div>
+
+@code {
+    static readonly int[] Scrollbacks = [1_000, 10_000, 50_000, 100_000];
+    static readonly SegmentedOption[] Tabs = [new("look", "外观"), new("terminal", "命令行"), new("accounts", "账户"), new("move", "搬家"), new("keys", "快捷键")];
+
+    public Shell Shell { get; set; } = null!;
+
+    readonly State<string> _tab = new("look"), _command = new("");
+
+    Workspace Workspace => Shell.Workspace;
+    TerminalLook Look => Workspace.Preferences.Terminal;
+    List<Snippet> Snippets => Workspace.Preferences.Snippets;
+    AwA.Arc.Terminal.TerminalPalette Palette => TerminalThemes.Find(Look.Theme);
+    string SampleFont => $"font-family:{(Look.Font.Length > 0 ? $"'{Look.Font.Replace("'", "")}'," : "")}Menlo,Consolas,monospace";
+
+    static string Css(AwA.Arc.Terminal.TerminalRgb color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+
+    void SetKeepsPictures(bool on)
+    {
+        Workspace.Prefer(p => p with { KeepsPictures = on });
+        if (!on) Workspace.Pictures.ForgetAll();
+    }
+
+    bool SetSnippet(int index, Snippet snippet)
+    {
+        Workspace.Prefer(p => p with { Snippets = [.. p.Snippets.Select((s, i) => i == index ? snippet : s)] });
+        return true;
+    }
+
+    void AddSnippet()
+    {
+        if (_command.Value.Trim() is not { Length: > 0 } command) return;
+        Workspace.Prefer(p => p with { Snippets = [.. p.Snippets, new(command, command)] });
+        _command.Value = "";
+    }
+
+    void AskDelete(Account account, int uses)
+    {
+        if (uses == 0 && account.KeyFile.Length > 0) Workspace.DeleteAccount(account.Id);
+        else Shell.Ask(shell => new ConfirmCard { Shell = shell, Title = $"删除账户“{account.DisplayName}”？", Detail = "保存的密码会一起删掉，不能恢复。" + (uses > 0 ? $"{uses} 台设备下次要重新登录。" : ""), Action = "删除", Confirmed = () => shell.Workspace.DeleteAccount(account.Id) });
+    }
+}
+
+<style>
+.settings { display:flex; flex-direction:column; width:100%; height:100%; }
+.settings-head { display:flex; flex-direction:column; align-items:center; gap:18px; flex-shrink:0; padding:30px 28px 18px 8px; }
+.settings-title { font-size:30px; line-height:38px; font-weight:700; letter-spacing:-0.5px; }
+.settings-body { flex:1; min-height:0; padding:0 28px 40px 8px; overflow-y:auto; }
+.settings-column { display:flex; flex-direction:column; gap:14px; width:100%; max-width:640px; margin:0 auto; align-items:stretch; }
+.box { display:flex; flex-direction:column; gap:15px; padding:18px 20px; border-radius:22px; background-color:var(--arc-surface); }
+.box.list { gap:4px; padding:10px; }
+.group { padding:10px 20px 0 20px; font-size:14px; font-weight:650; }
+.accent { width:24px; height:24px; padding:0; border:3px solid var(--arc-surface); border-radius:12px; outline:2px solid transparent; }
+.accent.on { outline:2px solid var(--arc-foreground); }
+.sample { display:flex; flex-direction:column; padding:18px 22px; border-radius:22px; }
+.sample-line { white-space:pre; }
+.number { min-width:26px; text-align:right; font-weight:600; }
+.snippet-row { display:flex; align-items:center; gap:8px; }
+.account { display:flex; align-items:center; gap:13px; min-height:54px; padding:0 8px; }
+.account-icon { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:38px; height:38px; border-radius:13px; background-color:var(--arc-surface-muted); }
+.account-text { display:flex; flex-direction:column; flex:1; min-width:0; }
+.account-name { font-size:13px; line-height:19px; font-weight:600; }
+.doors { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; }
+.door { display:flex; flex-direction:column; align-items:flex-start; justify-content:flex-start; gap:5px; min-height:150px; padding:20px; border:none; border-radius:22px; background-color:var(--arc-surface); color:var(--arc-foreground); text-align:left; }
+.door:hover { background-color:var(--arc-surface-muted); }
+.door:focus-visible { outline:2px solid var(--arc-focus-ring); outline-offset:2px; }
+.door text { width:100%; white-space:normal; }
+.door-title { margin-top:18px; font-size:15px; line-height:21px; font-weight:650; }
+.shortcut { display:flex; align-items:center; gap:12px; min-height:38px; padding:0 12px; font-size:13px; }
+.shortcut-keys { padding:2px 10px; border-radius:9px; background-color:var(--arc-surface-muted); font-size:12px; line-height:20px; }
+.own-width { align-self:flex-start; }
+.grow { flex:1; min-width:0; }
+</style>

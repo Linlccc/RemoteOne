@@ -168,15 +168,10 @@ public sealed class SshSessionTests : IDisposable
     [Fact]
     public void Imported_key_paths_cannot_point_to_the_network()
     {
-        ExportPackage Package(string path) => new()
-        {
-            Connections = [new() { Protocol = RemoteProtocol.Ssh, Host = "a", Port = 22, KeyFile = path }],
-            Credentials = [new() { Username = "u", KeyFile = path }],
-        };
         foreach (var (path, expected) in new[] { ("~/.ssh/id_a", "~/.ssh/id_a"), (@"\\evil\share\key", ""), ("//evil/share/key", ""), (@" \\evil\share\key", "") })
         {
-            var read = ConnectionFiles.Read("a.json", ConnectionFiles.ToJson(Package(path)));
-            Assert.Equal((expected, expected), (read.Connections[0].KeyFile, read.Credentials[0].KeyFile));
+            var read = Interchange.Read("a.json", Interchange.Write(new() { Library = new() { Accounts = [new() { Username = "u", KeyFile = path }] } }));
+            Assert.Equal(expected, read.Library.Accounts[0].KeyFile);
         }
     }
 }

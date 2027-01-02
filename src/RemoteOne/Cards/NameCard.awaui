@@ -1,0 +1,24 @@
+@namespace RemoteOne
+<AskCard Title="@Title" Focus="name-text" OnClose="@Shell.CloseQuestion">
+    <input id="name-text" class="field-input tall" aria-label="@Title" value="@(_text.Value ?? Value)" @oninput="e => _text.Value = e.Value" @onsubmit="Finish" />
+    <Footer>
+        <Button id="name-cancel" Variant="ButtonVariant.Secondary" OnClick="@(_ => Shell.CloseQuestion())">取消</Button>
+        <Button id="name-ok" Disabled="@((_text.Value ?? Value).Trim().Length == 0)" OnClick="@(_ => Finish())">好</Button>
+    </Footer>
+</AskCard>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public string Title { get; set; } = "";
+    public string Value { get; set; } = "";
+    public Action<string>? Done { get; set; }
+
+    readonly State<string?> _text = new(null);
+
+    void Finish()
+    {
+        if ((_text.Value ?? Value).Trim() is not { Length: > 0 } name) return;
+        Shell.CloseQuestion();
+        Done?.Invoke(name);
+    }
+}

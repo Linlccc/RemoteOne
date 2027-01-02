@@ -1,0 +1,115 @@
+@{ UseEffect(() => { Look(); return null; }, Target); }
+<div id="scan" class="scan" style="@Tints.Art(_tint)">
+    <div class="scan-head">
+        <div class="scan-icon"><Icon Document="@Icons.Of(Scout.SystemOf(_found.Value))" Size="22px" /></div>
+        <div class="scan-names">
+            <text class="scan-title">@Target.Address</text>
+            <text id="scan-state" class="scan-sub">@State</text>
+        </div>
+        @if (_looking.Value)
+        {
+            <div class="spinner"></div>
+        }
+    </div>
+    <div class="scan-actions">
+        @foreach (var way in Ways)
+        {
+            <AwAUI.UI.Button @key="way" id="@($"scan-{way}")" class="@(way == Ways[0] && !_looking.Value ? "scan-way first" : "scan-way")" @onclick="() => Go(way)">
+                <Icon Document="@Icons.Of(way)" Size="17px" />
+                <text>@Say.NameOf(Draft, way)</text>
+                @if (way == Ways[0] && !_looking.Value)
+                {
+                    <text class="scan-key">@Shortcuts.Enter</text>
+                }
+            </AwAUI.UI.Button>
+        }
+        <div class="grow"></div>
+        <AwAUI.UI.Button id="scan-save" class="scan-way" @onclick="SaveOnly"><Icon Document="@ArcIcons.Plus" Size="16px" /><text>只添加，不连接</text></AwAUI.UI.Button>
+    </div>
+</div>
+
+@code {
+    static readonly Way[] s_all = [Way.Rdp, Way.Vnc, Way.Shell];
+
+    public Shell Shell { get; set; } = null!;
+
+    /// <summary>用户输入的地址。</summary>
+    public QuickTarget Target { get; set; } = null!;
+    public Action? OnDone { get; set; }
+
+    readonly State<List<Finding>> _found = new([]);
+    readonly State<bool> _looking = new(true);
+    CancellationTokenSource? _stop;
+    QuickTarget? _seen;
+    int _tint;
+
+    /// <summary>按已经知道的配好的设备；什么都没有找到时三种方式都留给用户选。</summary>
+    Device Draft => Target.ToDevice() is { } written && _found.Value.Count == 0 ? written with { Tint = _tint }
+        : _found.Value.Count > 0 ? Scout.Describe(Target, _found.Value, _tint)
+        : new() { Address = Target.Address, Tint = _tint, Rdp = new(), Vnc = new(), Ssh = new() };
+
+    List<Way> Ways => Target.Way is { } way ? [way, .. Draft.Ways.Where(w => w != way)] : Draft.Ways;
+
+    string State => _looking.Value ? "正在看看它开着什么…"
+        : _found.Value.Count == 0 ? "没有找到远程服务，可能还没有打开，或者不在同一个网络。也可以直接选一种方式试试"
+        : $"找到{string.Join("、", _found.Value.Select(f => f.Way switch { Way.Rdp => "远程桌面", Way.Vnc => "屏幕共享", _ => "SSH" }))}，{Say.Latency(_found.Value.Min(f => f.Latency))}";
+
+    protected override void OnUnmount() => _stop?.Cancel();
+
+    /// <summary>还在输入时先等等，停下来再看。</summary>
+    async void Look()
+    {
+        if (_seen == Target) return;
+        const int Pause = 450;
+        var target = _seen = Target;
+        _tint = Shell.Workspace.NextTint;
+        _stop?.Cancel();
+        var stop = _stop = new();
+        (_found.Value, _looking.Value) = ([], true);
+        await Task.Delay(Pause);
+        if (stop.IsCancellationRequested) return;
+        List<Finding> found = [];
+        try { found = await Task.Run(() => Scout.LookAsync(target.Address, target.Port, stop.Token)); }
+        catch (Exception) { } // 看不到不影响直接连接
+        if (stop.IsCancellationRequested || Root?.Host?.Dispatcher is not { } dispatcher) return;
+        dispatcher.Post(() => { if (!stop.IsCancellationRequested) (_found.Value, _looking.Value) = (found, false); });
+    }
+
+    /// <summary>按回车：用第一种方式。还没有看完时也可以，这时没写明方式的当作命令行之外先试桌面。</summary>
+    internal void Go() => Go(Ways[0]);
+
+    void Go(Way way)
+    {
+        var draft = Draft;
+        // 什么都没找到、用户自己选的，只留下选的那一种
+        var device = _found.Value.Count > 0 || draft.Ways.Count < 3 ? draft : Scout.Describe(Target, [new(way == Way.Files ? Way.Shell : way, Target.Port > 0 ? Target.Port : Device.DefaultPort(way), SystemKind.Unknown, default)], _tint);
+        if (!Shell.Workspace.Save(Shell.Workspace.Library.Put(device))) return;
+        OnDone?.Invoke();
+        Shell.Open(device, way);
+    }
+
+    void SaveOnly()
+    {
+        var device = _found.Value.Count > 0 ? Draft : Target.ToDevice() is { } written ? written with { Tint = _tint } : new() { Address = Target.Address, Tint = _tint };
+        if (!Shell.Workspace.Save(Shell.Workspace.Library.Put(device))) return;
+        OnDone?.Invoke();
+        Shell.Inspect(device.Id);
+    }
+}
+
+<style>
+.scan { display:flex; flex-direction:column; gap:22px; flex-shrink:0; padding:20px 20px 16px 20px; box-sizing:border-box; border-radius:24px; color:#FFFFFF; animation:rise 220ms cubic-bezier(.2,.8,.2,1); }
+.scan-head { display:flex; align-items:center; gap:14px; }
+.scan-icon { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:46px; height:46px; border-radius:15px; background-color:rgba(0,0,0,.3); }
+.scan-names { display:flex; flex-direction:column; flex:1; min-width:0; }
+.scan-title { font-size:22px; line-height:30px; font-weight:700; letter-spacing:-0.3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.scan-sub { font-size:13px; line-height:19px; color:rgba(255,255,255,.85); }
+.scan-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.scan-way { display:flex; align-items:center; gap:8px; height:40px; padding:0 15px; border:none; border-radius:14px; background-color:rgba(0,0,0,.32); color:#FFFFFF; font-size:13px; font-weight:600; transition:background-color 120ms; }
+.scan-way:hover { background-color:rgba(0,0,0,.5); }
+.scan-way:focus-visible { outline:2px solid #FFFFFF; outline-offset:2px; }
+.scan-way.first { background-color:#FFFFFF; color:#111113; }
+.scan-way.first:hover { background-color:#E9E9EE; }
+.scan-key { font-size:11px; color:#6E6E76; }
+.grow { flex:1; }
+</style>

@@ -1,0 +1,118 @@
+@using AwAUI.Platform
+@using AwAUI
+<div id="peek" class="peek" @onkeydown="OnKey">
+    <div class="peek-head">
+        <text class="peek-name">@File.Name</text>
+        @if (_isDirty.Value)
+        {
+            <AwAUI.UI.Button id="peek-save" class="pill strong" disabled="@_isSaving.Value" @onclick="Save">@(_isSaving.Value ? "正在保存" : "保存")</AwAUI.UI.Button>
+        }
+        <IconButton Id="peek-close" Kind="small" Icon="@ArcIcons.X" Size="15px" Tip="关上" Run="@Close" />
+    </div>
+    @if (_picture.Value is { } picture)
+    {
+        <div class="peek-picture">@(new DrawingSurface(context => Draw(context, picture)) { Class = "live-picture" })</div>
+        <text class="hint peek-note">@($"{picture.Width} × {picture.Height}，{FileBrowser.SizeText(File.Size)}")</text>
+    }
+    else if (_text.Value is { } text)
+    {
+        <textarea id="peek-text" class="peek-text" aria-label="@File.Name" value="@text" @oninput="e => (_text.Value, _isDirty.Value) = (e.Value, true)"></textarea>
+        <text id="peek-note" class="@(_saveError.Value.Length > 0 ? "error peek-note" : "hint peek-note")">@(_saveError.Value.Length > 0 ? _saveError.Value : _isSaved.Value && !_isDirty.Value ? "已保存" : "可以直接修改，保存后覆盖原来的文件。")</text>
+    }
+    else
+    {
+        <div class="peek-none"><text id="peek-message" class="hint">@_message.Value</text></div>
+    }
+</div>
+
+@code {
+    const int MaxText = 512 * 1024, MaxPicture = 12 * 1024 * 1024;
+
+    public FileBrowser Browser { get; set; } = null!;
+    public RemoteOne.Core.Ssh.RemoteFile File { get; set; } = null!;
+    public Shell Shell { get; set; } = null!;
+    public Action? OnClose { get; set; }
+
+    readonly State<AwAUI.Graphics.Bitmap?> _picture = new(null);
+    readonly State<string?> _text = new(null);
+    readonly State<string> _saveError = new("");
+    readonly State<string> _message = new("正在读取…");
+    readonly State<bool> _isDirty = new(false), _isSaving = new(false), _isSaved = new(false);
+    bool _hasCrLf;
+
+    bool IsPicture => System.IO.Path.GetExtension(File.Name).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".gif" or ".webp" or ".bmp";
+
+    protected override void OnMount() => Load();
+
+    async void Load()
+    {
+        if (File.Size > (IsPicture ? MaxPicture : MaxText))
+        {
+            _message.Value = $"这个文件有 {FileBrowser.SizeText(File.Size)}，太大了，请下载后再看";
+            return;
+        }
+        try
+        {
+            byte[] content = await Browser.ReadAsync(File);
+            if (Root is null) return;
+            if (IsPicture) _picture.Value = AwAUI.Imaging.ImageDecoder.Decode(content);
+            else if (content.Contains((byte)0)) _message.Value = "这不是文字，请下载后用别的程序打开";
+            else
+            {
+                string text = new System.Text.UTF8Encoding(false, throwOnInvalidBytes: true).GetString(content); // 不是 UTF-8 时不显示，免得保存后弄坏
+                _hasCrLf = text.Contains("\r\n", StringComparison.Ordinal);
+                _text.Value = text.ReplaceLineEndings("\n");
+            }
+        }
+        catch (System.Text.DecoderFallbackException) { _message.Value = "这不是 UTF-8 编码的文字，请下载后用别的程序打开"; }
+        catch (Exception e) { _message.Value = "打不开：" + e.Message; } // async void：不能让程序退出
+    }
+
+    async void Save()
+    {
+        if (_text.Value is not { } text || _isSaving.Value) return;
+        (_isSaving.Value, _saveError.Value) = (true, "");
+        try
+        {
+            await Browser.WriteAsync(File, System.Text.Encoding.UTF8.GetBytes(_hasCrLf ? text.ReplaceLineEndings("\r\n") : text));
+            if (_text.Value == text) _isDirty.Value = false;
+            _isSaved.Value = true;
+        }
+        catch (Exception e) { _saveError.Value = "没有保存：" + e.Message; }
+        finally { _isSaving.Value = false; }
+    }
+
+    void Close()
+    {
+        if (!_isDirty.Value) { OnClose?.Invoke(); return; }
+        var close = OnClose;
+        Shell.Ask(shell => new ConfirmCard { Shell = shell, Title = "不保存就关上？", Detail = $"对 {File.Name} 的修改会丢掉。", Action = "不保存", Confirmed = () => close?.Invoke() });
+    }
+
+    void OnKey(KeyEvent e)
+    {
+        e.StopPropagation(); // 退格和删除是改文字，不是操作文件
+        if (e.Key == "Escape") Close();
+        else if (e.PhysicalKey == PhysicalKey.KeyS && (e.Modifiers & (KeyModifiers.Meta | KeyModifiers.Control)) != 0) Save();
+        else return;
+        e.PreventDefault();
+    }
+
+    static void Draw(DrawingSurfacePaintContext context, AwAUI.Graphics.Bitmap picture)
+    {
+        var box = context.ContentBox;
+        if (box.Width <= 0) return;
+        float scale = Math.Min(1, Math.Min(box.Width / picture.Width, box.Height / picture.Height)), w = picture.Width * scale, h = picture.Height * scale;
+        context.DrawingContext.DrawImage(picture, new Rect(box.X + (box.Width - w) / 2, box.Y + (box.Height - h) / 2, w, h), AwAUI.Graphics.ImageSampling.Linear);
+    }
+}
+
+<style>
+.peek { display:flex; flex-direction:column; flex-shrink:0; width:46%; min-width:260px; height:100%; box-sizing:border-box; border-left:1px solid var(--arc-border-subtle); background-color:var(--arc-surface); animation:slide-in 200ms cubic-bezier(.2,.8,.2,1); }
+.peek-head { display:flex; align-items:center; gap:8px; flex-shrink:0; height:60px; padding:0 12px 0 18px; }
+.peek-name { flex:1; min-width:0; font-size:14px; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.peek-text { flex:1; min-height:0; margin:0 12px; padding:12px 14px; box-sizing:border-box; border:none; outline:none; border-radius:15px; background-color:var(--arc-background); color:var(--arc-foreground); font-family:monospace; font-size:12px; line-height:19px; resize:none; }
+.peek-picture { flex:1; min-height:0; margin:0 12px; border-radius:15px; background-color:var(--arc-background); overflow:hidden; }
+.peek-note { flex-shrink:0; padding:10px 18px 14px 18px; }
+.peek-none { display:flex; flex:1; align-items:center; justify-content:center; padding:20px; text-align:center; }
+</style>

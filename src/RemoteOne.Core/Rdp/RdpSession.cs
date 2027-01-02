@@ -11,7 +11,7 @@ namespace RemoteOne.Core.Rdp;
 /// 这里在发送凭据之前先核对证书。
 /// </summary>
 public sealed class RdpSession(
-    ConnectionProfile profile, Credentials credentials, int width, int height,
+    string host, RdpWay way, Credentials credentials, int width, int height,
     ServerIdentity identity, RdpClipboard? clipboard = null) : DesktopSession(PixelOrder.Rgba)
 {
     const string ServerDisconnected = "disconnect provider ultimatum";
@@ -22,14 +22,14 @@ public sealed class RdpSession(
         FolderInterval = TimeSpan.FromMilliseconds(50),
         AudioPermissionWait = TimeSpan.FromSeconds(1); // 已经答复过时，打开声音组件也要一点时间
 
-    readonly bool _fixedSize = profile is { DesktopWidth: > 0, DesktopHeight: > 0 };
+    readonly bool _fixedSize = way is { Width: > 0, Height: > 0 };
     DirectDvcEventQueue _channelEvents = null!; // 每次连接新建
     (uint ChannelId, ulong EndpointId, long MaxArea)? _displayChannel;
     // 固定尺寸时只有缩放比例要另外告诉服务器，其余在连接时已经说过
-    DisplayLayout? _wantedLayout = profile is { DesktopWidth: > 0, DesktopHeight: > 0, DesktopScale: > 0 }
-        ? DisplayLayout.Create(profile.DesktopWidth, profile.DesktopHeight, profile.DesktopScale / 100f) : null;
-    DisplayLayout _appliedLayout = profile is { DesktopWidth: > 0, DesktopHeight: > 0 }
-        ? DisplayLayout.Create(profile.DesktopWidth, profile.DesktopHeight, scale: 1)
+    DisplayLayout? _wantedLayout = way is { Width: > 0, Height: > 0, Scale: > 0 }
+        ? DisplayLayout.Create(way.Width, way.Height, way.Scale / 100f) : null;
+    DisplayLayout _appliedLayout = way is { Width: > 0, Height: > 0 }
+        ? DisplayLayout.Create(way.Width, way.Height, scale: 1)
         : DisplayLayout.Create(width, height, scale: 1);
     readonly OutgoingQueue _outgoing = new();
     readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -45,7 +45,7 @@ public sealed class RdpSession(
     CancellationTokenSource? _resizeDelay;
     bool _connected;
     // 先按最省流量的方式连接，服务器不接受时再退一步
-    bool _usesGraphics = true, _usesHighColor = profile.Quality == PictureQuality.Fast;
+    bool _usesGraphics = true, _usesHighColor = way.FewerColors;
     GraphicsPipeline? _graphics;
     readonly List<byte[]> _graphicsReplies = [];
     (uint ChannelId, ulong EndpointId) _graphicsChannel;
@@ -93,8 +93,8 @@ public sealed class RdpSession(
         }
         catch (IronRdpException e)
         {
-            throw new RemoteSessionException(e.Inner?.Kind is IronRdpErrorKind.CredsspError or IronRdpErrorKind.AccessDenied
-                ? "登录失败，请检查用户名、密码和域" : "RDP 错误：" + e.Message, e);
+            bool rejected = e.Inner?.Kind is IronRdpErrorKind.CredsspError or IronRdpErrorKind.AccessDenied;
+            throw new RemoteSessionException(rejected ? "登录失败，请检查用户名、密码和域" : "RDP 错误：" + e.Message, e) { RejectedBy = rejected ? host : null };
         }
         catch (IronRdpLibException e)
         {
@@ -113,7 +113,7 @@ public sealed class RdpSession(
         (_displayChannel, _clipboardChannel, _clipboardStarted) = (null, null, false);
         _outgoing.Clear();
 
-        using var client = await ConnectTcpAsync(profile.Host, profile.Port, ct);
+        using var client = await ConnectTcpAsync(host, way.Port, ct);
         using var closeOnCancel = ct.Register(client.Dispose);
         var (result, framed) = await ConnectAsync(client, redirection, ct);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -124,7 +124,7 @@ public sealed class RdpSession(
             _userChannel = result.UserChannelId;
             _stage = ActiveStage.New(result);
             _ready = _connected = true;
-            Raise(new SessionConnected(profile.Host, _isSilent));
+            Raise(new SessionConnected(host, _isSilent));
             writer = WriteLoopAsync(framed, stop.Token);
             if (clipboard is not null) clipboardPump = ClipboardLoopAsync(clipboard, stop.Token);
             if (SharesFolder) folderPump = FolderLoopAsync(stop.Token);
@@ -160,7 +160,7 @@ public sealed class RdpSession(
         if (UsesAudio && !_isSilent)
         {
             // 通道由连接持有，会话释放时停止播放和录音
-            using var audio = NativeAudio.New(playback: profile.PlayAudio, capture: profile.UseMicrophone, "", "", 0);
+            using var audio = NativeAudio.New(playback: way.Sound == SoundPlace.Here, capture: way.UseMicrophone, "", "", 0);
             connector.WithNativeAudio(audio);
         }
         using var buffer = WriteBuf.New();
@@ -186,7 +186,7 @@ public sealed class RdpSession(
             }
         }
 
-        var (tls, publicKey) = await identity.AuthenticateAsync(new MeteredStream(client.GetStream(), Metrics), profile.Host, profile.Port, ConnectTimeout, ct);
+        var (tls, publicKey) = await identity.AuthenticateAsync(new MeteredStream(client.GetStream(), Metrics), host, way.Port, ConnectTimeout, ct);
         connector.MarkSecurityUpgradeAsDone();
         var framed = new Framed<SslStream>(tls);
         if (connector.ShouldPerformCredssp()) await AuthenticateAsync(connector, framed, publicKey, buffer, ct);
@@ -208,7 +208,7 @@ public sealed class RdpSession(
         };
     }
 
-    bool UsesAudio => profile.PlayAudio || profile.UseMicrophone;
+    bool UsesAudio => way.Sound == SoundPlace.Here || way.UseMicrophone;
 
     /// <summary>只有 macOS 会问权限。没有答复就不带声音先连上：声音通道一直没人理，有的服务器（如 GNOME）会停掉画面。</summary>
     static async Task<bool> CanOpenAudioAsync(CancellationToken ct)
@@ -262,10 +262,10 @@ public sealed class RdpSession(
         builder.Autologon = true; // 没有 NLA 时也直接用填好的密码登录，不用在远端再输一遍
         builder.ClientName = "RemoteOne";
         builder.ClientDir = "C:\\";
-        builder.PerformanceFlags = profile.LowBandwidth ? PlainDesktop() : profile.FullEffects ? FullDesktop() : PerformanceFlags.NewDefault();
-        builder.AudioPlaybackMode = profile.PlayAudio ? AudioPlaybackMode.Client : profile.PlayAudioRemotely ? AudioPlaybackMode.Server : AudioPlaybackMode.Disabled;
-        if (profile.KeyboardLayout > 0) builder.KeyboardLayout = profile.KeyboardLayout;
-        if (SharesFolder) ShareFolder(builder, LocalFolder.Expand(profile.SharedFolder));
+        builder.PerformanceFlags = way.Effects == DesktopEffects.None ? PlainDesktop() : way.Effects == DesktopEffects.All ? FullDesktop() : PerformanceFlags.NewDefault();
+        builder.AudioPlaybackMode = way.Sound == SoundPlace.Here ? AudioPlaybackMode.Client : way.Sound == SoundPlace.There ? AudioPlaybackMode.Server : AudioPlaybackMode.Disabled;
+        if (way.KeyboardLayout > 0) builder.KeyboardLayout = way.KeyboardLayout;
+        if (SharesFolder) ShareFolder(builder, LocalFolder.Expand(way.SharedFolder));
         builder.EnableServerPointer = true;
         builder.PointerSoftwareRendering = false;
         return builder.Build();
@@ -274,7 +274,7 @@ public sealed class RdpSession(
     /// <summary>IronRDP 2026.12.10 只在 Windows 上能共享文件夹；上游之后加了 macOS 和 Linux，等它发布再打开。</summary>
     public static bool CanShareFolder => OperatingSystem.IsWindows();
 
-    bool SharesFolder => CanShareFolder && profile.SharedFolder.Length > 0;
+    bool SharesFolder => CanShareFolder && way.SharedFolder.Length > 0;
 
     /// <summary>远端会看到一个以这个文件夹命名的磁盘。IronRDP 只在文件夹里面找文件，也不跟随符号链接。</summary>
     static void ShareFolder(ConfigBuilder builder, string folder)
@@ -306,8 +306,8 @@ public sealed class RdpSession(
     /// <summary>网络级身份验证（CredSSP）。填了域控制器时先用 Kerberos，否则用 NTLM。</summary>
     async Task AuthenticateAsync(ClientConnector connector, Framed<SslStream> framed, byte[] publicKey, WriteBuf buffer, CancellationToken ct)
     {
-        var kdc = profile.KerberosKdc.Length > 0 ? KerberosClient.ParseAddress(profile.KerberosKdc) : null;
-        var init = CredsspSequence.Init(connector, profile.Host, publicKey,
+        var kdc = way.KerberosKdc.Length > 0 ? KerberosClient.ParseAddress(way.KerberosKdc) : null;
+        var init = CredsspSequence.Init(connector, host, publicKey,
             kdc is null ? CredsspPackage.Ntlm : CredsspPackage.Negotiate, kdc is null ? null : KerberosConfig.NewWithKdcUrl(kdc.ToString()));
         var sequence = init.GetCredsspSequence();
         var request = init.GetTsRequest();
@@ -647,7 +647,7 @@ public sealed class RdpSession(
     public override void RequestResize(int width, int height, float scale)
     {
         if (_fixedSize) return;
-        if (profile.DesktopScale > 0) scale = profile.DesktopScale / 100f;
+        if (way.Scale > 0) scale = way.Scale / 100f;
         // 拖动窗口时尺寸连续变化，停下来再发
         _resizeDelay?.Cancel();
         var delay = _resizeDelay = new CancellationTokenSource();

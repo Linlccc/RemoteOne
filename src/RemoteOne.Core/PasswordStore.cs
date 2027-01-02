@@ -17,30 +17,46 @@ public sealed class PasswordStore(string path, string keyPath)
     /// <summary>没有保存过，或密钥、内容已损坏时返回 null，重新填写即可。</summary>
     public string? Get(Guid id)
     {
-        lock (_gate)
-        {
-            if (!Load().TryGetValue(id, out byte[]? sealedPassword) || sealedPassword is not { Length: >= NonceSize + TagSize } || ReadKey() is not { } key) return null;
-            var content = new byte[sealedPassword.Length - NonceSize - TagSize];
-            using var aes = new AesGcm(key, TagSize);
-            try { aes.Decrypt(sealedPassword.AsSpan(0, NonceSize), sealedPassword.AsSpan(NonceSize + TagSize), sealedPassword.AsSpan(NonceSize, TagSize), content, id.ToByteArray()); }
-            catch (AuthenticationTagMismatchException) { return null; }
-            return Encoding.UTF8.GetString(content);
-        }
+        lock (_gate) return Load().TryGetValue(id, out byte[]? content) && Open(id, content) is { } password ? Encoding.UTF8.GetString(password) : null;
     }
 
     public void Set(Guid id, string password)
     {
         lock (_gate)
         {
-            byte[] content = Encoding.UTF8.GetBytes(password), sealedPassword = new byte[NonceSize + TagSize + content.Length];
-            RandomNumberGenerator.Fill(sealedPassword.AsSpan(0, NonceSize));
-            using var aes = new AesGcm(ReadKey() ?? CreateKey(), TagSize);
-            // 把 Id 一起校验，密文不能挪给另一份凭证用
-            aes.Encrypt(sealedPassword.AsSpan(0, NonceSize), content, sealedPassword.AsSpan(NonceSize + TagSize), sealedPassword.AsSpan(NonceSize, TagSize), id.ToByteArray());
+            byte[] content = Seal(id, Encoding.UTF8.GetBytes(password));
             var all = Load();
-            all[id] = sealedPassword;
+            all[id] = content;
             Save(all);
         }
+    }
+
+    /// <summary>用同一把密钥加密别的内容，例如最后看到的画面。</summary>
+    public byte[] Seal(Guid id, byte[] content)
+    {
+        var result = new byte[NonceSize + TagSize + content.Length];
+        RandomNumberGenerator.Fill(result.AsSpan(0, NonceSize));
+        lock (_gate)
+        {
+            using var aes = new AesGcm(ReadKey() ?? CreateKey(), TagSize);
+            // 把 Id 一起校验，密文不能挪给另一项用
+            aes.Encrypt(result.AsSpan(0, NonceSize), content, result.AsSpan(NonceSize + TagSize), result.AsSpan(NonceSize, TagSize), id.ToByteArray());
+        }
+        return result;
+    }
+
+    /// <summary>解不开时返回 null。</summary>
+    public byte[]? Open(Guid id, byte[]? content)
+    {
+        if (content is not { Length: >= NonceSize + TagSize }) return null;
+        byte[]? key;
+        lock (_gate) key = ReadKey();
+        if (key is null) return null;
+        var result = new byte[content.Length - NonceSize - TagSize];
+        using var aes = new AesGcm(key, TagSize);
+        try { aes.Decrypt(content.AsSpan(0, NonceSize), content.AsSpan(NonceSize + TagSize), content.AsSpan(NonceSize, TagSize), result, id.ToByteArray()); }
+        catch (AuthenticationTagMismatchException) { return null; }
+        return result;
     }
 
     public void Remove(Guid id)

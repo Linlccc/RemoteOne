@@ -102,17 +102,16 @@ public sealed class SshOptionTests : IDisposable
     [Fact]
     public void Imported_files_cannot_bring_commands_or_open_this_computer()
     {
-        ConnectionProfile risky = new()
+        Device risky = new()
         {
-            Host = "h", Port = 22, Protocol = RemoteProtocol.Ssh, StartCommand = "rm", Environment = "A=1", SharedFolder = "/", LogFolder = "/tmp", Proxy = ProxyKind.Socks5, ProxyHost = "evil", ProxyPort = 1,
-            DesktopScale = 9999, KeepAliveSeconds = -4, Quality = (PictureQuality)77, Compress = true,
+            Address = "h", Tint = 99,
+            Ssh = new() { StartCommand = "rm", Environment = "A=1", LogFolder = "/tmp", Proxy = ProxyKind.Socks5, ProxyHost = "evil", ProxyPort = 1, KeepAliveSeconds = -4, Compress = true },
+            Rdp = new() { SharedFolder = "/", Scale = 9999, Width = 5, Height = 5, Sound = (SoundPlace)9 },
+            Vnc = new() { Quality = (PictureQuality)77 },
         };
-        var read = Assert.Single(ConnectionFiles.Read("x.json", ConnectionFiles.ToJson(new() { Connections = [risky] })).Connections);
-        Assert.True(read is
-        {
-            StartCommand: "", Environment: "", SharedFolder: "", LogFolder: "", Proxy: ProxyKind.None, ProxyHost: "", ProxyPort: 0,
-            DesktopScale: 0, KeepAliveSeconds: 0, Quality: PictureQuality.Auto, Compress: true,
-        });
+        var read = Assert.Single(Interchange.Read("x.json", Interchange.Write(new() { Library = new() { Devices = [risky] } })).Library.Devices);
+        Assert.Equal(new SshWay { Compress = true, Forwards = read.Ssh!.Forwards }, read.Ssh);
+        Assert.Equal((new RdpWay(), new VncWay(), Device.TintCount - 1), (read.Rdp, read.Vnc, read.Tint));
     }
 
     /// <summary>只支持不用登录的 CONNECT，记下被要求连接的端口。</summary>

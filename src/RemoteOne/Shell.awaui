@@ -1,135 +1,68 @@
-<div class="@(Workspace.Settings.ShowsCards ? "shell cards" : "shell")">
-    @if (!IsImmersive)
+<div class="@(IsImmersive ? "shell immersive" : "shell")">
+    @if (!IsImmersive || _showRail.Value)
     {
-        <div class="strip" data-window-region="caption" style="@StripStyle">
-            @if (IsMain)
-            {
-                <Btn Id="home" Kind="icon" Icon="@Icons.Home" Tip="主页" On="@(_active.Value is null)" OnClick="@(() => Activate(null))" />
-            }
-            else
-            {
-                <Btn Id="return-main" Kind="icon" Icon="@Icons.Return" Tip="放回主窗口" OnClick="@ReturnToMain" />
-            }
-            <ContextMenu Items="@TabMenu" OpenChanged="@OnMenu">
-                <div id="tabs" class="@(_stripTarget.Value ? "tabs target" : "tabs")" @onpointermove="MoveTab" @onpointerleave="MoveTab" @onpointerup="DropTab" @onpointercancel="_ => CancelTab()">
-                    @for (int i = 0; i < _tabs.Value.Count; i++)
-                    {
-                        int index = i;
-                        var tab = _tabs.Value[i];
-                        <div @key="tab" id="@TabId(tab)" class="@TabClass(tab)" @onpointerdown="e => GrabTab(e, tab)" @ondragenter="e => DragOverTab(e, tab)" @ondragover="e => DragOverTab(e, tab)" @ondragleave="_ => LeaveTab()" @ondrop="e => DropOnTab(e, tab)">
-                            <AwAUI.UI.Button id="@($"tab-{index}")" class="tab-main" @onclick="() => { if (!WasDragged()) SwitchTo(tab); }">
-                                <Icon Document="@Icons.Of(tab.Profile.Protocol)" Size="14px" />
-                                <text class="tab-name">@tab.Profile.DisplayName</text>
-                                @if (DotOf(tab) is { Length: > 0 } dot)
-                                {
-                                    <div class="@dot"></div>
-                                }
-                            </AwAUI.UI.Button>
-                            <AwAUI.UI.Button id="@($"tab-close-{index}")" class="tab-close" aria-label="@($"关闭 {tab.Profile.DisplayName}")" @onclick="() => { if (!WasDragged()) Close(tab); }">
-                                <Icon Document="@Icons.Close" Size="12px" />
-                            </AwAUI.UI.Button>
-                        </div>
-                    }
-                </div>
-            </ContextMenu>
-            <Btn Id="open-palette" Kind="icon" Icon="@Icons.Add" Tip="@($"打开或搜索（{Shortcuts.Palette}）")" OnClick="@OpenPalette" />
-            <div class="grow"></div>
-            @if (_active.Value is { Session: not null } shown)
-            {
-                <SessionTools Shell="@this" Tab="@shown" />
-            }
-        </div>
+        <Rail Shell="@this" />
     }
-    @if (_active.Value is { } active)
-    {
-        <div @ref="_paneArea" id="panes" class="panes" @onpointermove="MoveDivider" @onpointerup="DropDivider" @onpointercancel="DropDivider">
-            @{ var layout = LayoutOf(active); var boxes = layout.Boxes; }
-            @foreach (var (tab, box) in boxes)
-            {
-                <div @key="tab" id="@($"pane-{TabId(tab)}")" class="pane-box" style="@BoxStyle(box)">
-                    <SessionPane Shell="@this" Tab="@tab" IsActive="@(tab == active)" IsSplit="@(boxes.Count > 1)" />
-                </div>
-            }
-            @foreach (var divider in layout.Dividers)
-            {
-                <div @key="divider.Id" class="@(divider.IsVertical ? "divider vertical" : "divider horizontal")" style="@DividerStyle(divider)" @onpointerdown="e => GrabDivider(e, divider)"></div>
-            }
-            @if (_splitPreview.Value is { } preview)
-            {
-                <div id="split-preview" class="split-preview" style="@BoxStyle(preview)"></div>
-            }
-            @if (IsImmersive)
-            {
-                @if (_showBar.Value)
+    <div class="stage">
+        @if (_active.Value is { } active && _page.Value is null)
+        {
+            <div @ref="_paneArea" id="panes" class="panes" @onpointermove="MoveDivider" @onpointerup="DropDivider" @onpointercancel="DropDivider">
+                @{ var layout = LayoutOf(active); var boxes = layout.Boxes; }
+                @foreach (var (session, box) in boxes)
                 {
-                    <div id="bar" class="bar" @onpointerenter="_ => KeepBar()" @onpointerleave="_ => HideBarLater()">
-                        @foreach (var tab in _tabs.Value)
-                        {
-                            <AwAUI.UI.Button @key="tab" class="@(tab == active ? "bar-tab on" : "bar-tab")" @onclick="() => SwitchTo(tab)">
-                                <text class="tab-name">@tab.Profile.DisplayName</text>
-                            </AwAUI.UI.Button>
-                        }
-                        <div class="bar-line"></div>
-                        <SessionTools Shell="@this" Tab="@active" />
-                        <Btn Id="hide-bar" Kind="icon" Icon="@Icons.Hide" Tip="收起" OnClick="@(() => ShowBar(false))" />
+                    <div @key="session" id="@($"pane-{session.Key}")" class="pane-box" style="@BoxStyle(box)">
+                        <Pane Shell="@this" Session="@session" IsActive="@(session == active)" IsSplit="@(boxes.Count > 1)" />
                     </div>
                 }
-                else
+                @foreach (var divider in layout.Dividers)
                 {
-                    <AwAUI.UI.Button id="peek" class="peek" aria-label="显示工具栏" @onclick="() => ShowBar(true)" @onpointerenter="_ => ShowBarLater()" @onpointerleave="_ => KeepBar()"><div class="peek-line"></div></AwAUI.UI.Button>
+                    <div @key="divider.Id" class="@(divider.IsVertical ? "divider vertical" : "divider horizontal")" style="@DividerStyle(divider)" @onpointerdown="e => GrabDivider(e, divider)"></div>
                 }
-            }
-        </div>
-    }
-    else if (IsMain)
+                @if (_splitPreview.Value is { } preview)
+                {
+                    <div id="split-preview" class="split-preview" style="@BoxStyle(preview)"></div>
+                }
+            </div>
+        }
+        else if (_page.Value == Page.Settings)
+        {
+            <SettingsPage Shell="@this" />
+        }
+        else
+        {
+            <Wall Shell="@this" />
+        }
+        @if (_inspected.Value is { } inspected && Workspace.Library.Find(inspected) is { } device)
+        {
+            <Inspector @key="inspected" Shell="@this" Device="@device" />
+        }
+        @if (_showControls.Value && _active.Value is { Phase: LivePhase.Live } live)
+        {
+            <div class="dismiss" @onpointerdown="_ => CloseControls()"></div>
+            <Controls @key="live" Shell="@this" Session="@live" />
+            <WhenGone Run="@FocusLater" />
+        }
+    </div>
+    @if (IsImmersive)
     {
-        <Home Shell="@this" />
+        <div id="rail-edge" class="rail-edge" @onpointerenter="_ => ShowRailLater(true, 180)" @onpointerleave="_ => KeepRail()"></div>
     }
-
-    @switch (_dialog.Value)
+    @if (_finding.Value)
     {
-        case EditRequest edit:
-            <ConnectionEditor @key="edit" Shell="@this" Request="@edit" />
-            break;
-        case PasswordRequest password:
-            <PasswordDialog @key="password" Shell="@this" Request="@password" />
-            break;
-        case NameRequest name:
-            <NameDialog @key="name" Request="@name" OnClose="@CloseDialog" />
-            break;
-        case ConfirmRequest confirm:
-            <Modal Title="@confirm.Title" Icon="@Icons.Warning" Warns="true" Focus="confirm-ok" OnClose="@CloseDialog">
-                <text>@confirm.Text</text>
-                <Footer>
-                    <Btn Id="confirm-cancel" Text="取消" OnClick="@CloseDialog" />
-                    <Btn Id="confirm-ok" Kind="primary" Text="@confirm.Action" OnClick="@(() => { CloseDialog(); confirm.Run(); })" />
-                </Footer>
-            </Modal>
-            break;
-        case ExportRequest export:
-            <ExportDialog @key="export" Shell="@this" Request="@export" />
-            break;
-        case UnlockRequest unlock:
-            <UnlockDialog @key="unlock" Shell="@this" Request="@unlock" />
-            break;
-        case SshConfigRequest config:
-            <SshConfigDialog @key="config" Shell="@this" Request="@config" />
-            break;
-    }
-    @if (_palette.Value)
-    {
-        <CommandPalette Shell="@this" />
-    }
-    @if (_dialog.Value is not null || _palette.Value)
-    {
+        <Finder Shell="@this" />
         <WhenGone Run="@FocusLater" />
     }
-    @if (_tabHint.Value.Length > 0)
+    @if (_question.Value is { } question)
     {
-        <div class="float-note"><text id="tab-hint">@_tabHint.Value</text></div>
+        @(question.Content(this))
+        <WhenGone Run="@FocusLater" />
     }
-    @if (Workspace.Notice is { } notice)
+    @if (_dragHint.Value.Length > 0)
     {
-        @(new NoticeBar(Workspace, notice) { Key = notice })
+        <div class="float-note"><text id="drag-hint">@_dragHint.Value</text></div>
+    }
+    @if (IsMain)
+    {
+        <ToastStack Store="@Workspace.Toasts" Position="ToastPosition.BottomRight" />
     }
 </div>

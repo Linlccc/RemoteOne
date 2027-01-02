@@ -10,49 +10,59 @@ namespace RemoteOne;
 /// <summary>颜色和尺寸。控件来自 AwA.Arc，这里换成我们自己的配色，并按设置或系统切换深浅。</summary>
 internal static class AppTheme
 {
-    // 中性色略带一点蓝。强调色只用在主按钮、焦点和选中的东西上
+    // 界面本身几乎没有颜色，颜色留给设备：每台设备有自己的一种，见 Tints
     static readonly (string Name, string Light, string Dark)[] Colors =
     [
-        ("background", "#E9EBEE", "#141619"), // 标签栏和侧边栏
-        ("surface", "#FCFCFD", "#1C1F23"), // 内容
-        ("surface-raised", "#FFFFFF", "#24282D"), // 对话框和菜单
-        ("surface-muted", "#F0F2F4", "#2B3036"), // 悬停、输入框的底
-        ("foreground", "#15181C", "#E9EBEE"),
-        ("text-secondary", "#454C55", "#BCC2CA"),
-        ("text-muted", "#626A74", "#949BA5"),
-        ("border", "#DCDFE3", "#343940"),
-        ("border-subtle", "#E7E9EC", "#292D33"),
-        ("border-strong", "#BFC5CC", "#4B525B"),
-        ("accent", "#1769D2", "#6BA6F5"),
-        ("accent-strong", "#0F55B0", "#8DBBF8"),
-        ("accent-subtle", "#E1ECFA", "#1D3350"),
-        ("accent-foreground", "#FFFFFF", "#0B1726"),
-        ("control-on", "#1769D2", "#3F86E6"),
-        ("control-track", "#C9CED5", "#454C55"),
-        ("thumb", "#FFFFFF", "#4B525B"), // 分段按钮里选中的那一块
-        ("focus-ring", "#1769D2", "#6BA6F5"),
-        ("success", "#1C9A55", "#45C27E"),
-        ("warning", "#A86B00", "#E0A93C"),
-        ("danger", "#C5303A", "#F0767D"),
-        ("danger-subtle", "#FBE9EA", "#3F2427"),
-        ("warning-subtle", "#FBF2DE", "#3A301B"),
+        ("background", "#F4F4F5", "#0B0B0D"),
+        ("surface", "#FFFFFF", "#151518"),
+        ("surface-raised", "#FFFFFF", "#1C1C20"),
+        ("surface-muted", "#EBEBED", "#26262B"),
+        ("foreground", "#111113", "#F5F5F7"),
+        ("text-secondary", "#4A4A50", "#B9B9C1"),
+        ("text-muted", "#6E6E76", "#8E8E98"),
+        ("border", "#DCDCE0", "#2F2F35"),
+        ("border-subtle", "#E8E8EB", "#232328"),
+        ("border-strong", "#B9B9C0", "#4C4C55"),
+        ("control-track", "#CFCFD5", "#44444C"),
+        ("success", "#16945A", "#3DD68C"),
+        ("warning", "#A66A00", "#F5B84B"),
+        ("danger", "#CC2F3C", "#FF7B84"),
+        ("danger-subtle", "#FCE8EA", "#3A1E22"),
+        ("warning-subtle", "#FBF1DC", "#35291A"),
+    ];
+
+    /// <summary>主按钮、焦点和选中的颜色。名字保存在设置里，不能随便改；默认是黑白。</summary>
+    public static readonly (string Name, string Label, string Light, string Dark, string OnLight, string OnDark)[] Accents =
+    [
+        ("", "黑白", "#18181B", "#F5F5F7", "#FFFFFF", "#111113"),
+        ("blue", "蓝", "#2563EB", "#6FA2FF", "#FFFFFF", "#071331"),
+        ("violet", "紫", "#7C3AED", "#B695FF", "#FFFFFF", "#1B0B3A"),
+        ("pink", "粉", "#CF2E74", "#FF8CBC", "#FFFFFF", "#380719"),
+        ("orange", "橙", "#BF5209", "#FFA566", "#FFFFFF", "#331300"),
+        ("green", "绿", "#157F4B", "#5EDC9A", "#FFFFFF", "#04260F"),
     ];
 
     /// <summary>程序启动时调用一次。</summary>
     public static void Register()
     {
         ArcTheme.Register();
-        Use(dark: false, reducedMotion: false);
+        Use(dark: true, reducedMotion: false);
         var texts = new LocalizationManager(ArcLocalization.GetCulture("zh-Hans"));
         texts.AddArcLocalization(typeof(Select).Assembly);
         texts.AddArcLocalization(typeof(AwA.Arc.Terminal.TerminalView).Assembly);
         LocalizationManager.Default = texts;
     }
 
-    public static void Use(bool dark, bool reducedMotion) => ArcTheme.Apply(theme =>
+    public static void Use(bool dark, bool reducedMotion, string accent = "") => ArcTheme.Apply(theme =>
     {
-        theme.Compact().CornerScale(0.6).Dark(dark).Motion(reducedMotion ? ArcMotionLevel.Off : ArcMotionLevel.Full).ClearCssVariables();
-        foreach (var (name, light, darker) in Colors) theme.CssVariable("--arc-" + name, dark ? darker : light);
+        var (_, _, light, bright, onLight, onDark) = Array.Find(Accents, a => a.Name == accent) is { Light: not null } found ? found : Accents[0];
+        string main = dark ? bright : light;
+        theme.Compact().CornerScale(0.8).Dark(dark).Motion(reducedMotion ? ArcMotionLevel.Off : ArcMotionLevel.Full).ClearCssVariables();
+        foreach (var (name, lighter, darker) in Colors) theme.CssVariable("--arc-" + name, dark ? darker : lighter);
+        foreach (string name in (ReadOnlySpan<string>)["accent", "accent-strong", "control-on", "focus-ring"]) theme.CssVariable("--arc-" + name, main);
+        theme.CssVariable("--arc-accent-foreground", dark ? onDark : onLight);
+        theme.CssVariable("--arc-accent-subtle", main + (dark ? "2E" : "1F")); // 同一种颜色，淡一些
+        theme.CssVariable("--arc-thumb", dark ? "#4A4A52" : "#FFFFFF");
     });
 
     public static bool IsDark(AppearanceMode mode, UIHost host) => mode switch

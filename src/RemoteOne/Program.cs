@@ -21,7 +21,7 @@ public static class Program
             return AwAppBuilder.Create()
                 .UseArcTheme()
                 .UseSynchronizationContext() // await 之后回到界面线程
-                .UseShutdownMode(ShutdownMode.OnMainWindowClose) // 独立窗口靠主窗口里的连接列表和凭证
+                .UseShutdownMode(ShutdownMode.OnMainWindowClose) // 独立窗口靠主窗口里的数据
                 .Run<App>(args);
         }
         finally { TemporaryFiles.Clean(); }
@@ -34,7 +34,7 @@ public sealed class App : Application
     static readonly string s_directory = Environment.GetEnvironmentVariable("REMOTEONE_DATA") is { Length: > 0 } custom
         ? custom : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RemoteOne");
 
-    protected override Node CreateMainView() => new Shell(new(s_directory, SshKeyFile.DefaultDirectory))
+    protected override Node CreateMainView() => new Shell(new Workspace(s_directory, SshKeyFile.DefaultDirectory))
     {
         PickSavePath = OperatingSystem.IsMacOS() ? MacSavePanel.PickAsync : null,
         StartFileDrag = OperatingSystem.IsMacOS() ? MacFileDrag.StartAsync : OperatingSystem.IsWindows() ? WindowsFileDrag.StartAsync : null,
@@ -50,7 +50,7 @@ public sealed class App : Application
 
     protected override void ConfigureMainWindow(WindowOptions options)
     {
-        options.Size = new Size(1180, 760);
+        options.Size = new Size(1240, 800);
         Configure(options);
     }
 
@@ -64,8 +64,8 @@ public sealed class App : Application
     static void Configure(WindowOptions options)
     {
         options.Title = "RemoteOne";
-        (options.MinWidth, options.MinHeight) = (720, 480);
-        if (OperatingSystem.IsMacOS()) options.Decorations = WindowDecorations.ExtendClientArea; // 标签栏和窗口按钮在同一行
+        (options.MinWidth, options.MinHeight) = (760, 520);
+        if (OperatingSystem.IsMacOS()) options.Decorations = WindowDecorations.ExtendClientArea; // 内容一直铺到窗口最上面
         options.AppId = "remoteone"; // Wayland 靠它找到 remoteone.desktop 里的图标
         if (!OperatingSystem.IsMacOS()) options.Icon = LoadIcon(); // macOS 用程序包里的图标
     }

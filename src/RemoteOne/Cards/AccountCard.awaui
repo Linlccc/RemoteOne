@@ -1,0 +1,53 @@
+@namespace RemoteOne
+<AskCard Title="@(IsNew ? "新账户" : "修改账户")" Detail="可以给几台设备共用。" Icon="@ArcIcons.User" Focus="@(IsNew ? "account-username" : "account-password")" OnClose="@Shell.CloseQuestion">
+    <div class="card-pair">
+        <div class="field"><text class="field-label">用户名</text><input id="account-username" class="field-input tall" aria-label="用户名" value="@Draft.Username" @oninput="e => Set(a => a with { Username = e.Value })" @onsubmit="Save" /></div>
+        <div class="field"><text class="field-label">域（可选）</text><input id="account-domain" class="field-input tall" aria-label="域" value="@Draft.Domain" @oninput="e => Set(a => a with { Domain = e.Value })" @onsubmit="Save" /></div>
+    </div>
+    <div class="field"><text class="field-label">@(Draft.KeyFile.Trim().Length > 0 ? "密钥的口令" : "密码")</text><input id="account-password" class="field-input tall" type="password" aria-label="密码" placeholder="@(IsNew ? "" : "不改就留空")" @bind="_password" @onsubmit="Save" /></div>
+    <div class="field"><text class="field-label">SSH 密钥文件（可选）</text><input id="account-key" class="field-input tall" aria-label="SSH 密钥文件" placeholder="~/.ssh/id_ed25519" value="@Draft.KeyFile" @oninput="e => Set(a => a with { KeyFile = e.Value })" @onsubmit="Save" /></div>
+    @if (Keys.Count > 0)
+    {
+        <div class="card-chips">
+            @foreach (string key in Keys)
+            {
+                <AwAUI.UI.Button @key="key" id="@($"account-use-{key}")" class="@(key == Draft.KeyFile ? "pill on" : "pill")" @onclick="@(() => Set(a => a with { KeyFile = a.KeyFile == key ? "" : key }))">@key</AwAUI.UI.Button>
+            }
+        </div>
+    }
+    <div class="field"><text class="field-label">名字（可选）</text><input id="account-name" class="field-input tall" aria-label="名字" placeholder="@Draft.Login" value="@Draft.Name" @oninput="e => Set(a => a with { Name = e.Value })" @onsubmit="Save" /></div>
+    @if (_error.Value.Length > 0)
+    {
+        <text id="account-error" class="error">@_error.Value</text>
+    }
+    <Footer>
+        <Button id="account-cancel" Variant="ButtonVariant.Secondary" OnClick="@(_ => Shell.CloseQuestion())">取消</Button>
+        <Button id="account-ok" OnClick="@(_ => Save())">保存</Button>
+    </Footer>
+</AskCard>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public Account Account { get; set; } = null!;
+    public Action<Guid>? Saved { get; set; }
+
+    readonly State<Account?> _draft = new(null);
+    readonly State<string> _password = new(""), _error = new("");
+
+    Account Draft => _draft.Value ?? Account;
+    bool IsNew => Shell.Workspace.Library.FindAccount(Account.Id) is null;
+    List<string> Keys => field ??= Shell.Workspace.FindKeys();
+
+    void Set(Func<Account, Account> change) => _draft.Value = change(Draft);
+
+    void Save()
+    {
+        var account = Draft with { Username = Draft.Username.Trim(), Domain = Draft.Domain.Trim(), KeyFile = Draft.KeyFile.Trim(), Name = Draft.Name.Trim() };
+        _error.Value = account.Username.Length == 0 && account.KeyFile.Length > 0 ? "请填写用户名" : account.Username.Length == 0 && _password.Value.Length == 0 ? "请填写用户名或密码" : "";
+        if (_error.Value.Length > 0) return;
+        var shell = Shell;
+        shell.Workspace.Save(account, _password.Value.Length > 0 ? _password.Value : null);
+        shell.CloseQuestion();
+        Saved?.Invoke(account.Id);
+    }
+}

@@ -1,0 +1,155 @@
+<div class="inspector" id="inspector" @onkeydown="@(e => { if (e.Key == "Escape") Shell.Inspect(null); })">
+    <div class="hero" style="@Tints.Art(Device.Tint)">
+        <div class="hero-top">
+            <div class="system"><Icon Document="@Icons.Of(Device.System)" Size="20px" /></div>
+            <div class="grow"></div>
+            <IconButton Id="inspector-pin" Kind="on-art" Icon="@(Device.IsPinned ? Icons.PinFilled : ArcIcons.Pin)" Size="17px" Tip="@(Device.IsPinned ? "不再固定" : "固定在最前")" Run="@(() => Change(d => d with { IsPinned = !d.IsPinned }))" />
+            <IconButton Id="inspector-close" Kind="on-art" Icon="@ArcIcons.X" Size="17px" Tip="关上" Run="@(() => Shell.Inspect(null))" />
+        </div>
+        <Entry Id="device-name" Label="名字" ShowsLabel="false" Class="hero-name" Placeholder="@Device.Address" Value="@Device.Name" Commit="@(text => Change(d => d with { Name = text.Trim() }))" />
+        <Entry Id="device-address" Label="地址" ShowsLabel="false" Class="hero-address" Value="@Device.Address" Commit="@SetAddress" />
+        <div class="tints">
+            @for (int i = 0; i < Device.TintCount; i++)
+            {
+                int tint = i;
+                <AwAUI.UI.Button @key="tint" id="@($"tint-{tint}")" class="@(tint == Device.Tint ? "tint on" : "tint")" style="@($"background-color:{Tints.Solid(tint)}")" aria-label="@($"颜色 {tint + 1}")" @onclick="() => Change(d => d with { Tint = tint })"></AwAUI.UI.Button>
+            }
+        </div>
+    </div>
+    <div class="inspector-body">
+        @if (Device.Ways.Count > 0)
+        {
+            <div class="go">
+                @foreach (var way in Device.Ways)
+                {
+                    <AwAUI.UI.Button @key="way" id="@($"open-{way}")" class="go-way" @onclick="() => { Shell.Inspect(null); Shell.Open(Device, way); }"><Icon Document="@Icons.Of(way)" Size="18px" /><text>@Say.NameOf(Device, way)</text></AwAUI.UI.Button>
+                }
+            </div>
+        }
+        <div class="section">
+            <div class="field"><text class="field-label">标签</text><TagInput Tags="@Device.Tags" Placeholder="输入后按回车" TagsChanged="@(tags => Change(d => d with { Tags = [.. tags] }))" /></div>
+            <AccountPicker Id="device-account" Label="登录账户" Shell="@Shell" Chosen="@Device.AccountId" None="每次询问" OnChoose="@(id => Change(d => d with { AccountId = id }))" />
+        </div>
+        <div class="section-head"><text class="section-title grow">进入方式</text><AwAUI.UI.Button id="look-again" class="pill" disabled="@_looking.Value" @onclick="LookAgain"><Icon Document="@Icons.Radar" Size="14px" /><text>@(_looking.Value ? "正在看…" : "自动查找")</text></AwAUI.UI.Button></div>
+        <WayCard Way="Way.Rdp" Title="远程桌面 RDP" Hint="Windows 自带，GNOME 也支持" Shell="@Shell" Device="@Device" IsOpen="@(_open.Value == Way.Rdp)" OnOpen="@(() => Open(Way.Rdp))" />
+        <WayCard Way="Way.Vnc" Title="屏幕共享 VNC" Hint="macOS 自带，Linux 上也常见" Shell="@Shell" Device="@Device" IsOpen="@(_open.Value == Way.Vnc)" OnOpen="@(() => Open(Way.Vnc))" />
+        <WayCard Way="Way.Shell" Title="命令行和文件 SSH" Hint="有它就能传文件" Shell="@Shell" Device="@Device" IsOpen="@(_open.Value == Way.Shell)" OnOpen="@(() => Open(Way.Shell))" />
+        <div class="section">
+            <Row Label="经由" Hint="先登录另一台设备的 SSH，再从那里过去">
+                <Select id="device-via" Class="pick" Size="ControlSize.Small" Options="@ViaOptions" Value="@(Device.ViaId?.ToString() ?? "")" ValueChanged="@(id => Change(d => d with { ViaId = Guid.TryParse(id, out var via) ? via : null }))" />
+            </Row>
+            <Toggle Id="auto-reconnect" Label="断线后自动重连" On="@Device.AutoReconnect" Changed="@(on => Change(d => d with { AutoReconnect = on }))" />
+            <Entry Id="device-mac" Label="网卡地址，用来远程唤醒" Placeholder="AA:BB:CC:DD:EE:FF" Value="@Device.MacAddress" Commit="@SetMac" />
+            <Entry Id="device-note" Label="备注" Value="@Device.Note" Commit="@(text => Change(d => d with { Note = text.Trim() }))" />
+        </div>
+        <div class="section actions">
+            @if (Device.MacAddress.Length > 0)
+            {
+                <AwAUI.UI.Button id="wake" class="pill" @onclick="() => Shell.Workspace.Wake(Device)"><Icon Document="@Icons.Power" Size="14px" /><text>唤醒</text></AwAUI.UI.Button>
+            }
+            @if (Device.Rdp is not null)
+            {
+                <AwAUI.UI.Button id="export-rdp" class="pill" @onclick="() => Shell.ExportRdp(Device)"><Icon Document="@ArcIcons.Download" Size="14px" /><text>存成 .rdp</text></AwAUI.UI.Button>
+            }
+            <AwAUI.UI.Button id="copy-device" class="pill" @onclick="CopyDevice"><Icon Document="@ArcIcons.Copy" Size="14px" /><text>复制一台</text></AwAUI.UI.Button>
+            @if (Shell.Workspace.IsTrusted(Device))
+            {
+                <AwAUI.UI.Button id="distrust" class="pill" @onclick="() => Shell.Workspace.Distrust(Device)"><Icon Document="@Icons.ShieldAlert" Size="14px" /><text>忘记它的身份</text></AwAUI.UI.Button>
+            }
+            <AwAUI.UI.Button id="delete-device" class="pill danger" @onclick="Delete"><Icon Document="@ArcIcons.Trash2" Size="14px" /><text>删除</text></AwAUI.UI.Button>
+        </div>
+    </div>
+</div>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public Device Device { get; set; } = null!;
+
+    readonly State<Way?> _open = new(null);
+    readonly State<bool> _looking = new(false);
+
+    Library Library => Shell.Workspace.Library;
+
+    void Open(Way way) => _open.Value = _open.Value == way ? null : way;
+
+    bool Change(Func<Device, Device> change)
+    {
+        Shell.Workspace.Change(Device.Id, change);
+        return true;
+    }
+
+    bool SetAddress(string text)
+    {
+        if (text.Trim() is not { Length: > 0 } address || address.Any(char.IsWhiteSpace)) return false;
+        return Change(d => d with { Address = address });
+    }
+
+    bool SetMac(string text)
+    {
+        string mac = text.Trim();
+        if (mac.Length == 0 || WakeOnLan.IsValid(mac)) return Change(d => d with { MacAddress = mac });
+        Shell.Workspace.Warn("网卡地址不对", "应该像 AA:BB:CC:DD:EE:FF 这样");
+        return false;
+    }
+
+    /// <summary>只列出开着 SSH、又不会绕回来的。</summary>
+    List<SelectOption> ViaOptions =>
+    [
+        new("", "直接连接"),
+        .. Library.Devices.Where(d => d.Ssh is not null && d.Id != Device.Id && !GoesThrough(d)).Select(d => new SelectOption(d.Id.ToString(), d.DisplayName)),
+    ];
+
+    bool GoesThrough(Device other)
+    {
+        for (int i = 0; i < Library.Devices.Count && Library.Find(other.ViaId) is { } next; i++, other = next)
+            if (next.Id == Device.Id) return true;
+        return false;
+    }
+
+    async void LookAgain()
+    {
+        _looking.Value = true;
+        List<Finding> found = [];
+        string address = Device.Address;
+        try { found = await Task.Run(() => Scout.LookAsync(address, 0, CancellationToken.None)); }
+        catch (Exception) { }
+        if (Root is null) return;
+        _looking.Value = false;
+        int before = Device.Ways.Count;
+        Change(d => found.Aggregate(d with { System = d.System == SystemKind.Unknown ? Scout.SystemOf(found) : d.System }, (next, f) => next[f.Way] is null ? next.With(f.Way, Device.NewOptions(f.Way)) : next));
+        int added = (Library.Find(Device.Id)?.Ways.Count ?? before) - before;
+        Shell.Workspace.Tell(found.Count == 0 ? "没有找到远程服务" : added > 0 ? "找到了新的进入方式" : "没有新的进入方式");
+    }
+
+    void CopyDevice()
+    {
+        var copy = Device with { Id = Guid.NewGuid(), Name = Device.DisplayName + " 副本", IsPinned = false, LastUsed = null };
+        if (Shell.Workspace.Save(Library.Put(copy))) Shell.Inspect(copy.Id);
+    }
+
+    void Delete()
+    {
+        Shell.Inspect(null);
+        Shell.Workspace.Delete([Device.Id]);
+    }
+}
+
+<style>
+.inspector { position:absolute; top:10px; right:10px; bottom:10px; display:flex; flex-direction:column; width:404px; max-width:calc(100% - 20px); border:1px solid var(--arc-border); border-radius:24px; background-color:var(--arc-surface); box-shadow:0 24px 64px rgba(0,0,0,.36); overflow:hidden; z-index:20; animation:slide-in 240ms cubic-bezier(.2,.8,.2,1); }
+.hero { display:flex; flex-direction:column; gap:2px; flex-shrink:0; padding:12px 12px 14px 18px; color:#FFFFFF; }
+.hero-top { display:flex; align-items:center; gap:4px; margin-bottom:10px; }
+.system { display:flex; align-items:center; justify-content:center; width:38px; height:38px; border-radius:13px; background-color:rgba(0,0,0,.3); }
+.tints { display:flex; gap:9px; margin-top:12px; }
+.tint { width:20px; height:20px; padding:0; border:2px solid rgba(255,255,255,.35); border-radius:10px; }
+.tint:hover { border-color:rgba(255,255,255,.8); }
+.tint.on { border-color:#FFFFFF; transform:scale(1.25); }
+.inspector-body { display:flex; flex-direction:column; gap:14px; flex:1; min-height:0; padding:16px 18px 22px 18px; box-sizing:border-box; overflow-y:auto; }
+.go { display:flex; gap:8px; flex-shrink:0; }
+.go-way { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; flex:1; min-width:0; height:60px; padding:0 4px; border:none; border-radius:16px; background-color:var(--arc-surface-muted); color:var(--arc-foreground); font-size:12px; line-height:16px; font-weight:600; }
+.go-way:hover { background-color:var(--arc-accent); color:var(--arc-accent-foreground); }
+.section { display:flex; flex-direction:column; gap:12px; flex-shrink:0; }
+.section.actions { flex-direction:row; flex-wrap:wrap; gap:8px; padding-top:6px; }
+.section-head { display:flex; align-items:center; flex-shrink:0; margin-top:6px; }
+.section-title { font-size:14px; font-weight:650; }
+.grow { flex:1; min-width:0; }
+</style>

@@ -1,0 +1,179 @@
+<div id="control-center" class="center">
+    <div class="center-head" style="@Tints.Art(Session.Device.Tint)">
+        <div class="center-names">
+            <text class="center-title">@Session.Title</text>
+            <text class="center-sub">@($"{Say.NameOf(Session.Device, Session.Way)} · {Say.AddressOf(Session.Device, Session.Way)}")</text>
+        </div>
+        @if (_history.Value.Count > 1)
+        {
+            <Sparkline Values="@_history.Value" Width="84" Height="30" IsInteractive="false" ShowBaseline="false" ShowArea="false" Label="最近的延迟" />
+        }
+    </div>
+    @if (_info.Value.Count > 0)
+    {
+        <div class="facts">
+            @foreach (var (value, what) in _info.Value)
+            {
+                <div @key="what" class="fact"><text id="@($"fact-{what}")" class="fact-value">@value</text><text class="hint">@what</text></div>
+            }
+        </div>
+    }
+    <div class="tiles">
+        @foreach (var tile in Tiles)
+        {
+            <AwAUI.UI.Button @key="tile.Id" id="@tile.Id" class="@(tile.IsOn ? "tile on" : "tile")" disabled="@(!tile.IsEnabled)" @onclick="tile.Run">
+                <Icon Document="@tile.Icon" Size="19px" />
+                <text>@tile.Label</text>
+            </AwAUI.UI.Button>
+        }
+    </div>
+    @if (Session.Session is DesktopSession desktop && !Session.IsViewOnly)
+    {
+        <text class="part">发送按键</text>
+        <div class="chips">
+            @foreach (var key in Shell.SpecialKeysOf(Session.Device))
+            {
+                <AwAUI.UI.Button @key="key.Id" id="@($"key-{key.Id}")" class="key-chip" @onclick="() => { Shell.CloseControls(); Shell.SendKeys(desktop, key.Keys); }">@key.Label</AwAUI.UI.Button>
+            }
+        </div>
+    }
+    @if (Session.Terminal is not null)
+    {
+        <div class="line-row">
+            <text class="part grow">字号</text>
+            <IconButton Id="font-smaller" Kind="small" Icon="@ArcIcons.Minus" Size="14px" Tip="小一点" Run="@(() => Workspace.SetFontSize(Workspace.FontSize - 1))" />
+            <text id="font-size" class="number">@Workspace.FontSize.ToString()</text>
+            <IconButton Id="font-larger" Kind="small" Icon="@ArcIcons.Plus" Size="14px" Tip="大一点" Run="@(() => Workspace.SetFontSize(Workspace.FontSize + 1))" />
+        </div>
+        <text class="part">配色</text>
+        <div class="themes">
+            @foreach (var (name, label, palette) in TerminalThemes.All)
+            {
+                <AwAUI.UI.Button @key="name" id="@($"theme-{name}")" class="@(Workspace.Preferences.Terminal.Theme == name ? "theme on" : "theme")" aria-label="@label" style="@($"background-color:{Css(palette.Background)};color:{Css(palette.Foreground)}")" @onclick="() => Workspace.SetLook(l => l with { Theme = name })">Aa</AwAUI.UI.Button>
+            }
+        </div>
+        <text class="part">片段</text>
+        <div class="snippets">
+            @for (int i = 0; i < Workspace.Preferences.Snippets.Count; i++)
+            {
+                var snippet = Workspace.Preferences.Snippets[i];
+                <AwAUI.UI.Button @key="snippet" id="@($"snippet-{i}")" class="snippet" @onclick="() => { Shell.CloseControls(); Shell.RunSnippet(Session, snippet); }"><Icon Document="@ArcIcons.Play" Size="12px" /><text class="cut">@snippet.Name</text></AwAUI.UI.Button>
+            }
+            <Entry Id="snippet-new" Label="新片段" ShowsLabel="false" Placeholder="写一条常用命令，按回车存下来" Value="@_command.Value" Typed="@(text => _command.Value = text)" Submit="@AddSnippet" />
+        </div>
+    }
+</div>
+
+@code {
+    const int Kept = 30;
+
+    sealed record Tile(string Id, string Label, AwAUI.Svg.SvgDocument Icon, Action Run, bool IsOn = false, bool IsEnabled = true);
+
+    public Shell Shell { get; set; } = null!;
+    public LiveSession Session { get; set; } = null!;
+
+    readonly State<List<double>> _history = new([]);
+    readonly State<List<(string Value, string What)>> _info = new([]);
+    readonly State<string> _command = new("");
+    CancellationTokenSource? _stop;
+
+    Workspace Workspace => Shell.Workspace;
+
+    List<Tile> Tiles
+    {
+        get
+        {
+            List<Tile> tiles = [];
+            if (Session.Session is DesktopSession)
+            {
+                tiles.Add(new("toggle-actual-size", "原始大小", Icons.ActualSize, () => Session.ActualSize.Value = !Session.ActualSize.Value, Session.ActualSize.Value));
+                tiles.Add(new("screenshot", "截图", ArcIcons.Camera, Then(() => Shell.SaveScreenshot(Session))));
+                if (!Session.IsViewOnly) tiles.Add(new("type-clipboard", "输入剪贴板", ArcIcons.Keyboard, Then(Session.TypeClipboard)));
+            }
+            if (Session.Terminal is not null)
+            {
+                tiles.Add(new("open-search", "查找", ArcIcons.Search, Then(Shell.OpenSearch)));
+                tiles.Add(new("toggle-broadcast", "同时输入", Icons.Broadcast, Shell.ToggleBroadcast, Shell.Broadcasts(Session), Shell.CanBroadcast(Session)));
+            }
+            if (Session.Way != Way.Files && Session.Device.Ssh is not null) tiles.Add(new("files-right", "旁边开文件", ArcIcons.FolderOpen, Then(() => Shell.OpenFilesBeside(Session))));
+            foreach (var way in Session.Device.Ways.Where(w => w != Session.Way && w != Way.Files)) tiles.Add(new("switch-" + way, Say.NameOf(Session.Device, way), Icons.Of(way), Then(() => Shell.Open(Session.Device, way))));
+            if (Shell.IsSplit(Session)) tiles.Add(new("save-scene", "存为现场", ArcIcons.LayoutTemplate, Then(() => Shell.SaveScene(Session))));
+            tiles.Add(new("detach", "新窗口", Icons.WindowPlus, Then(() => Shell.Detach(Session, null)), IsEnabled: Shell.OpenWindow is not null && (Shell.IsMain || Shell.Live.Count > 1)));
+            tiles.Add(new("details", "设备详情", ArcIcons.Info, () => Shell.Inspect(Session.Device.Id)));
+            tiles.Add(new("disconnect", "断开", ArcIcons.X, Then(() => Shell.Close(Session))));
+            return tiles;
+        }
+    }
+
+    Action Then(Action run) => () => { Shell.CloseControls(); run(); };
+
+    static string Css(AwA.Arc.Terminal.TerminalRgb color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+
+    void AddSnippet()
+    {
+        if (_command.Value.Trim() is not { Length: > 0 } command) return;
+        Workspace.Prefer(p => p with { Snippets = [.. p.Snippets, new(command, command)] });
+        _command.Value = "";
+    }
+
+    protected override void OnMount()
+    {
+        if (Session.Session is DesktopSession desktop) Watch(desktop, (_stop = new()).Token);
+    }
+
+    protected override void OnUnmount() => _stop?.Cancel();
+
+    async void Watch(DesktopSession desktop, CancellationToken ct)
+    {
+        var metrics = desktop.Metrics;
+        long frames = metrics.Frames, bytes = metrics.BytesReceived, at = System.Diagnostics.Stopwatch.GetTimestamp();
+        Show(0, 0);
+        while (true)
+        {
+            await Task.Delay(1000, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
+            if (ct.IsCancellationRequested) return;
+            double seconds = System.Diagnostics.Stopwatch.GetElapsedTime(at).TotalSeconds;
+            Show((metrics.Frames - frames) / seconds, (metrics.BytesReceived - bytes) * 8 / seconds);
+            if (metrics.Latency is { } latency) _history.Value = [.. _history.Value.TakeLast(Kept - 1), latency.TotalMilliseconds];
+            (frames, bytes, at) = (metrics.Frames, metrics.BytesReceived, System.Diagnostics.Stopwatch.GetTimestamp());
+        }
+
+        void Show(double rate, double bits) => _info.Value =
+        [
+            (metrics.Latency is { } time ? Say.Latency(time) : "—", "延迟"),
+            ($"{rate:0}", "帧/秒"),
+            (bits >= 1e6 ? $"{bits / 1e6:0.0} M" : $"{bits / 1e3:0} K", "比特/秒"),
+            ($"{desktop.Framebuffer.Width}×{desktop.Framebuffer.Height}", metrics.Encoding.Length > 0 ? metrics.Encoding : "画面"),
+        ];
+    }
+}
+
+<style>
+.center { position:absolute; left:10px; bottom:10px; display:flex; flex-direction:column; gap:12px; width:372px; max-width:calc(100% - 20px); max-height:calc(100% - 20px); padding:10px 10px 14px 10px; box-sizing:border-box; border:1px solid var(--arc-border); border-radius:26px; background-color:var(--arc-surface); box-shadow:0 24px 64px rgba(0,0,0,.42); overflow-y:auto; z-index:15; animation:pop-up 200ms cubic-bezier(.2,.8,.2,1); }
+.center-head { display:flex; align-items:center; gap:12px; flex-shrink:0; min-height:62px; padding:0 16px; border-radius:18px; color:#FFFFFF; }
+.center-names { display:flex; flex-direction:column; flex:1; min-width:0; }
+.center-title { font-size:16px; line-height:22px; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.center-sub { font-size:12px; line-height:17px; color:rgba(255,255,255,.82); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.facts { display:flex; flex-shrink:0; gap:8px; padding:0 8px; }
+.fact { display:flex; flex-direction:column; flex:1; min-width:0; }
+.fact-value { font-size:14px; line-height:20px; font-weight:650; white-space:nowrap; }
+.tiles { display:grid; grid-template-columns:repeat(4, 1fr); gap:8px; flex-shrink:0; }
+.tile { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:7px; min-width:0; height:72px; padding:0 2px; border:none; border-radius:18px; background-color:var(--arc-surface-muted); color:var(--arc-foreground); font-size:11px; line-height:15px; font-weight:550; transition:background-color 120ms; }
+.tile:hover { background-color:var(--arc-border); }
+.tile.on { background-color:var(--arc-accent); color:var(--arc-accent-foreground); }
+.tile:disabled { color:var(--arc-border-strong); }
+.tile:focus-visible, .key-chip:focus-visible, .snippet:focus-visible, .theme:focus-visible { outline:2px solid var(--arc-focus-ring); outline-offset:1px; }
+.part { padding:0 8px; font-size:12px; line-height:17px; font-weight:600; color:var(--arc-text-muted); }
+.chips { display:flex; flex-wrap:wrap; gap:6px; flex-shrink:0; padding:0 4px; }
+.key-chip { height:30px; padding:0 12px; border:none; border-radius:10px; background-color:var(--arc-surface-muted); color:var(--arc-foreground); font-size:12px; }
+.key-chip:hover { background-color:var(--arc-border); }
+.line-row { display:flex; align-items:center; gap:4px; flex-shrink:0; padding-right:4px; }
+.number { min-width:26px; text-align:center; font-weight:600; }
+.themes { display:flex; gap:8px; flex-shrink:0; padding:0 6px; }
+.theme { width:46px; height:34px; padding:0; border:2px solid var(--arc-border); border-radius:12px; font-size:13px; font-weight:600; }
+.theme.on { border-color:var(--arc-accent); }
+.snippets { display:flex; flex-direction:column; gap:6px; flex-shrink:0; padding:0 4px; }
+.snippet { display:flex; align-items:center; justify-content:flex-start; gap:10px; height:36px; padding:0 13px; border:none; border-radius:12px; background-color:var(--arc-surface-muted); color:var(--arc-foreground); font-size:12px; text-align:left; }
+.snippet:hover { background-color:var(--arc-border); }
+.grow { flex:1; }
+</style>

@@ -1,0 +1,34 @@
+<Row Label="@Label" Hint="@Hint">
+    <Select id="@Id" Class="pick" Size="ControlSize.Small" Options="@Options" Value="@(Chosen?.ToString() ?? "")" ValueChanged="@Choose" />
+    @if (Shell.Workspace.Library.FindAccount(Chosen) is { } account)
+    {
+        <IconButton Id="@($"{Id}-edit")" Kind="small" Icon="@ArcIcons.Pencil" Size="14px" Tip="修改账户" Run="@(() => Edit(account))" />
+    }
+</Row>
+
+@code {
+    const string New = "new";
+
+    public string Id { get; set; } = "";
+    public string Label { get; set; } = "";
+    public string Hint { get; set; } = "";
+    public string None { get; set; } = "";
+    public Shell Shell { get; set; } = null!;
+    public Guid? Chosen { get; set; }
+    public Action<Guid?>? OnChoose { get; set; }
+
+    List<SelectOption> Options =>
+    [
+        new("", None),
+        .. Shell.Workspace.Library.Accounts.Select(a => new SelectOption(a.Id.ToString(), a.DisplayName, Icon: a.KeyFile.Length > 0 ? ArcIcons.Key : ArcIcons.User)),
+        new(New, "新账户…", Icon: ArcIcons.Plus),
+    ];
+
+    void Choose(string value)
+    {
+        if (value == New) Edit(new());
+        else OnChoose?.Invoke(Guid.TryParse(value, out var id) ? id : null);
+    }
+
+    void Edit(Account account) => Shell.Ask(shell => new AccountCard { Shell = shell, Account = account, Saved = id => OnChoose?.Invoke(id) });
+}

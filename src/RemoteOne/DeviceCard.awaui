@@ -1,0 +1,84 @@
+<div class="@($"device{(IsSelected ? " selected" : "")}{(IsPicked ? " picked" : "")}{(Device.IsPinned ? " big" : "")}")">
+    <AwAUI.UI.Button id="@($"device-{Device.DisplayName}")" class="face" style="@Tints.Art(Device.Tint)" aria-label="@($"{Device.DisplayName}，{Say.AddressOf(Device)}")" @onclick="e => OnPress?.Invoke(e)">
+        @if (Running is { } running)
+        {
+            @(new LivePicture(running, Device.IsPinned ? 960 : 480, Device.IsPinned ? 600 : 300, Device.IsPinned ? 18 : 8) { Key = (object?)running.Session ?? running })
+        }
+        else if (Workspace.Preferences.KeepsPictures && Workspace.Pictures.Get(Device.Id) is { } picture)
+        {
+            <StillPicture Source="@picture" />
+        }
+        <div class="shade"></div>
+        <div class="corner">
+            <div class="system"><Icon Document="@Icons.Of(Device.System)" Size="@(Device.IsPinned ? "18px" : "15px")" /></div>
+            <div class="grow"></div>
+            @if (Running is not null)
+            {
+                <div class="state"><div class="dot on"></div><text>正在用</text></div>
+            }
+            else if (Workspace.PulseOf(Device) is { } pulse)
+            {
+                <div class="state"><div class="@(pulse.Latency is null ? "dot" : "dot on")"></div><text>@(pulse.Latency is { } latency ? Say.Latency(latency) : "不在线")</text></div>
+            }
+        </div>
+        <div class="names">
+            <text class="name">@Device.DisplayName</text>
+            <text class="sub">@Sub</text>
+        </div>
+    </AwAUI.UI.Button>
+    <div class="ways">
+        @foreach (var way in Device.Ways)
+        {
+            <IconButton @key="way" Id="@($"go-{way}-{Device.DisplayName}")" Kind="on-art" Icon="@Icons.Of(way)" Size="16px" Tip="@Say.NameOf(Device, way)" Side="Side.Top" Run="@(() => Shell.Open(Device, way))" />
+        }
+        <IconButton Id="@($"details-{Device.DisplayName}")" Kind="on-art" Icon="@ArcIcons.Ellipsis" Size="16px" Tip="详情" Side="Side.Top" Run="@(() => Shell.Inspect(Device.Id))" />
+    </div>
+    @if (IsPicked)
+    {
+        <div class="check"><Icon Document="@ArcIcons.Check" Size="14px" /></div>
+    }
+</div>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public Device Device { get; set; } = null!;
+
+    /// <summary>键盘选中的那一张。</summary>
+    public bool IsSelected { get; set; }
+
+    /// <summary>勾选了，等着一起处理。</summary>
+    public bool IsPicked { get; set; }
+    public Action<PointerEvent>? OnPress { get; set; }
+
+    Workspace Workspace => Shell.Workspace;
+
+    LiveSession? Running => Workspace.Live.Where(s => s.Device.Id == Device.Id && s.Phase == LivePhase.Live).OrderBy(s => s.Way == Way.Files).FirstOrDefault();
+
+    string Sub => Say.AddressOf(Device) is var address && address != Device.DisplayName ? address
+        : Device.LastUsed is { } used ? Say.Ago(used, DateTimeOffset.Now) + "用过" : string.Join(" · ", Device.Ways.Select(w => Say.NameOf(Device, w)));
+}
+
+<style>
+.device { position:relative; width:100%; height:100%; border-radius:20px; transition:transform 180ms cubic-bezier(.2,.8,.2,1); }
+.device:hover { transform:scale(1.015); }
+.device.selected { outline:2px solid var(--arc-focus-ring); outline-offset:3px; }
+.device.picked { transform:scale(.97); outline:3px solid var(--arc-accent); outline-offset:2px; }
+.face { position:relative; display:flex; flex-direction:column; justify-content:space-between; width:100%; height:100%; padding:12px 14px; box-sizing:border-box; border:none; border-radius:20px; color:#FFFFFF; text-align:left; overflow:hidden; }
+.face:focus-visible { outline:2px solid var(--arc-focus-ring); outline-offset:3px; }
+.shade { position:absolute; left:0; right:0; bottom:0; height:96px; background-image:linear-gradient(0deg, rgba(0,0,0,.62), rgba(0,0,0,0)); }
+.corner { position:relative; display:flex; align-items:center; width:100%; }
+.system { display:flex; align-items:center; justify-content:center; width:28px; height:28px; border-radius:9px; background-color:rgba(0,0,0,.30); color:#FFFFFF; }
+.big .system { width:36px; height:36px; border-radius:12px; }
+.state { display:flex; align-items:center; gap:6px; height:22px; padding:0 9px; border-radius:11px; background-color:rgba(0,0,0,.38); font-size:11px; line-height:15px; color:#FFFFFF; }
+.dot { width:6px; height:6px; border-radius:3px; background-color:rgba(255,255,255,.45); }
+.dot.on { background-color:#4BE39B; }
+.names { position:relative; display:flex; flex-direction:column; width:100%; min-width:0; }
+.name { font-size:15px; line-height:20px; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.big .name { font-size:24px; line-height:32px; letter-spacing:-0.3px; }
+.sub { font-size:12px; line-height:17px; color:rgba(255,255,255,.78); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ways { position:absolute; right:9px; bottom:9px; display:none; gap:3px; padding:3px; border-radius:13px; background-color:rgba(12,12,15,.86); }
+.device:hover .ways, .device.selected .ways, .ways:focus-within { display:flex; }
+.device.picked .ways { display:none; }
+.check { position:absolute; right:10px; top:10px; display:flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:12px; background-color:var(--arc-accent); color:var(--arc-accent-foreground); }
+.grow { flex:1; }
+</style>

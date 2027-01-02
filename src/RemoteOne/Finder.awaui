@@ -1,0 +1,151 @@
+<FocusScope Trapped="true" OnMountAutoFocus="@(e => AskCard.FocusOn(e, "finder-text"))">
+    <div class="veil" @onpointerdown="_ => Shell.CloseFinder()">
+        <div id="finder" class="finder" role="dialog" aria-label="找任何东西" @onpointerdown="e => e.StopPropagation()" @onkeydown="OnKey">
+            <div class="finder-top">
+                <Icon Document="@ArcIcons.Search" Size="19px" />
+                <input id="finder-text" class="finder-text" aria-label="找任何东西" placeholder="设备、方式、会话、命令，或者一个新地址" value="@_text.Value" @oninput="e => (_text.Value, _index.Value) = (e.Value, 0)" />
+                <text class="finder-key">Esc</text>
+            </div>
+            @{ var items = Items; int index = items.Count == 0 ? 0 : Math.Clamp(_index.Value, 0, items.Count - 1); }
+            <div @ref="_list" class="finder-list">
+                @for (int i = 0; i < items.Count; i++)
+                {
+                    var (item, at) = (items[i], i);
+                    @if (i == 0 || items[i - 1].Kind != item.Kind)
+                    {
+                        <text @key="@("kind-" + item.Kind)" class="finder-kind">@item.Kind</text>
+                    }
+                    <AwAUI.UI.Button @key="item.Id" id="@($"found-{at}")" class="@(at == index ? "found on" : "found")" @onpointermove="_ => { if (_index.Value != at) _index.Value = at; }" @onclick="() => Run(item)">
+                        <div class="found-icon" style="@(item.Tint is { } tint ? Tints.Art(tint) + ";color:#FFFFFF" : null)"><Icon Document="@item.Icon" Size="16px" /></div>
+                        <text class="found-name">@item.Name</text>
+                        <text class="found-note">@item.Note</text>
+                    </AwAUI.UI.Button>
+                }
+                @if (items.Count == 0)
+                {
+                    <text class="finder-none">没有找到</text>
+                }
+            </div>
+        </div>
+    </div>
+</FocusScope>
+
+@code {
+    const int MaxShown = 60;
+
+    sealed record Item(string Id, string Kind, string Name, string Note, AwAUI.Svg.SvgDocument Icon, int? Tint, Action Run, string Words = "");
+
+    public Shell Shell { get; set; } = null!;
+
+    readonly State<string> _text = new("");
+    readonly State<int> _index = new(0);
+    readonly Ref<Element> _list = new();
+
+    Workspace Workspace => Shell.Workspace;
+
+    List<Item> Items
+    {
+        get
+        {
+            string[] words = _text.Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            List<Item> result = [];
+            if (Shell.IsMain && Workspace.Recognize(_text.Value.Trim()) is { } target)
+                result.Add(new("new", "新设备", $"连接 {target.Address}", "看看它开着什么，然后进去", ArcIcons.Plus, Workspace.NextTint, () => ConnectNew(target), _text.Value));
+            result.AddRange(Everything.Where(item => Array.TrueForAll(words, w => $"{item.Name} {item.Note} {item.Words}".Contains(w, StringComparison.CurrentCultureIgnoreCase))).Take(MaxShown));
+            return result;
+        }
+    }
+
+    IEnumerable<Item> Everything
+    {
+        get
+        {
+            foreach (var window in Workspace.Windows.Value)
+                foreach (var session in window.Live.Where(s => s != Shell.Shown))
+                    yield return new("live-" + session.Key, "正在用", session.Title, Say.NameOf(session.Device, session.Way), Icons.Of(session.Way), session.Device.Tint, () => { window.Activate(session); if (window != Shell) window.BringToFront(); }, WordsOf(session.Way));
+            if (Shell.Shown is { } shown)
+            {
+                yield return new("controls", "现在这个", "控制中心", Shortcuts.Anywhere + "J", ArcIcons.SlidersHorizontal, null, Shell.ToggleControls);
+                if (shown is { Phase: LivePhase.Live, Terminal: not null })
+                {
+                    yield return new("search", "现在这个", "在命令行里查找", Shortcuts.Search, ArcIcons.Search, null, Shell.OpenSearch);
+                    foreach (var (i, snippet) in Workspace.Preferences.Snippets.Index())
+                        yield return new($"snippet-{i}", "片段", snippet.Name, snippet.Name == snippet.Command ? "执行" : snippet.Command.Split('\n')[0], ArcIcons.Play, null, () => Shell.RunSnippet(shown, snippet));
+                }
+                if (shown is { Phase: LivePhase.Live, Session: DesktopSession }) yield return new("shot", "现在这个", "截图", "", ArcIcons.Camera, null, () => Shell.SaveScreenshot(shown));
+                yield return new("full", "现在这个", Shell.IsFullScreen ? "退出全屏" : "全屏", Shortcuts.Anywhere + Shortcuts.Enter, ArcIcons.Maximize2, null, Shell.ToggleFullScreen);
+                yield return new("close", "现在这个", "关闭会话", "", ArcIcons.X, null, () => Shell.Close(shown));
+            }
+            foreach (var device in Workspace.Library.Devices.OrderByDescending(d => d.LastUsed))
+                foreach (var way in device.Ways.OrderBy(w => w != device.DefaultWay))
+                    yield return new($"{device.Id}-{way}", "设备", device.DisplayName, (Workspace.Library.Devices.Exists(d => d.Id != device.Id && d.DisplayName == device.DisplayName) ? device.Address + " · " : "") + Say.NameOf(device, way), Icons.Of(way), device.Tint, () => Shell.Open(device, way), $"{device.Address} {string.Join(' ', device.Tags)} {WordsOf(way)}");
+            if (!Shell.IsMain) yield break;
+            foreach (var scene in Workspace.Library.Scenes) yield return new("scene-" + scene.Id, "现场", scene.Name, $"{scene.Layout.Leaves.Count} 个画面", ArcIcons.LayoutTemplate, null, () => Shell.Open(scene));
+            yield return new("go-wall", "去哪里", "主页", Shortcuts.Anywhere + "H", ArcIcons.LayoutGrid, null, () => Shell.Show(Page.Wall));
+            yield return new("go-settings", "去哪里", "设置", "", ArcIcons.Settings, null, () => Shell.Show(Page.Settings));
+            yield return new("import", "去哪里", "从文件搬进来", "", ArcIcons.Upload, null, Shell.PickImport, "导入");
+        }
+    }
+
+    static string WordsOf(Way way) => way switch { Way.Rdp => "rdp 远程桌面", Way.Vnc => "vnc 屏幕共享", Way.Shell => "ssh terminal 终端", _ => "sftp files" };
+
+    void Run(Item item)
+    {
+        Shell.CloseFinder();
+        item.Run();
+    }
+
+    async void ConnectNew(QuickTarget target)
+    {
+        var (shell, workspace) = (Shell, Shell.Workspace);
+        List<Finding> found = [];
+        if (target.Way is null)
+        {
+            workspace.Tell($"正在看看 {target.Address} 开着什么…");
+            try { found = await Task.Run(() => Scout.LookAsync(target.Address, target.Port, CancellationToken.None)); }
+            catch (Exception) { }
+            if (found.Count == 0) { workspace.Warn("没有找到远程服务", $"{target.Address} 可能还没有打开远程桌面、屏幕共享或 SSH。在主页上可以直接选一种方式试试"); return; }
+        }
+        var device = target.ToDevice() is { } written ? written with { Tint = workspace.NextTint } : Scout.Describe(target, found, workspace.NextTint);
+        if (workspace.Save(workspace.Library.Put(device))) shell.Open(device);
+    }
+
+    void OnKey(KeyEvent e)
+    {
+        var items = Items;
+        switch (e.Key)
+        {
+            case "Escape": Shell.CloseFinder(); break;
+            case "ArrowDown": Move(1); break;
+            case "ArrowUp": Move(-1); break;
+            case "Enter" when items.Count > 0: Run(items[Math.Clamp(_index.Value, 0, items.Count - 1)]); break;
+            default: return;
+        }
+        e.PreventDefault();
+        e.StopPropagation();
+
+        void Move(int by)
+        {
+            if (items.Count == 0) return;
+            _index.Value = (Math.Clamp(_index.Value, 0, items.Count - 1) + by + items.Count) % items.Count;
+            if (_list.Current is { ScrollController: { } scroll } list && AskCard.Find(list, $"found-{_index.Value}") is { } item) _ = scroll.ScrollIntoView(item);
+        }
+    }
+}
+
+<style>
+.veil { position:absolute; left:0; top:0; right:0; bottom:0; display:flex; justify-content:center; align-items:flex-start; padding:12vh 20px 20px 20px; box-sizing:border-box; background-color:rgba(5,5,7,.55); z-index:40; }
+.finder { display:flex; flex-direction:column; width:620px; max-width:100%; max-height:66vh; border:1px solid var(--arc-border); border-radius:24px; background-color:var(--arc-surface-raised); box-shadow:0 30px 80px rgba(0,0,0,.5); overflow:hidden; animation:pop-down 180ms cubic-bezier(.2,.8,.2,1); }
+.finder-top { display:flex; align-items:center; gap:13px; flex-shrink:0; height:62px; padding:0 20px; border-bottom:1px solid var(--arc-border-subtle); color:var(--arc-text-muted); }
+.finder-text { flex:1; min-width:0; height:50px; padding:0; border:none; outline:none; background-color:transparent; color:var(--arc-foreground); font-size:18px; line-height:26px; }
+.finder-text::placeholder { color:var(--arc-text-muted); }
+.finder-key { padding:1px 8px; border-radius:7px; background-color:var(--arc-surface-muted); font-size:11px; line-height:19px; }
+.finder-list { display:flex; flex-direction:column; flex:1; min-height:0; padding:8px; overflow-y:auto; }
+.finder-kind { flex-shrink:0; padding:9px 11px 5px 11px; font-size:11px; line-height:16px; font-weight:600; color:var(--arc-text-muted); }
+.found { display:flex; align-items:center; justify-content:flex-start; gap:13px; flex-shrink:0; height:46px; padding:0 13px 0 8px; border:none; border-radius:14px; background-color:transparent; color:var(--arc-foreground); text-align:left; }
+.found.on { background-color:var(--arc-surface-muted); }
+.found-icon { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:32px; height:32px; border-radius:10px; background-color:var(--arc-surface-muted); }
+.found-name { flex:1; min-width:0; font-size:14px; line-height:20px; font-weight:550; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.found-note { flex-shrink:0; max-width:45%; font-size:12px; color:var(--arc-text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.finder-none { padding:26px; text-align:center; color:var(--arc-text-muted); }
+</style>

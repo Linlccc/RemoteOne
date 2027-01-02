@@ -48,7 +48,7 @@ public sealed class RdpSessionTests : IDisposable
     }
 
     RdpSession Create(Func<CertificatePrompt, Task<bool>> confirm) =>
-        new(new() { Host = "127.0.0.1", Port = ((IPEndPoint)_listener.LocalEndpoint).Port }, new("user", "secret"), 1024, 768, new(Store, confirm));
+        new("127.0.0.1", new() { Port = ((IPEndPoint)_listener.LocalEndpoint).Port }, new("user", "secret"), 1024, 768, new(Store, confirm));
 
     [Fact]
     public async Task Rejected_certificate_stops_before_authentication()

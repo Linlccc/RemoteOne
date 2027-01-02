@@ -4,15 +4,15 @@ using RemoteOne.Core.Ssh;
 
 namespace RemoteOne;
 
-/// <summary>让用户选择文件：导入、导出和保存。</summary>
+/// <summary>让用户选择文件：搬进来、搬出去和保存。</summary>
 public sealed partial class Shell
 {
-    internal async void ImportFiles()
+    internal async void PickImport()
     {
-        var options = new FilePickerOptions { Title = "导入", AllowMultiple = true };
-        options.FileTypes.Add(new FilePickerFileType("连接文件") { Patterns = { "*.rdp", "*.json" } });
+        var options = new FilePickerOptions { Title = "搬进来", AllowMultiple = true };
+        options.FileTypes.Add(new FilePickerFileType("RemoteOne 或远程桌面文件") { Patterns = { "*.rdp", "*.json" } });
         try { await Import(await Root!.Host!.Platform.Files.OpenFilesAsync(options)); }
-        catch (Exception e) { Workspace.Warn("导入失败：" + e.Message); }
+        catch (Exception e) { Workspace.Warn("没有搬进来", e.Message); }
     }
 
     internal async Task Import(IReadOnlyList<StorageFile> picked)
@@ -26,7 +26,7 @@ public sealed partial class Shell
             for (int read; (read = await stream.ReadAsync(chunk)) > 0;)
             {
                 content.Write(chunk, 0, read);
-                if (content.Length > ConnectionFiles.MaxFileSize) throw new RemoteSessionException($"{file.Name} 太大，不是连接文件");
+                if (content.Length > Interchange.MaxFileSize) throw new RemoteSessionException($"{file.Name} 太大，不是能搬进来的文件");
             }
             files.Add((file.Name, content.ToArray()));
         }
@@ -35,29 +35,30 @@ public sealed partial class Shell
 
     internal void Import(List<(string Name, byte[] Content)> files)
     {
-        if (!Workspace.Import(files)) Show(new UnlockRequest(files));
+        if (!Workspace.Import(files)) Ask(shell => new UnlockCard { Shell = shell, Files = files });
     }
 
-    internal async void OpenSshConfig()
+    internal async void PickSshConfig()
     {
         try
         {
             string directory = Workspace.SshDirectory;
             var hosts = await Task.Run(() => SshConfig.Read(directory, SshAgent.HasKeys())); // 问 ssh-agent 可能要等
-            if (hosts.Count == 0) Workspace.Tell("SSH 配置里没有写明名字的电脑");
-            else Show(new SshConfigRequest(hosts));
+            if (hosts.Count == 0) Workspace.Tell("SSH 配置里没有写明名字的设备");
+            else Ask(shell => new SshConfigCard { Shell = shell, Hosts = hosts });
         }
-        catch (Exception e) { Workspace.Warn(e is RemoteSessionException ? e.Message : "读取 SSH 配置失败：" + e.Message); } // async void：不能让程序退出
+        catch (Exception e) { Workspace.Warn("读不了 SSH 配置", e.Message); } // async void：不能让程序退出
     }
 
     /// <summary>.rdp 给其他客户端使用，不含密码。</summary>
-    internal async void ExportRdp(ConnectionProfile profile)
+    internal async void ExportRdp(Device device)
     {
+        if (device.Rdp is not { } rdp) return;
         try
         {
-            if (await SaveFileAsync(FileName(profile.DisplayName) + ".rdp", "rdp", () => ConnectionFiles.ToRdp(profile)) is { } saved) Workspace.Tell($"已导出到 {saved}，不含密码");
+            if (await SaveFileAsync(FileName(device.DisplayName) + ".rdp", "rdp", () => Interchange.ToRdp(device, rdp, Workspace.Library.FindAccount(device.AccountFor(Way.Rdp)))) is { } saved) Workspace.Tell($"已保存为 {saved}", "里面不含密码");
         }
-        catch (Exception e) { Workspace.Warn("导出失败：" + e.Message); }
+        catch (Exception e) { Workspace.Warn("没有保存", e.Message); }
     }
 
     /// <summary>保存后返回文件名，用户取消时返回 null。</summary>

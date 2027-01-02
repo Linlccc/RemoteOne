@@ -1,0 +1,45 @@
+@namespace RemoteOne
+<AskCard Title="从 SSH 配置里选" Detail="经由的那台会一起带上。密钥只记位置。" Icon="@ArcIcons.Terminal" Focus="ssh-config-ok" OnClose="@Shell.CloseQuestion">
+    <div class="picks">
+        @foreach (var host in Hosts)
+        {
+            <AwAUI.UI.Button @key="host.Name" id="@($"host-{host.Name}")" class="pick-row" role="checkbox" aria-checked="@Chosen.Contains(host)" @onclick="() => Toggle(host)">
+                <div class="@(Chosen.Contains(host) ? "tick on" : "tick")">@if (Chosen.Contains(host)) { <Icon Document="@ArcIcons.Check" Size="12px" /> }</div>
+                <text class="pick-name">@host.Name</text>
+                <text class="hint cut">@($"{(host.Username.Length > 0 ? host.Username + "@" : "")}{host.Host}{(host.Jump is { } jump ? $"，经由 {jump.Name}" : "")}")</text>
+            </AwAUI.UI.Button>
+        }
+    </div>
+    <Footer>
+        <Button id="ssh-config-cancel" Variant="ButtonVariant.Secondary" OnClick="@(_ => Shell.CloseQuestion())">取消</Button>
+        <Button id="ssh-config-ok" Disabled="@(Chosen.Count == 0)" OnClick="@(_ => Import())">@($"添加 {Chosen.Count} 台")</Button>
+    </Footer>
+</AskCard>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public List<RemoteOne.Core.Ssh.SshConfigHost> Hosts { get; set; } = [];
+
+    readonly State<List<RemoteOne.Core.Ssh.SshConfigHost>?> _chosen = new(null);
+
+    /// <summary>一开始全选。</summary>
+    List<RemoteOne.Core.Ssh.SshConfigHost> Chosen => _chosen.Value ?? Hosts;
+
+    void Toggle(RemoteOne.Core.Ssh.SshConfigHost host) => _chosen.Value = Chosen.Contains(host) ? [.. Chosen.Where(h => h != host)] : [.. Hosts.Where(h => h == host || Chosen.Contains(h))];
+
+    void Import()
+    {
+        var (shell, chosen) = (Shell, Chosen);
+        shell.CloseQuestion();
+        shell.Workspace.Import(chosen);
+    }
+}
+
+<style>
+.picks { display:flex; flex-direction:column; gap:2px; max-height:320px; overflow-y:auto; }
+.pick-row { display:flex; align-items:center; justify-content:flex-start; gap:12px; flex-shrink:0; height:42px; padding:0 12px; border:none; border-radius:13px; background-color:transparent; color:var(--arc-foreground); text-align:left; }
+.pick-row:hover { background-color:var(--arc-surface-muted); }
+.pick-name { flex-shrink:0; font-size:13px; font-weight:600; }
+.tick { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:19px; height:19px; box-sizing:border-box; border:1.5px solid var(--arc-border-strong); border-radius:6px; }
+.tick.on { border-color:var(--arc-accent); background-color:var(--arc-accent); color:var(--arc-accent-foreground); }
+</style>

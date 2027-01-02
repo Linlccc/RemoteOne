@@ -12,6 +12,7 @@
     <AwAUIGlobalStylesheet Include="Styles/app.css" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="AwAUI.Arc.Charts" Version="0.4.1" />
     <PackageReference Include="AwAUI.Arc.Primitives" Version="0.4.1" />
     <PackageReference Include="AwAUI.Arc.Terminal" Version="0.4.1" />
     <PackageReference Include="AwAUI.Desktop.App" Version="0.4.2" />

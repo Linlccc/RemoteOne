@@ -1,0 +1,123 @@
+<div class="way">
+    <div class="way-head">
+        <div class="way-icon"><Icon Document="@Icons.Of(Way)" Size="18px" /></div>
+        <AwAUI.UI.Button id="@($"way-{Way}")" class="way-names" disabled="@(Options is null)" aria-expanded="@(IsOpen && Options is not null)" @onclick="() => OnOpen?.Invoke()">
+            <text class="way-title">@Title</text>
+            <text class="hint">@(Options is null ? Hint : IsOpen ? "收起设置" : Summary)</text>
+        </AwAUI.UI.Button>
+        <Switch Id="@($"has-{Way}")" aria-label="@Title" Checked="@(Options is not null)" CheckedChanged="@SetHas" />
+    </div>
+    @if (Options is { } options && IsOpen)
+    {
+        <div class="way-body">
+            <Row Label="端口"><Entry Id="@($"port-{Way}")" Label="端口" ShowsLabel="false" Class="short" Value="@options.Port.ToString()" Commit="@SetPort" /></Row>
+            <AccountPicker Id="@($"account-{Way}")" Label="账户" Shell="@Shell" Chosen="@options.AccountId" None="和设备一样" OnChoose="@(id => Set<WayOptions>(o => o with { AccountId = id }))" />
+            @if (options is ScreenWay screen)
+            {
+                <Toggle Id="@($"clipboard-{Way}")" Label="同步剪贴板" On="@screen.SyncClipboard" Changed="@(on => Set<ScreenWay>(o => o with { SyncClipboard = on }))" />
+                <Toggle Id="@($"view-only-{Way}")" Label="只看不操作" On="@screen.ViewOnly" Changed="@(on => Set<ScreenWay>(o => o with { ViewOnly = on }))" />
+                <Toggle Id="@($"actual-size-{Way}")" Label="按原始大小显示" Hint="放不下时随鼠标移动" On="@screen.ActualSize" Changed="@(on => Set<ScreenWay>(o => o with { ActualSize = on }))" />
+                @if (OperatingSystem.IsMacOS())
+                {
+                    <Toggle Id="@($"command-{Way}")" Label="Command 键当作 Ctrl" On="@screen.CommandAsControl" Changed="@(on => Set<ScreenWay>(o => o with { CommandAsControl = on }))" />
+                }
+                <Toggle Id="@($"fewer-colors-{Way}")" Label="少用颜色" Hint="网络慢时更流畅，渐变会有条纹" On="@screen.FewerColors" Changed="@(on => Set<ScreenWay>(o => o with { FewerColors = on }))" />
+            }
+            @if (options is RdpWay rdp)
+            {
+                <Row Label="声音"><Pick Id="sound" Label="声音" Items="@(["本机", "远端", "关"])" Index="@((int)rdp.Sound)" Changed="@(i => Set<RdpWay>(o => o with { Sound = (SoundPlace)i }))" /></Row>
+                <Toggle Id="microphone" Label="使用麦克风" Hint="远端能听到这里的声音" On="@rdp.UseMicrophone" Changed="@(on => Set<RdpWay>(o => o with { UseMicrophone = on }))" />
+                <Toggle Id="transfer-files" Label="复制粘贴文件" Hint="远端能读取本机剪贴板里的文件" On="@rdp.TransferFiles" Changed="@(on => Set<RdpWay>(o => o with { TransferFiles = on }))" />
+                <Row Label="桌面尺寸"><Pick Id="desktop-size" Label="桌面尺寸" Items="@With(Sizes, (rdp.Width, rdp.Height)).Select(s => s.Width == 0 ? "跟随窗口" : $"{s.Width} × {s.Height}").ToList()" Index="@With(Sizes, (rdp.Width, rdp.Height)).IndexOf((rdp.Width, rdp.Height))" Changed="@(i => Set<RdpWay>(o => With(Sizes, (o.Width, o.Height))[i] is var size ? o with { Width = size.Width, Height = size.Height } : o))" /></Row>
+                <Row Label="界面放大"><Pick Id="desktop-scale" Label="界面放大" Items="@With(Scales, rdp.Scale).Select(s => s == 0 ? "和本机一样" : $"{s}%").ToList()" Index="@With(Scales, rdp.Scale).IndexOf(rdp.Scale)" Changed="@(i => Set<RdpWay>(o => o with { Scale = With(Scales, o.Scale)[i] }))" /></Row>
+                <Row Label="壁纸和动画"><Pick Id="effects" Label="壁纸和动画" Items="@(["自动", "不要", "全要"])" Index="@((int)rdp.Effects)" Changed="@(i => Set<RdpWay>(o => o with { Effects = (DesktopEffects)i }))" /></Row>
+                <Row Label="远端的键盘"><Pick Id="keyboard-layout" Label="远端的键盘" Items="@With(KeyboardCodes, rdp.KeyboardLayout).Select(NameOf).ToList()" Index="@With(KeyboardCodes, rdp.KeyboardLayout).IndexOf(rdp.KeyboardLayout)" Changed="@(i => Set<RdpWay>(o => o with { KeyboardLayout = With(KeyboardCodes, o.KeyboardLayout)[i] }))" /></Row>
+                <Entry Id="shared-folder" Label="共享的本机文件夹，远端可以读写" Placeholder="不共享" Value="@rdp.SharedFolder" Commit="@(text => Set<RdpWay>(o => o with { SharedFolder = text.Trim() }))" />
+                <Entry Id="kdc" Label="Kerberos 域控制器" Placeholder="不用" Value="@rdp.KerberosKdc" Commit="@(text => Set<RdpWay>(o => o with { KerberosKdc = text.Trim() }))" />
+            }
+            @if (options is VncWay vnc)
+            {
+                <Row Label="画质"><Pick Id="quality" Label="画质" Items="@(["自动", "最清晰", "均衡", "最流畅"])" Index="@((int)vnc.Quality)" Changed="@(i => Set<VncWay>(o => o with { Quality = (PictureQuality)i }))" /></Row>
+                <Toggle Id="resize-remote" Label="远端桌面跟随窗口大小" Hint="会影响正在看同一桌面的其他人" On="@vnc.ResizeRemote" Changed="@(on => Set<VncWay>(o => o with { ResizeRemote = on }))" />
+                <Toggle Id="exclusive" Label="连上时断开其他人" On="@vnc.IsExclusive" Changed="@(on => Set<VncWay>(o => o with { IsExclusive = on }))" />
+                <Toggle Id="require-encryption" Label="只接受加密的连接" On="@vnc.RequireEncryption" Changed="@(on => Set<VncWay>(o => o with { RequireEncryption = on }))" />
+            }
+            @if (options is SshWay ssh)
+            {
+                <ForwardList Forwards="@ssh.Forwards" Changed="@(list => Set<SshWay>(o => o with { Forwards = list }))" />
+                <Toggle Id="forward-agent" Label="转发 ssh-agent" Hint="在服务器上也能用本机的密钥，服务器的管理员也能借用" On="@ssh.ForwardAgent" Changed="@(on => Set<SshWay>(o => o with { ForwardAgent = on }))" />
+                <Toggle Id="compress" Label="压缩传输" Hint="网络慢、文字多时有用" On="@ssh.Compress" Changed="@(on => Set<SshWay>(o => o with { Compress = on }))" />
+                <Entry Id="start-command" Label="登录后执行的命令" Value="@ssh.StartCommand" Commit="@(text => Set<SshWay>(o => o with { StartCommand = text.Trim() }))" />
+                <Entry Id="environment" Label="环境变量" Placeholder="LANG=zh_CN.UTF-8;名称=值" Value="@ssh.Environment" Commit="@(text => Set<SshWay>(o => o with { Environment = text.Trim() }))" />
+                <Entry Id="log-folder" Label="把命令行的输出记录到文件夹" Placeholder="不记录" Value="@ssh.LogFolder" Commit="@(text => Set<SshWay>(o => o with { LogFolder = text.Trim() }))" />
+                <Row Label="保活间隔（秒）"><Entry Id="keep-alive" Label="保活间隔" ShowsLabel="false" Class="short" Placeholder="15" Value="@(ssh.KeepAliveSeconds > 0 ? ssh.KeepAliveSeconds.ToString() : "")" Commit="@(text => Number(text, 0, 3600) is { } n && Set<SshWay>(o => o with { KeepAliveSeconds = n }))" /></Row>
+                <Row Label="代理"><Pick Id="proxy" Label="代理" Items="@(["不用", "SOCKS5", "HTTP"])" Index="@((int)ssh.Proxy)" Changed="@(i => Set<SshWay>(o => o with { Proxy = (ProxyKind)i, ProxyPort = o.ProxyPort > 0 ? o.ProxyPort : 1080 }))" /></Row>
+                @if (ssh.Proxy != ProxyKind.None)
+                {
+                    <div class="pair">
+                        <Entry Id="proxy-host" Label="代理地址" Value="@ssh.ProxyHost" Commit="@(text => Set<SshWay>(o => o with { ProxyHost = text.Trim() }))" />
+                        <Entry Id="proxy-port" Label="代理端口" Value="@ssh.ProxyPort.ToString()" Commit="@(text => Number(text, 1, 65535) is { } n && Set<SshWay>(o => o with { ProxyPort = n }))" />
+                    </div>
+                }
+            }
+            <text class="hint">改动在下次连接时生效。</text>
+        </div>
+    }
+</div>
+
+@code {
+    static readonly (int Width, int Height)[] Sizes = [(0, 0), (1280, 720), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
+    static readonly int[] Scales = [0, 100, 125, 150, 175, 200, 250, 300];
+
+    static readonly uint[] KeyboardCodes = [0, 0x804, 0x404, 0x409, 0x809, 0x411, 0x412, 0x407, 0x40c, 0x40a, 0x410, 0x416, 0x419];
+
+    static string NameOf(uint keyboard) => keyboard switch
+    {
+        0 => "由远端决定", 0x804 => "中文（简体）", 0x404 => "中文（繁体）", 0x409 => "英语（美国）", 0x809 => "英语（英国）", 0x411 => "日语", 0x412 => "韩语",
+        0x407 => "德语", 0x40c => "法语", 0x40a => "西班牙语", 0x410 => "意大利语", 0x416 => "葡萄牙语（巴西）", 0x419 => "俄语", _ => $"编号 {keyboard:X8}",
+    };
+
+    /// <summary>当前的值不在常用的里面时（例如从 .rdp 搬进来的），也列出来。</summary>
+    static List<T> With<T>(T[] common, T own) => Array.IndexOf(common, own) >= 0 ? [.. common] : [.. common, own];
+
+    public Way Way { get; set; }
+    public string Title { get; set; } = "";
+    public string Hint { get; set; } = "";
+    public Shell Shell { get; set; } = null!;
+    public Device Device { get; set; } = null!;
+    public bool IsOpen { get; set; }
+    public Action? OnOpen { get; set; }
+
+    // 关掉再打开时还是原来的设置
+    WayOptions? _before;
+
+    WayOptions? Options => Device[Way];
+
+    string Summary => $"端口 {Options!.Port}" + (Shell.Workspace.Library.UsernameOf(Device, Way) is { Length: > 0 } user ? $" · {user}" : "");
+
+    void SetHas(bool has)
+    {
+        if (Options is { } now) _before = now;
+        Shell.Workspace.Change(Device.Id, d => d.With(Way, has ? _before ?? Device.NewOptions(Way) : null));
+    }
+
+    bool Set<T>(Func<T, T> change) where T : WayOptions
+    {
+        Shell.Workspace.Change(Device.Id, d => d[Way] is T options ? d.With(Way, change(options)) : d);
+        return true;
+    }
+
+    bool SetPort(string text) => Number(text, 1, 65535) is { } port && Set<WayOptions>(o => o with { Port = port });
+
+    static int? Number(string text, int min, int max) => text.Trim().Length == 0 && min == 0 ? 0 : int.TryParse(text.Trim(), out int value) && value >= min && value <= max ? value : null;
+}
+
+<style>
+.way { display:flex; flex-direction:column; flex-shrink:0; border:1px solid var(--arc-border-subtle); border-radius:18px; background-color:var(--arc-background); }
+.way-head { display:flex; align-items:center; gap:12px; min-height:58px; padding:0 14px 0 12px; }
+.way-icon { display:flex; align-items:center; justify-content:center; flex-shrink:0; width:36px; height:36px; border-radius:12px; background-color:var(--arc-surface-muted); }
+.way-names { display:flex; flex-direction:column; align-items:flex-start; flex:1; min-width:0; padding:6px 0; border:none; border-radius:8px; background-color:transparent; color:var(--arc-foreground); text-align:left; }
+.way-title { font-size:13px; line-height:18px; font-weight:600; }
+.way-body { display:flex; flex-direction:column; gap:12px; padding:4px 14px 16px 14px; }
+.pair { display:flex; gap:10px; }
+</style>

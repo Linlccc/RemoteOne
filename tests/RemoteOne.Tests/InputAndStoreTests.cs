@@ -1,4 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
 using RemoteOne.Core;
+using RemoteOne.Core.Rdp;
 
 namespace RemoteOne.Tests;
 
@@ -31,32 +34,6 @@ public sealed class InputAndStoreTests : IDisposable
         keys.Handle(new("Digit1", "!", true));
         keys.Handle(new("Digit1", "1", false)); // Shift 先抬起
         Assert.Equal(new("Digit1", "!", false), sent[^1]);
-    }
-
-    [Fact]
-    public void Profiles_round_trip()
-    {
-        var store = new ProfileStore(Path.Combine(_directory, "sub", "profiles.json"));
-        Assert.Empty(store.Load());
-        var profile = new ConnectionProfile { Name = "办公室", Protocol = RemoteProtocol.Vnc, Host = "h", Port = 5901, Username = "u" };
-        store.Save([profile]);
-        Assert.Equivalent(new[] { profile }, store.Load(), strict: true);
-    }
-
-    [Fact]
-    public void Options_missing_from_an_older_file_are_on()
-    {
-        string path = Path.Combine(_directory, "profiles.json");
-        var store = new ProfileStore(path);
-        store.Save([new() { Host = "h", SyncClipboard = false, PlayAudio = false }]);
-        var saved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
-        var entry = saved.AsArray()[0]!.AsObject();
-        string key = entry.Single(p => p.Key.Equals("PlayAudio", StringComparison.OrdinalIgnoreCase)).Key;
-        Assert.False(store.Load()[0].PlayAudio);
-        entry.Remove(key);
-        File.WriteAllText(path, saved.ToJsonString());
-        Assert.True(store.Load()[0].PlayAudio);
-        Assert.False(store.Load()[0].SyncClipboard);
     }
 
     [Fact]
@@ -106,5 +83,44 @@ public sealed class InputAndStoreTests : IDisposable
         Assert.Equal("new", store.Get(first));
         File.WriteAllText(path, "{");
         Assert.Null(store.Get(first));
+    }
+
+    [Fact]
+    public void Wake_packet_repeats_the_address()
+    {
+        byte[] packet = WakeOnLan.BuildPacket("01-23-45-67-89-ab");
+        Assert.Equal(102, packet.Length);
+        Assert.All(packet[..6], b => Assert.Equal(0xff, b));
+        Assert.Equal(Convert.FromHexString("0123456789AB"), packet[96..]);
+        Assert.True(WakeOnLan.IsValid("0123456789ab"));
+        Assert.False(WakeOnLan.IsValid("01:23:45:67:89"));
+        Assert.False(WakeOnLan.IsValid("01:23:45:67:89:zz"));
+    }
+
+    [Fact]
+    public async Task Kerberos_messages_keep_their_length_prefix()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var kdc = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            var request = new byte[6];
+            await client.GetStream().ReadExactlyAsync(request);
+            await client.GetStream().WriteAsync(new byte[] { 0, 0, 0, 3, 7, 8, 9 });
+            return request;
+        });
+        var address = KerberosClient.ParseAddress($"127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}");
+        Assert.Equal(new byte[] { 0, 0, 0, 3, 7, 8, 9 }, await KerberosClient.SendAsync(address, [0, 0, 0, 2, 1, 2], default));
+        Assert.Equal(new byte[] { 0, 0, 0, 2, 1, 2 }, await kdc);
+        Assert.Equal(88, KerberosClient.ParseAddress("dc.example.com").Port);
+        Assert.Throws<RemoteSessionException>(() => KerberosClient.ParseAddress("dc/path"));
+    }
+
+    [Fact]
+    public void Command_becomes_control()
+    {
+        Assert.Equal(new KeyInput("ControlLeft", "Control", true), RemoteScreen.CommandToControl(new("MetaLeft", "Meta", true)));
+        Assert.Equal(new KeyInput("KeyC", "c", true), RemoteScreen.CommandToControl(new("KeyC", "c", true)));
     }
 }

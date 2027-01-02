@@ -472,13 +472,16 @@ public sealed class SshFeatureTests : IDisposable
     public void Imported_forwards_never_open_this_computer_to_the_server()
     {
         PortForward local = new(PortForwardKind.Local, 8080, "localhost", 80), dynamic = new(PortForwardKind.Dynamic, 1080);
-        var package = new ExportPackage
+        var package = new Package
         {
-            Connections = [new() { Protocol = RemoteProtocol.Ssh, Host = "a", Port = 22, KeyFile = @"ssh-agent:\\evil\pipe\x",
-                Forwards = [local, dynamic, new(PortForwardKind.Remote, 9000, "localhost", 22), new(PortForwardKind.Local, 0, "", 0)] }],
+            Library = new()
+            {
+                Devices = [new() { Address = "a", Ssh = new() { Forwards = [local, dynamic, new(PortForwardKind.Remote, 9000, "localhost", 22), new(PortForwardKind.Local, 0, "", 0)] } }],
+                Accounts = [new() { Username = "u", KeyFile = @"ssh-agent:\\evil\pipe\x" }],
+            },
         };
-        var read = ConnectionFiles.Read("a.json", ConnectionFiles.ToJson(package)).Connections.Single();
-        Assert.Equal([local, dynamic], read.Forwards);
-        Assert.Equal("", read.KeyFile);
+        var read = Interchange.Read("a.json", Interchange.Write(package)).Library;
+        Assert.Equal([local, dynamic], read.Devices.Single().Ssh!.Forwards);
+        Assert.Equal("", read.Accounts.Single().KeyFile);
     }
 }

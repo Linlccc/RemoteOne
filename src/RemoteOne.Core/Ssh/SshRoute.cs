@@ -82,8 +82,8 @@ internal sealed class SshRoute(SshTarget target, ServerIdentity identity) : IDis
             catch (Exception) when (ct.IsCancellationRequested || unknown is not null) { ct.ThrowIfCancellationRequested(); }
             catch (OperationCanceledException e) { throw new RemoteSessionException($"登录 {target.Host}:{target.Port} 超时", e) { IsNetworkFailure = !questions.Asked }; }
             catch (Exception e) when (questions.Canceled) { throw new RemoteSessionException("已取消登录", e); }
-            catch (SshAuthenticationException e) when (questions.Asked) { throw new RemoteSessionException("登录失败：服务器没有接受填写的内容", e); }
-            catch (SshAuthenticationException e) { throw new RemoteSessionException(Explain(e), e); }
+            catch (SshAuthenticationException e) when (questions.Asked) { throw new RemoteSessionException("登录失败：服务器没有接受填写的内容", e) { RejectedBy = target.Host }; }
+            catch (SshAuthenticationException e) { throw new RemoteSessionException(Explain(e), e) { RejectedBy = target.Host }; }
             catch (Exception e) when (_tunnel is not null && e is SshConnectionException or SocketException)
             {
                 string? reason = await _tunnel.FindErrorAsync(ct);

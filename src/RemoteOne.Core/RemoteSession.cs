@@ -8,6 +8,9 @@ public sealed class RemoteSessionException(string message, Exception? inner = nu
     /// <summary>网络原因造成，稍后重试可能成功；登录失败、证书不受信任等不算。</summary>
     public bool IsNetworkFailure { get; init; }
 
+    /// <summary>哪台服务器没有接受用户名或密码；不是登录失败时为 null。</summary>
+    public string? RejectedBy { get; init; }
+
     /// <summary>画面编码不支持，换一种传画面的方式重新连接就行。</summary>
     internal bool IsUnsupportedGraphics { get; init; }
 }

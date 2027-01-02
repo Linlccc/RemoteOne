@@ -109,16 +109,4 @@ public sealed class ClipboardTests : IDisposable
         Assert.Empty(_server.CutTexts);
         Assert.False(_received.Reader.TryRead(out _));
     }
-
-    [Fact]
-    public void Profiles_saved_before_this_option_keep_sync_on()
-    {
-        string path = Path.GetTempFileName();
-        try
-        {
-            File.WriteAllText(path, """[{ "Id": "7b0f6a52-6d0c-4a3e-9f0e-1c2d3e4f5a6b", "Name": "a", "Protocol": "Vnc", "Host": "h", "Port": 5900, "Username": "", "Domain": "" }]""");
-            Assert.True(Assert.Single(new ProfileStore(path).Load()).SyncClipboard);
-        }
-        finally { File.Delete(path); }
-    }
 }

@@ -1,0 +1,158 @@
+<div id="wall" class="wall" @onkeydown="OnKey" @onpointerdown="PressEmpty">
+    <div class="wall-head" data-window-region="caption">
+        <div class="@(_focused.Value ? "omni focused" : "omni")">
+            <Icon Document="@ArcIcons.Search" Size="18px" />
+            <input id="omni" class="omni-text" aria-label="搜索或输入地址" placeholder="@(Library.Devices.Count == 0 ? "输入一个地址，比如 192.168.1.20" : "搜索，或输入地址连接新设备")" value="@_text.Value" @oninput="e => Type(e.Value)" @onfocus="_ => _focused.Value = true" @onblur="_ => _focused.Value = false" />
+            @if (_text.Value.Length > 0)
+            {
+                <IconButton Id="omni-clear" Kind="small" Icon="@ArcIcons.X" Size="15px" Tip="清空" Run="@(() => { Type(""); FocusOmni(); })" />
+            }
+        </div>
+        <div class="head-tools">
+            <AwAUI.UI.Button id="nearby" class="@(_nearby.Value ? "pill on" : "pill")" @onclick="ToggleNearby"><Icon Document="@Icons.Radar" Size="16px" /><text>附近的设备</text></AwAUI.UI.Button>
+        </div>
+    </div>
+    <div @ref="_scroll" class="wall-body">
+        @if (_nearby.Value)
+        {
+            <Nearby Shell="@Shell" OnClose="@(() => _nearby.Value = false)" />
+        }
+        @if (Target is { } target)
+        {
+            <ScanCard @ref="_scan" Shell="@Shell" Target="@target" OnDone="@(() => Type(""))" />
+        }
+        @if (_text.Value.Length == 0 && Library.Scenes.Count > 0)
+        {
+            <div class="scenes">
+                @foreach (var scene in Library.Scenes)
+                {
+                    <ContextMenu @key="scene.Id" Items="@SceneMenu(scene)">
+                        <AwAUI.UI.Button id="@($"scene-{scene.Name}")" class="scene" @onclick="() => Shell.Open(scene)">
+                            <div class="scene-map">@Map(scene.Layout)</div>
+                            <div class="scene-text">
+                                <text class="scene-name">@scene.Name</text>
+                                <text class="hint">@($"现场 · {scene.Layout.Leaves.Count} 个画面")</text>
+                            </div>
+                        </AwAUI.UI.Button>
+                    </ContextMenu>
+                }
+            </div>
+        }
+        @if (Library.Tags.Count > 0)
+        {
+            <div class="tags">
+                <AwAUI.UI.Button id="tag-all" class="@(_tag.Value is null ? "tag on" : "tag")" @onclick="() => _tag.Value = null">全部</AwAUI.UI.Button>
+                @foreach (string tag in Library.Tags)
+                {
+                    <AwAUI.UI.Button @key="tag" id="@($"tag-{tag}")" class="@(IsTag(tag) ? "tag on" : "tag")" @onclick="() => _tag.Value = IsTag(tag) ? null : tag" @ondragover="_ => { }">@tag</AwAUI.UI.Button>
+                }
+            </div>
+        }
+        @{ var devices = Devices; }
+        <div @ref="_grid" id="grid" class="grid" @onpointermove="MoveCard" @onpointerup="DropCard" @onpointercancel="_ => EndCard(false)">
+            @foreach (var device in devices)
+            {
+                <div @key="device.Id" id="@($"cell-{device.Id}")" class="@CellClass(device)" @onpointerdown="e => GrabCard(e, device)">
+                    <ContextMenu Items="@MenuOf(device)">
+                        <DeviceCard Shell="@Shell" Device="@device" IsSelected="@(device.Id == Selected?.Id)" IsPicked="@_picked.Value.Contains(device.Id)" OnPress="@(e => Press(device, e))" />
+                    </ContextMenu>
+                </div>
+            }
+        </div>
+        @if (devices.Count == 0 && Target is null)
+        {
+            @if (Library.Devices.Count == 0)
+            {
+                <div class="welcome">
+                    <div class="fan">
+                        <div class="fan-card left" style="@Tints.Art(1)"><Icon Document="@Icons.Of(SystemKind.Mac)" Size="34px" /></div>
+                        <div class="fan-card right" style="@Tints.Art(2)"><Icon Document="@Icons.Of(SystemKind.Linux)" Size="34px" /></div>
+                        <div class="fan-card front" style="@Tints.Art(0)"><Icon Document="@Icons.Of(SystemKind.Windows)" Size="40px" /></div>
+                    </div>
+                    <text class="welcome-title">从一个地址开始</text>
+                    <text class="welcome-text">在上面输入设备的地址，RemoteOne 会看看它开着什么，然后直接带你进去。设备上不用装任何东西，只要打开系统自带的远程桌面、屏幕共享或 SSH。</text>
+                    <div class="welcome-actions">
+                        <Button id="welcome-nearby" Variant="ButtonVariant.Primary" OnClick="@(_ => { if (!_nearby.Value) ToggleNearby(); })">看看附近有什么</Button>
+                        <Button id="welcome-import" Variant="ButtonVariant.Secondary" OnClick="@(_ => Shell.PickImport())">从文件搬进来</Button>
+                        <Button id="welcome-ssh" Variant="ButtonVariant.Secondary" OnClick="@(_ => Shell.PickSshConfig())">用我的 SSH 配置</Button>
+                    </div>
+                </div>
+            }
+            else
+            {
+                <EmptyState Icon="@ArcIcons.Search" Title="没有找到" Description="输入完整的地址可以直接连接新设备。" />
+            }
+        }
+    </div>
+    @if (_picked.Value.Count > 0)
+    {
+        <div id="picked-bar" class="picked-bar">
+            <text class="picked-count">@($"选了 {_picked.Value.Count} 台")</text>
+            <AwAUI.UI.Button id="picked-open" class="pill" @onclick="OpenPicked"><Icon Document="@ArcIcons.Play" Size="14px" /><text>全部打开</text></AwAUI.UI.Button>
+            <AwAUI.UI.Button id="picked-pin" class="pill" @onclick="PinPicked"><Icon Document="@ArcIcons.Pin" Size="14px" /><text>固定</text></AwAUI.UI.Button>
+            <input id="picked-tag" class="picked-tag" aria-label="加标签" placeholder="加标签，按回车" @bind="_newTag" @onsubmit="TagPicked" />
+            <AwAUI.UI.Button id="picked-delete" class="pill danger" @onclick="DeletePicked"><Icon Document="@ArcIcons.Trash2" Size="14px" /><text>删除</text></AwAUI.UI.Button>
+            <IconButton Id="picked-cancel" Icon="@ArcIcons.X" Size="16px" Tip="取消选择" Side="Side.Top" Run="@ClearPicked" />
+        </div>
+    }
+    else if (_focused.Value && Selected is { } selected && Target is null)
+    {
+        <div class="keys-bar">
+            <text class="key">@Shortcuts.Enter</text><text class="cut">@($"{selected.DisplayName} 的{(selected.DefaultWay is { } way ? Say.NameOf(selected, way) : "详情")}")</text>
+            <text class="key">@Shortcuts.Details</text><text>详情</text>
+        </div>
+    }
+</div>
+
+@code {
+    Node Map(SceneNode node) => node is { First: { } first, Second: { } second }
+        ? new Div
+        {
+            Style = $"display:flex;gap:2px;width:100%;height:100%;flex-direction:{(node.IsVertical ? "row" : "column")}",
+            Children = [Part(first, node.Ratio), Part(second, 1 - node.Ratio)],
+        }
+        : new Div { Style = $"width:100%;height:100%;border-radius:4px;{Tints.Art(Library.Find(node.DeviceId)?.Tint ?? 7)}" };
+
+    Node Part(SceneNode node, double share) => new Div { Style = $"flex:{Tints.Css(share, "")} 1 0;min-width:0;min-height:0", Children = [Map(node)] };
+}
+
+<style>
+.wall { position:relative; display:flex; flex-direction:column; width:100%; height:100%; }
+.wall-head { display:flex; align-items:center; gap:12px; flex-shrink:0; padding:22px 28px 14px 8px; }
+.omni { display:flex; align-items:center; gap:11px; flex:1; min-width:0; height:50px; padding:0 10px 0 18px; box-sizing:border-box; border:1px solid var(--arc-border-subtle); border-radius:18px; background-color:var(--arc-surface); color:var(--arc-text-muted); transition:border-color 140ms, background-color 140ms; }
+.omni:hover { border-color:var(--arc-border); }
+.omni.focused { border-color:var(--arc-border-strong); background-color:var(--arc-surface-raised); }
+.omni-text { flex:1; min-width:0; height:46px; padding:0; border:none; outline:none; background-color:transparent; color:var(--arc-foreground); font-size:17px; line-height:24px; }
+.omni-text::placeholder { color:var(--arc-text-muted); }
+.head-tools { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.wall-body { display:flex; flex-direction:column; gap:16px; flex:1; min-height:0; padding:4px 28px 72px 8px; box-sizing:border-box; overflow-y:auto; }
+.tags { display:flex; flex-wrap:wrap; gap:6px; flex-shrink:0; }
+.tag { height:28px; padding:0 12px; border:none; border-radius:14px; background-color:transparent; color:var(--arc-text-muted); font-size:13px; line-height:18px; transition:background-color 120ms; }
+.tag:hover { background-color:var(--arc-surface-muted); color:var(--arc-foreground); }
+.tag.on { background-color:var(--arc-surface-muted); color:var(--arc-foreground); font-weight:600; }
+.grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(216px, 1fr)); grid-auto-rows:140px; gap:14px; grid-auto-flow:dense; flex-shrink:0; }
+.cell { position:relative; min-width:0; min-height:0; }
+.cell.big { grid-column:span 2; grid-row:span 2; }
+.cell.dragging { z-index:2; }
+.scenes { display:flex; flex-wrap:wrap; gap:10px; flex-shrink:0; }
+.scene { display:flex; align-items:center; gap:12px; height:58px; padding:0 18px 0 9px; border:1px solid var(--arc-border-subtle); border-radius:16px; background-color:var(--arc-surface); color:var(--arc-foreground); text-align:left; transition:background-color 120ms, border-color 120ms; }
+.scene:hover { border-color:var(--arc-border-strong); background-color:var(--arc-surface-raised); }
+.scene-map { width:62px; height:40px; flex-shrink:0; }
+.scene-text { display:flex; flex-direction:column; min-width:0; }
+.scene-name { max-width:220px; font-size:13px; line-height:18px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.welcome { display:flex; flex-direction:column; align-items:center; gap:14px; margin:auto; padding:40px 20px; max-width:560px; }
+.fan { position:relative; width:420px; height:196px; margin-bottom:22px; }
+.fan-card { position:absolute; display:flex; align-items:center; justify-content:center; width:210px; height:140px; border-radius:24px; color:#FFFFFF; }
+.fan-card.left { justify-content:flex-start; padding-left:30px; box-sizing:border-box; left:14px; top:34px; transform:rotate(-11deg); }
+.fan-card.right { justify-content:flex-end; padding-right:30px; box-sizing:border-box; right:14px; top:34px; transform:rotate(11deg); }
+.fan-card.front { left:92px; top:6px; width:236px; height:158px; box-shadow:0 22px 50px rgba(0,0,0,.34); }
+.welcome-title { font-size:34px; line-height:42px; font-weight:700; letter-spacing:-0.5px; }
+.welcome-text { text-align:center; font-size:14px; line-height:23px; color:var(--arc-text-secondary); }
+.welcome-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:10px; margin-top:10px; }
+.picked-bar, .keys-bar { position:absolute; left:50%; bottom:20px; transform:translateX(-50%); display:flex; align-items:center; gap:6px; white-space:nowrap; border:1px solid var(--arc-border); background-color:var(--arc-surface-raised); box-shadow:0 12px 36px rgba(0,0,0,.28); }
+.picked-bar { height:52px; padding:0 8px 0 18px; border-radius:18px; animation:rise 180ms cubic-bezier(.2,.8,.2,1); }
+.picked-count { margin-right:8px; font-weight:600; }
+.picked-tag { width:132px; height:34px; padding:0 12px; border:none; border-radius:12px; background-color:var(--arc-surface-muted); color:var(--arc-foreground); font-size:13px; }
+.keys-bar { max-width:70%; height:34px; padding:0 14px; border-radius:17px; font-size:12px; color:var(--arc-text-secondary); }
+.key { padding:0 6px; border-radius:5px; background-color:var(--arc-surface-muted); font-size:11px; line-height:18px; color:var(--arc-foreground); }
+</style>

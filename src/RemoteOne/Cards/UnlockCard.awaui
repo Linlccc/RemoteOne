@@ -1,0 +1,29 @@
+@namespace RemoteOne
+<AskCard Title="这个文件加密了" Detail="@string.Join("、", Files.Select(f => f.Name))" Icon="@ArcIcons.Lock" Focus="unlock-password" OnClose="@Shell.CloseQuestion">
+    <input id="unlock-password" class="field-input tall" type="password" aria-label="文件密码" placeholder="导出时设的密码" @bind="_password" @onsubmit="Open" />
+    @if (_error.Value.Length > 0)
+    {
+        <text id="unlock-error" class="error">@_error.Value</text>
+    }
+    <Footer>
+        <Button id="unlock-cancel" Variant="ButtonVariant.Secondary" OnClick="@(_ => Shell.CloseQuestion())">取消</Button>
+        <Button id="unlock-ok" OnClick="@(_ => Open())">打开</Button>
+    </Footer>
+</AskCard>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public List<(string Name, byte[] Content)> Files { get; set; } = [];
+
+    readonly State<string> _password = new(""), _error = new("");
+
+    void Open()
+    {
+        try
+        {
+            Shell.Workspace.Import(Files, _password.Value);
+            Shell.CloseQuestion();
+        }
+        catch (Exception e) { _error.Value = e.Message; }
+    }
+}

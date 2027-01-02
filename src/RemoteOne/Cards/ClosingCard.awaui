@@ -1,0 +1,13 @@
+@namespace RemoteOne
+<AskCard Title="关闭 RemoteOne？" Detail="@Text" Icon="@ArcIcons.TriangleAlert" Focus="closing-ok" OnClose="@Shell.CloseQuestion">
+    <Footer>
+        <Button id="closing-cancel" Variant="ButtonVariant.Secondary" OnClick="@(_ => Shell.CloseQuestion())">取消</Button>
+        <Button id="closing-ok" OnClick="@(_ => { Shell.CloseQuestion(); Confirmed?.Invoke(); })">全部关闭</Button>
+    </Footer>
+</AskCard>
+
+@code {
+    public Shell Shell { get; set; } = null!;
+    public string Text { get; set; } = "";
+    public Action? Confirmed { get; set; }
+}
